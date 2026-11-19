@@ -1,0 +1,133 @@
+{
+  "about": "Cases for the one BattVision rule set. The dashboard (src/rules/ruleEngine.ts, vitest) and the backend (backend/app/diagnostics/alert_rules.py, pytest) must both give these states. Inputs: group and DALY cell voltages in V, temperatures by probe id, current in A (+ discharge), ages in seconds (null = never). 'prev' holds the previous states, for hysteresis. 'expect' lists only the rules the case is about.",
+  "base": {
+    "pack_voltage": 13.2,
+    "pack_current": 5.1,
+    "groups": [3.30, 3.30, 3.30, 3.30],
+    "bms_cells": [3.30, 3.30, 3.30, 3.30],
+    "temps": { "T1": 30.0, "T2": 31.0, "T3": 52.0, "T4": 26.0 },
+    "accel": [0.0, 0.0, 1.0],
+    "stream_age_s": 0.5,
+    "bms_age_s": 0.5,
+    "source": "SIMULATION"
+  },
+  "cases": [
+    {
+      "name": "healthy pack: every rule passes",
+      "input": {},
+      "expect": {
+        "CELL_OVER_VOLTAGE": "PASS", "CELL_UNDER_VOLTAGE": "PASS", "CELL_IMBALANCE": "PASS",
+        "DISCHARGE_OVER_CURRENT": "PASS", "CHARGE_OVER_CURRENT": "PASS",
+        "TEMP_T1": "PASS", "TEMP_T2": "PASS", "TEMP_T3": "PASS", "TEMP_T4": "PASS",
+        "PI_LINK": "PASS", "BMS_LINK": "PASS", "SENSOR_FAULT": "PASS"
+      }
+    },
+    {
+      "name": "3.65 V per cell (normal end of charge) does not fire",
+      "input": { "groups": [3.65, 3.65, 3.65, 3.65], "bms_cells": [3.65, 3.65, 3.65, 3.65], "pack_current": -0.3 },
+      "expect": { "CELL_OVER_VOLTAGE": "PASS" }
+    },
+    {
+      "name": "3.66 V on one group fires a warning",
+      "input": { "groups": [3.65, 3.66, 3.65, 3.65], "bms_cells": null },
+      "expect": { "CELL_OVER_VOLTAGE": "WARNING" },
+      "target": { "CELL_OVER_VOLTAGE": "S2" }
+    },
+    {
+      "name": "3.71 V is critical",
+      "input": { "groups": [3.71, 3.65, 3.65, 3.65], "bms_cells": null },
+      "expect": { "CELL_OVER_VOLTAGE": "CRITICAL" }
+    },
+    {
+      "name": "hysteresis: a warning holds while the value stays within 1 % of the limit",
+      "input": { "groups": [3.649, 3.64, 3.64, 3.64], "bms_cells": null },
+      "prev": { "CELL_OVER_VOLTAGE": "WARNING" },
+      "expect": { "CELL_OVER_VOLTAGE": "WARNING" }
+    },
+    {
+      "name": "hysteresis: the warning clears once the value is past the margin",
+      "input": { "groups": [3.60, 3.60, 3.60, 3.60], "bms_cells": null },
+      "prev": { "CELL_OVER_VOLTAGE": "WARNING" },
+      "expect": { "CELL_OVER_VOLTAGE": "PASS" }
+    },
+    {
+      "name": "hysteresis: critical steps down to warning, not to pass",
+      "input": { "groups": [3.66, 3.60, 3.60, 3.60], "bms_cells": null },
+      "prev": { "CELL_OVER_VOLTAGE": "CRITICAL" },
+      "expect": { "CELL_OVER_VOLTAGE": "WARNING" }
+    },
+    {
+      "name": "under-voltage levels",
+      "input": { "groups": [2.79, 3.0, 3.0, 3.0], "bms_cells": null, "pack_voltage": 11.8 },
+      "expect": { "CELL_UNDER_VOLTAGE": "WARNING" }
+    },
+    {
+      "name": "under-voltage critical",
+      "input": { "groups": [2.59, 3.0, 3.0, 3.0], "bms_cells": null, "pack_voltage": 11.6 },
+      "expect": { "CELL_UNDER_VOLTAGE": "CRITICAL" }
+    },
+    {
+      "name": "imbalance 60 mV is a warning, aimed at the low group",
+      "input": { "groups": [3.30, 3.30, 3.24, 3.30], "bms_cells": null },
+      "expect": { "CELL_IMBALANCE": "WARNING" },
+      "target": { "CELL_IMBALANCE": "S3" }
+    },
+    {
+      "name": "the heatsink has its own limits: 60 degC passes on T3 but 50 degC warns on T1",
+      "input": { "temps": { "T1": 50.0, "T2": 31.0, "T3": 60.0, "T4": 26.0 } },
+      "expect": { "TEMP_T1": "WARNING", "TEMP_T3": "PASS" }
+    },
+    {
+      "name": "heatsink critical above 85 degC",
+      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 86.0, "T4": 26.0 } },
+      "expect": { "TEMP_T3": "CRITICAL" }
+    },
+    {
+      "name": "temperature hysteresis is 0.5 degC: holds at 69.6, clears at 69.4",
+      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 69.6, "T4": 26.0 } },
+      "prev": { "TEMP_T3": "WARNING" },
+      "expect": { "TEMP_T3": "WARNING" }
+    },
+    {
+      "name": "temperature hysteresis clears past the margin",
+      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 69.4, "T4": 26.0 } },
+      "prev": { "TEMP_T3": "WARNING" },
+      "expect": { "TEMP_T3": "PASS" }
+    },
+    {
+      "name": "a missing probe is NOT_EVALUATED, never PASS, and is a sensor fault",
+      "input": { "temps": { "T1": 30.0, "T2": null, "T3": 52.0, "T4": 26.0 } },
+      "expect": { "TEMP_T2": "NOT_EVALUATED", "SENSOR_FAULT": "WARNING" }
+    },
+    {
+      "name": "no cell voltages at all: voltage and imbalance rules are NOT_EVALUATED",
+      "input": { "groups": [null, null, null, null], "bms_cells": null },
+      "expect": { "CELL_OVER_VOLTAGE": "NOT_EVALUATED", "CELL_UNDER_VOLTAGE": "NOT_EVALUATED", "CELL_IMBALANCE": "NOT_EVALUATED" }
+    },
+    {
+      "name": "no current: both current rules are NOT_EVALUATED",
+      "input": { "pack_current": null },
+      "expect": { "DISCHARGE_OVER_CURRENT": "NOT_EVALUATED", "CHARGE_OVER_CURRENT": "NOT_EVALUATED" }
+    },
+    {
+      "name": "current follows the sign convention",
+      "input": { "pack_current": -6.5 },
+      "expect": { "CHARGE_OVER_CURRENT": "WARNING", "DISCHARGE_OVER_CURRENT": "PASS" }
+    },
+    {
+      "name": "discharge critical above 10 A",
+      "input": { "pack_current": 10.5 },
+      "expect": { "DISCHARGE_OVER_CURRENT": "CRITICAL" }
+    },
+    {
+      "name": "BMS link lost after 5 s without a DALY frame",
+      "input": { "bms_age_s": 8.0, "bms_cells": null },
+      "expect": { "BMS_LINK": "WARNING" }
+    },
+    {
+      "name": "no frame for more than 10 s: Pi link warning",
+      "input": { "stream_age_s": 12.0 },
+      "expect": { "PI_LINK": "WARNING", "BMS_LINK": "NOT_EVALUATED" }
+    }
+  ]
+}

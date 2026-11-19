@@ -1,0 +1,172 @@
+{
+  "config_version": "4.0.0",
+  "prd_version": "4.0",
+  "pack": {
+    "id": "BV-PACK-4S2P",
+    "chemistry": "LiFePO4",
+    "chemistry_full": "Lithium Iron Phosphate",
+    "series_count": 4,
+    "parallel_count": 2,
+    "spare_cells": 2,
+    "cell": {
+      "model": "HX IFR32700",
+      "format": "32700",
+      "nominal_voltage_v": 3.2,
+      "full_voltage_v": 3.65,
+      "cutoff_voltage_v": 2.5,
+      "capacity_ah": 6.0
+    }
+  },
+  "bms": {
+    "model": "DALY Smart BMS LiFePO4 4S 12 V 60 A",
+    "port": "common",
+    "interface": "UART-1 to ESP32",
+    "rated_current_a": 60,
+    "rated_current_note": "60 A is the BMS rating, not the operating current.",
+    "provides": [
+      "cell_voltages",
+      "soc",
+      "mosfet_states",
+      "protection_flags",
+      "cycle_count",
+      "ntc_temperatures"
+    ],
+    "protection_authority": true
+  },
+  "controller": {
+    "model": "PCBCupid Glyph ESP32-S3",
+    "gpio_provisional": true,
+    "gpio": {
+      "i2c_sda": 4,
+      "i2c_scl": 5,
+      "onewire": 6,
+      "load_mosfet_gate": 7,
+      "buzzer": 8,
+      "ws2812b": 9,
+      "daly_uart_tx": 15,
+      "daly_uart_rx": 16,
+      "pi_uart_tx": 17,
+      "pi_uart_rx": 18
+    }
+  },
+  "edge_computer": {
+    "model": "Raspberry Pi 4 Model B",
+    "ram_gb": 4,
+    "storage": "32 GB microSD",
+    "network": "Own Wi-Fi hotspot (offline)"
+  },
+  "esp32_pi_link": {
+    "primary": "USB-C serial (data + power)",
+    "framing": "newline-delimited JSON",
+    "baud": 115200,
+    "alternative": "UART1 GPIO17 TX / GPIO18 RX"
+  },
+  "sensors": [
+    {
+      "id": "INA226",
+      "role": "Pack voltage and current (primary current source)",
+      "bus": "I2C",
+      "address": "0x40",
+      "sample_rate_hz": 1
+    },
+    {
+      "id": "ADS1115",
+      "role": "16-bit ADC: series tap voltages B1-B3 and ACS758 output",
+      "bus": "I2C",
+      "address": "0x48",
+      "sample_rate_hz": 1
+    },
+    {
+      "id": "ACS758-50B",
+      "role": "Hall-effect current, cross-check for the INA226",
+      "bus": "Analog via ADS1115 A3",
+      "address": "A3",
+      "sample_rate_hz": 1
+    },
+    {
+      "id": "MPU6050",
+      "role": "3-axis accelerometer and gyroscope (vibration)",
+      "bus": "I2C",
+      "address": "0x68",
+      "sample_rate_hz": 1
+    },
+    {
+      "id": "DS18B20",
+      "role": "4 temperature probes T1-T4",
+      "bus": "1-Wire",
+      "address": "GPIO6, 4.7 kOhm pull-up",
+      "sample_rate_hz": 1
+    },
+    {
+      "id": "DALY",
+      "role": "BMS cell voltages, SoC, MOSFET states, protection flags, cycle count",
+      "bus": "UART",
+      "address": "GPIO15 TX / GPIO16 RX",
+      "sample_rate_hz": 1
+    }
+  ],
+  "ads1115_channels": [
+    { "channel": "A0", "signal": "B1 tap", "divider_ratio": 2.0, "note": "Input = B1 / 2" },
+    { "channel": "A1", "signal": "B2 tap", "divider_ratio": 3.0, "note": "Input = B2 / 3" },
+    { "channel": "A2", "signal": "B3 tap", "divider_ratio": 4.0, "note": "Input = B3 / 4" },
+    { "channel": "A3", "signal": "ACS758-50B output", "divider_ratio": 1.5, "note": "Input = sensor output x 2/3 (current cross-check)" }
+  ],
+  "group_voltage_formulas": [
+    { "group": "G1", "formula": "B1" },
+    { "group": "G2", "formula": "B2 - B1" },
+    { "group": "G3", "formula": "B3 - B2" },
+    { "group": "G4", "formula": "pack - B3" }
+  ],
+  "temperature_probes": [
+    { "id": "T1", "packet_key": "TEMP-01", "role": "CELL", "label": "Cell, S1 side", "nearest_groups": [1, 2], "threshold": "cell_over_temperature_c" },
+    { "id": "T2", "packet_key": "TEMP-02", "role": "CELL", "label": "Cell, S4 side", "nearest_groups": [3, 4], "threshold": "cell_over_temperature_c" },
+    { "id": "T3", "packet_key": "TEMP-03", "role": "LOAD_HEATSINK", "label": "Load heatsink", "nearest_groups": [], "threshold": "heatsink_over_temperature_c" },
+    { "id": "T4", "packet_key": "TEMP-04", "role": "AMBIENT", "label": "Ambient", "nearest_groups": [], "threshold": "cell_over_temperature_c" }
+  ],
+  "load_bank": {
+    "description": "4 x RX24 100 W 10 Ohm in parallel",
+    "resistance_ohm": 2.5,
+    "switch": "2 x IRLZ44N on GPIO7",
+    "electronics_idle_current_a": 0.3
+  },
+  "charger": {
+    "mode": "CC-CV",
+    "voltage_v": 14.6,
+    "current_a": 5.0,
+    "taper_stop_current_a": 0.25
+  },
+  "protection": {
+    "fuse_a": 15,
+    "connectors": "XT60 load and charge ports",
+    "authority": "DALY BMS is the only protection authority; the dashboard only monitors."
+  },
+  "soc_method": "Coulomb counting on INA226 current, started from the DALY SoC; reset to 100% at 14.6 V with taper current. No OCV correction yet.",
+  "thresholds": {
+    "cell_over_voltage_v": { "warning": 3.65, "critical": 3.70, "direction": "above", "unit": "V", "note": "Charger CV ends at 3.65 V per cell, so the warning is strictly above 3.65 V. Both must sit below the DALY trip setting." },
+    "cell_under_voltage_v": { "warning": 2.80, "critical": 2.60, "direction": "below", "unit": "V", "note": "Check against the DALY under-voltage trip." },
+    "cell_imbalance_mv": { "warning": 50, "critical": 100, "direction": "above", "unit": "mV", "note": "Max - min of the 4 group (or DALY cell) voltages." },
+    "discharge_over_current_a": { "warning": 8.0, "critical": 10.0, "direction": "above", "unit": "A", "note": "Normal load bank current is about 5.1 A." },
+    "charge_over_current_a": { "warning": 6.0, "critical": 7.0, "direction": "above", "unit": "A", "note": "Charger is 5 A." },
+    "cell_over_temperature_c": { "warning": 45.0, "critical": 55.0, "direction": "above", "unit": "C", "note": "Applies to T1, T2 (cells) and T4 (ambient)." },
+    "heatsink_over_temperature_c": { "warning": 70.0, "critical": 85.0, "direction": "above", "unit": "C", "note": "Applies to T3 only. Confirm with the RX24 datasheet." }
+  },
+  "timeouts": {
+    "stream_stale_seconds": 3,
+    "bms_link_lost_seconds": 5,
+    "pi_link_lost_seconds": 10,
+    "sensor_stuck_seconds": 60
+  },
+  "alerts": {
+    "hysteresis_relative": 0.01,
+    "hysteresis_temperature_c": 0.5,
+    "note": "A firing rule clears (or steps down) only once its value is back past the limit by this margin: 1 % of the limit, or 0.5 degC for temperatures. A value hovering at a limit fires once, it does not flap."
+  },
+  "validation_bounds": {
+    "pack_voltage_v": [0.0, 20.0],
+    "pack_current_a": [-55.0, 55.0],
+    "cell_voltage_v": [0.0, 5.0],
+    "temperature_c": [-40.0, 150.0],
+    "accel_g": [-16.0, 16.0],
+    "gyro_dps": [-500.0, 500.0]
+  }
+}
