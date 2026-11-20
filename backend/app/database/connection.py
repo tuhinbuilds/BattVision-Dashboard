@@ -10,7 +10,7 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from app.config import settings
 from app.utils.logging_config import emit_log
 
-DB_SCHEMA_VERSION = 1
+DB_SCHEMA_VERSION = 5
 
 
 class Base(DeclarativeBase):
@@ -45,8 +45,72 @@ engine = build_engine(settings.database_path)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
+# Columns added in schema v2 to tables that may already exist (SQLite ALTER TABLE ADD COLUMN).
+_V2_TELEMETRY_COLUMNS = {
+    "ts_ms": "INTEGER",
+    "device_timestamp": "VARCHAR(64)",
+    "uptime_ms": "INTEGER",
+    "ingest_channel": "VARCHAR(16)",
+    "current_acs758": "FLOAT",
+    "load_on": "BOOLEAN",
+    "imbalance_mv": "FLOAT",
+    "bms_json": "TEXT",
+}
+
+
+def _migrate_to_v2(conn) -> None:
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(telemetry_records)"))}
+    for name, sql_type in _V2_TELEMETRY_COLUMNS.items():
+        if name not in columns:
+            conn.execute(text(f"ALTER TABLE telemetry_records ADD COLUMN {name} {sql_type}"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_telemetry_records_ts_ms ON telemetry_records (ts_ms)"))
+    # Back-fill ts_ms for v1 rows from their ISO timestamp.
+    from app.utils.clock import epoch_ms, parse_iso_utc
+
+    rows = conn.execute(
+        text("SELECT id, timestamp FROM telemetry_records WHERE ts_ms IS NULL")
+    ).fetchall()
+    for row_id, ts in rows:
+        try:
+            value = epoch_ms(parse_iso_utc(ts))
+        except (TypeError, ValueError):
+            continue
+        conn.execute(
+            text("UPDATE telemetry_records SET ts_ms = :ms WHERE id = :id"),
+            {"ms": value, "id": row_id},
+        )
+
+
+def _migrate_to_v3(conn) -> None:
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(telemetry_minute)"))}
+    if columns and "sim_count" not in columns:
+        conn.execute(text("ALTER TABLE telemetry_minute ADD COLUMN sim_count INTEGER NOT NULL DEFAULT 0"))
+
+
+_V4_CAPACITY_COLUMNS = {
+    "cycles_at_start": "REAL",
+    "bms_cycles_at_start": "INTEGER",
+    "curve_json": "TEXT",
+}
+
+
+def _migrate_to_v4(conn) -> None:
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(capacity_test_runs)"))}
+    if not columns:
+        return
+    for name, sql_type in _V4_CAPACITY_COLUMNS.items():
+        if name not in columns:
+            conn.execute(text(f"ALTER TABLE capacity_test_runs ADD COLUMN {name} {sql_type}"))
+
+
+def _migrate_to_v5(conn) -> None:
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(capacity_test_runs)"))}
+    if columns and "start_soc_pct" not in columns:
+        conn.execute(text("ALTER TABLE capacity_test_runs ADD COLUMN start_soc_pct REAL"))
+
+
 def init_database(target_engine=None) -> None:
-    """Creates all SQLite tables and records schema version idempotently."""
+    """Creates all SQLite tables, applies migrations and records the schema version idempotently."""
     from app.database import models  # noqa: F401
 
     eng = target_engine or engine
@@ -62,16 +126,34 @@ def init_database(target_engine=None) -> None:
                 """
             )
         )
-        conn.execute(
-            text(
-                """
-                INSERT OR IGNORE INTO schema_migrations (version, applied_at)
-                VALUES (:ver, datetime('now'))
-                """
-            ),
-            {"ver": DB_SCHEMA_VERSION},
-        )
-    emit_log("DATABASE", f"SQLite initialized (schema v{DB_SCHEMA_VERSION}) at {eng.url}")
+        _migrate_to_v2(conn)
+        _migrate_to_v3(conn)
+        _migrate_to_v4(conn)
+        _migrate_to_v5(conn)
+        for version in range(1, DB_SCHEMA_VERSION + 1):
+            conn.execute(
+                text(
+                    """
+                    INSERT OR IGNORE INTO schema_migrations (version, applied_at)
+                    VALUES (:ver, datetime('now'))
+                    """
+                ),
+                {"ver": version},
+            )
+    emit_log("DATABASE", f"SQLite initialized (schema v{DB_SCHEMA_VERSION})")
+
+
+def check_database(session_factory) -> bool:
+    """Real connectivity check: runs SELECT 1 on a fresh session."""
+    try:
+        db = session_factory()
+        try:
+            db.execute(text("SELECT 1"))
+        finally:
+            db.close()
+        return True
+    except Exception:  # noqa: BLE001 - any failure means "not connected"
+        return False
 
 
 def get_db() -> Generator[Session, None, None]:
