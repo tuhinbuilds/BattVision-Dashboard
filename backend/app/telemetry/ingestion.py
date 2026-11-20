@@ -1,25 +1,39 @@
 """
-Dedicated Python Telemetry Ingestion Service.
-Validates packets, detects sequence duplicates & gaps, enforces sanity bounds without
-silently coercing missing values to 0, computes derived power (V * I), persists to SQLite,
-and evaluates backend diagnostic rules.
+Telemetry ingestion: validation results -> SoC -> SQLite -> rules.
+
+- Detects sequence duplicates and gaps per device.
+- Stamps ``received_at`` on every packet (backend clock, with the browser time-sync offset).
+  When the device timestamp is missing or before 2020 (the ESP32 has no clock), the
+  received time is the effective sample time used for SoC integration and ordering.
+- Never coerces missing values to 0; power is derived only from valid V and I.
+- SoC advances only after the row is committed: a failed insert leaves SoC untouched.
+- Diagnostic events are stored on transitions only (a rule starts firing or changes
+  severity), with IDs that include the device and a UUID, so devices and reboots never collide.
+- Thread-safe: the HTTP route and the serial bridge call it from worker threads.
 """
 from __future__ import annotations
 
 import json
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database.models import DiagnosticEventORM, TelemetryRecordORM
-from app.diagnostics.rule_engine import BackendDiagnosticRuleEngine, RuleResult
+from app.diagnostics.alert_rules import CRITICAL, WARNING, AlertRuleResult, AlertRuleTracker, RuleInputs
 from app.schemas.telemetry import DataSourceType, TelemetryPacketV1
 from app.telemetry.soc_service import CoulombCountingSoCService
+from app.utils.clock import MIN_PLAUSIBLE_TIME, BackendClock, epoch_ms, parse_iso_utc
 from app.utils.logging_config import emit_log
+
+
+class IngestionError(RuntimeError):
+    """The packet was valid but could not be stored (e.g. database error)."""
 
 
 @dataclass
@@ -30,32 +44,138 @@ class IngestionResult:
     validation_warnings: List[str] = field(default_factory=list)
     record_id: Optional[int] = None
     snapshot: Optional[Dict[str, Any]] = None
-    triggered_rules: List[RuleResult] = field(default_factory=list)
+    # Every rule firing on this packet, and the subset that just started (or changed severity)
+    triggered_rules: List[AlertRuleResult] = field(default_factory=list)
+    new_alerts: List[AlertRuleResult] = field(default_factory=list)
+    effective_ts_ms: Optional[int] = None
+
+
+def group_voltages_of(packet: TelemetryPacketV1) -> Optional[List[Optional[float]]]:
+    return packet.group_voltages if packet.group_voltages is not None else packet.cell_voltages
+
+
+def rule_inputs_for(
+    packet: Optional[TelemetryPacketV1],
+    stream_age_s: Optional[float],
+    bms_age_s: Optional[float],
+) -> RuleInputs:
+    """The alert rules' view of a packet (None = no packet ever received)."""
+    if packet is None:
+        return RuleInputs(None, None, None, [], [], {}, (None, None, None), None, False, None)
+    stream_up = stream_age_s is not None and stream_age_s <= settings.thresholds.pi_link_lost_seconds
+    if not stream_up:
+        # Link lost: the last packet is history, not a reading. Only the link rules are judged;
+        # the value rules become NOT_EVALUATED, as on the dashboard, whose values show "--".
+        return RuleInputs(packet.source.value, None, None, [], [], {}, (None, None, None), stream_age_s, False, bms_age_s)
+    acc = packet.accelerometer
+    return RuleInputs(
+        source=packet.source.value,
+        pack_voltage=packet.pack_voltage,
+        pack_current=packet.pack_current,
+        group_voltages=list(group_voltages_of(packet) or []),
+        bms_cell_voltages=list(packet.bms.cell_voltages or []) if packet.bms is not None else [],
+        temperatures=dict(packet.temperatures),
+        accel=(acc.x, acc.y, acc.z),
+        stream_age_s=stream_age_s,
+        stream_up=True,
+        bms_age_s=bms_age_s,
+    )
+
+
+def alert_message(r: AlertRuleResult, data_source: str) -> Dict[str, Any]:
+    """`diagnostic_alert` WebSocket payload (rule fields plus the legacy event names)."""
+    return {
+        **r.to_dict(),
+        "rule_id": r.id,
+        "rule_name": r.name,
+        "severity": r.state,
+        "source_component": r.target_id,
+        "observed_value": r.observed_label,
+        "configured_threshold": r.threshold_label,
+        "data_source": data_source,
+    }
+
+
+def imbalance_mv_of(groups: Optional[List[Optional[float]]]) -> Optional[float]:
+    """max - min of the group voltages, only when every group of the pack has a value."""
+    if not groups or len(groups) != settings.battery.series_groups:
+        return None
+    if any(v is None for v in groups):
+        return None
+    values = [float(v) for v in groups]  # type: ignore[arg-type]
+    return round((max(values) - min(values)) * 1000.0, 1)
 
 
 class TelemetryIngestionService:
     def __init__(
         self,
         soc_service: CoulombCountingSoCService,
-        rule_engine: BackendDiagnosticRuleEngine,
+        rules: AlertRuleTracker,
+        clock: BackendClock,
     ) -> None:
         self.soc_service = soc_service
-        self.rule_engine = rule_engine
+        self.rules = rules
+        self.clock = clock
+        self._lock = threading.RLock()
         self.active_source: Optional[DataSourceType] = None
         self.last_packet: Optional[TelemetryPacketV1] = None
         self.last_snapshot: Optional[Dict[str, Any]] = None
         self.last_received_monotonic: Optional[float] = None
         self.last_received_iso: Optional[str] = None
         self.last_sequence_by_device: Dict[str, int] = {}
+        # (device_id, rule_id) -> WARNING / CRITICAL for rules currently firing
+        self.active_rules: Dict[Tuple[str, str], str] = {}
+        self.last_bms_frame_monotonic: Optional[float] = None
         self.accepted_count: int = 0
         self.rejected_count: int = 0
         self.duplicate_count: int = 0
         self.sequence_gap_count: int = 0
 
+    # ------------------------------------------------------------------ status
+    def note_rejected(self) -> None:
+        with self._lock:
+            self.rejected_count += 1
+
     def freshness_age_seconds(self) -> Optional[float]:
         if self.last_received_monotonic is None:
             return None
         return round(time.monotonic() - self.last_received_monotonic, 2)
+
+    def bms_age_seconds(self) -> Optional[float]:
+        if self.last_bms_frame_monotonic is None:
+            return None
+        return round(time.monotonic() - self.last_bms_frame_monotonic, 2)
+
+    def evaluate_rules_now(self, db: Optional[Session] = None) -> List[AlertRuleResult]:
+        """Re-evaluates the rules on the last packet with the current link ages (the time-based
+        rules change without a new packet). With a session, rules that start firing are stored."""
+        with self._lock:
+            packet = self.last_packet
+            device = packet.device_id if packet is not None else "NO-DEVICE"
+            results, started = self.rules.preview(device, rule_inputs_for(packet, self.freshness_age_seconds(), self.bms_age_seconds()))
+            if db is not None:
+                now_iso = self.clock.now().isoformat()
+                for tr in started:
+                    db.add(
+                        DiagnosticEventORM(
+                            event_id=f"EVT-{device}-{tr.id}-{uuid.uuid4().hex}",
+                            rule_id=tr.id,
+                            severity=tr.state,
+                            source_component=tr.target_id,
+                            timestamp=now_iso,
+                            observed_value=tr.observed_label,
+                            configured_threshold=tr.threshold_label,
+                            explanation=tr.explanation,
+                            data_source=packet.source.value if packet is not None else "UNAVAILABLE",
+                            event_state="ACTIVE",
+                        )
+                    )
+                db.commit()
+                self.rules.commit(device, results)
+                for key in [k for k in self.active_rules if k[0] == device]:
+                    del self.active_rules[key]
+                self.active_rules.update({(device, r.id): r.state for r in results if r.state in (WARNING, CRITICAL)})
+            return results
 
     def freshness_state(self) -> str:
         age = self.freshness_age_seconds()
@@ -65,29 +185,63 @@ class TelemetryIngestionService:
             return "STALE"
         return "LIVE"
 
+    # --------------------------------------------------------------- checks
     def _check_bounds(self, packet: TelemetryPacketV1) -> List[str]:
         warnings: List[str] = []
         bounds = settings.sensor_validation_bounds
 
-        if packet.pack_voltage is not None:
-            lo, hi = bounds["pack_voltage"]
-            if not (lo <= packet.pack_voltage <= hi):
-                warnings.append(f"pack_voltage={packet.pack_voltage} outside [{lo}, {hi}] V")
+        def check(label: str, value: Optional[float], key: str, unit: str) -> None:
+            if value is None:
+                return
+            lo, hi = bounds[key]
+            if not (lo <= value <= hi):
+                warnings.append(f"{label}={value} outside [{lo}, {hi}] {unit}")
 
-        if packet.pack_current is not None:
-            lo, hi = bounds["pack_current"]
-            if not (lo <= packet.pack_current <= hi):
-                warnings.append(f"pack_current={packet.pack_current} outside [{lo}, {hi}] A")
-
-        t_lo, t_hi = bounds["temperature"]
+        check("pack_voltage", packet.pack_voltage, "pack_voltage_v", "V")
+        check("pack_current", packet.pack_current, "pack_current_a", "A")
+        check("current_acs758", packet.current_acs758, "pack_current_a", "A")
         for probe_id, temp_val in packet.temperatures.items():
-            if temp_val is not None and not (t_lo <= temp_val <= t_hi):
-                warnings.append(f"{probe_id}={temp_val} outside [{t_lo}, {t_hi}] C")
+            check(probe_id, temp_val, "temperature_c", "C")
 
+        groups = group_voltages_of(packet)
+        if groups is not None:
+            expected = settings.battery.series_groups
+            if len(groups) != expected:
+                warnings.append(
+                    f"group_voltages has {len(groups)} value(s); expected {expected} (G1..G{expected})"
+                )
+            for idx, cell_v in enumerate(groups):
+                check(f"group_voltages[G{idx + 1}]", cell_v, "cell_voltage_v", "V")
+
+        if packet.bms is not None and packet.bms.cell_voltages:
+            for idx, cell_v in enumerate(packet.bms.cell_voltages):
+                check(f"bms.cell_voltages[{idx + 1}]", cell_v, "cell_voltage_v", "V")
+
+        for label, vector, key, unit in (
+            ("accelerometer", packet.accelerometer, "accel_g", "g"),
+            ("gyroscope", packet.gyroscope, "gyro_dps", "dps"),
+        ):
+            for axis in ("x", "y", "z"):
+                check(f"{label}.{axis}", getattr(vector, axis), key, unit)
         return warnings
 
-    def ingest_packet(self, packet: TelemetryPacketV1, db: Session) -> IngestionResult:
-        # Check sequence duplicates & gaps per device
+    def _effective_time(self, packet: TelemetryPacketV1, received: datetime) -> Tuple[datetime, Optional[str]]:
+        """Device time when it is plausible (>= 2020), otherwise the receive time."""
+        if packet.timestamp is None:
+            return received, None
+        device_ts = parse_iso_utc(packet.timestamp)
+        if device_ts < MIN_PLAUSIBLE_TIME:
+            return received, packet.timestamp
+        return device_ts, packet.timestamp
+
+    # ---------------------------------------------------------------- ingest
+    def ingest_packet(
+        self, packet: TelemetryPacketV1, db: Session, channel: str = "HTTP"
+    ) -> IngestionResult:
+        with self._lock:
+            return self._ingest_locked(packet, db, channel)
+
+    def _ingest_locked(self, packet: TelemetryPacketV1, db: Session, channel: str) -> IngestionResult:
         prev_seq = self.last_sequence_by_device.get(packet.device_id)
         if prev_seq is not None and packet.sequence == prev_seq:
             self.duplicate_count += 1
@@ -106,39 +260,52 @@ class TelemetryIngestionService:
         gap = 0
         if prev_seq is not None and packet.sequence > prev_seq + 1:
             gap = packet.sequence - prev_seq - 1
-            self.sequence_gap_count += gap
             emit_log(
                 "TELEMETRY",
-                f"Sequence gap of {gap} packet(s) detected for {packet.device_id} ({prev_seq} -> {packet.sequence})",
+                f"Sequence gap of {gap} packet(s) for {packet.device_id} ({prev_seq} -> {packet.sequence})",
                 level="WARNING",
             )
 
         warnings = self._check_bounds(packet)
+        received = self.clock.now()
+        received_iso = received.isoformat()
+        effective, device_ts = self._effective_time(packet, received)
+        effective_iso = effective.isoformat()
+        effective_ms = epoch_ms(effective)
 
-        # Derived power calculation strictly from valid V and I (never fabricate if missing)
         derived_power: Optional[float] = packet.power
         if packet.pack_voltage is not None and packet.pack_current is not None:
             derived_power = round(packet.pack_voltage * packet.pack_current, 2)
 
-        soc_res = self.soc_service.update(
-            timestamp_iso=packet.timestamp,
-            pack_current_a=packet.pack_current,
-            pack_voltage_v=packet.pack_voltage,
-            incoming_soc_hint=packet.state_of_charge,
-        )
+        # Starting point for an uninitialised coulomb counter: the packet's own SoC, else the
+        # DALY's SoC (its own estimate). Used once; after that the backend integrates current and
+        # recalibrates at full charge. The result stays ESTIMATED and uncalibrated.
+        soc_hint = packet.state_of_charge
+        if soc_hint is None and packet.bms is not None and packet.bms.has_frame():
+            soc_hint = packet.bms.soc
+        soc_step = self.soc_service.prepare(effective, packet.pack_current, packet.pack_voltage, soc_hint)
+        groups = group_voltages_of(packet)
+        imbalance = imbalance_mv_of(groups)
+        bms_dump = packet.bms.model_dump() if packet.bms is not None else None
 
-        now_iso = datetime.now(timezone.utc).isoformat()
         record = TelemetryRecordORM(
             schema_version=packet.schema_version,
             device_id=packet.device_id,
             sequence=packet.sequence,
-            timestamp=packet.timestamp,
-            received_at=now_iso,
+            timestamp=effective_iso,
+            ts_ms=effective_ms,
+            received_at=received_iso,
+            device_timestamp=device_ts,
+            uptime_ms=packet.uptime_ms,
             source=packet.source.value,
+            ingest_channel=channel,
             pack_voltage=packet.pack_voltage,
             pack_current=packet.pack_current,
             power=derived_power,
-            soc_estimate=soc_res.soc_pct,
+            soc_estimate=soc_step.result.soc_pct,
+            current_acs758=packet.current_acs758,
+            load_on=packet.load_on,
+            imbalance_mv=imbalance,
             temp_01=packet.temperatures.get("TEMP-01"),
             temp_02=packet.temperatures.get("TEMP-02"),
             temp_03=packet.temperatures.get("TEMP-03"),
@@ -149,46 +316,59 @@ class TelemetryIngestionService:
             gyro_x=packet.gyroscope.x,
             gyro_y=packet.gyroscope.y,
             gyro_z=packet.gyroscope.z,
-            cell_voltages_json=json.dumps(packet.cell_voltages) if packet.cell_voltages is not None else None,
+            cell_voltages_json=json.dumps(groups) if groups is not None else None,
+            bms_json=json.dumps(bms_dump) if bms_dump is not None else None,
             sensor_status_json=json.dumps(packet.sensor_status),
             validity_json=json.dumps(packet.validity),
         )
         db.add(record)
 
-        # Evaluate diagnostic rules and store newly triggered events
-        rule_results = self.rule_engine.evaluate(packet, freshness_age_sec=0.0)
-        triggered = [r for r in rule_results if r.outcome == "TRIGGERED"]
-        for tr in triggered:
-            evt_id = f"EVT-{tr.rule_id}-{packet.sequence}"
-            exists = (
-                db.query(DiagnosticEventORM)
-                .filter(DiagnosticEventORM.event_id == evt_id)
-                .first()
-            )
-            if not exists:
-                db.add(
-                    DiagnosticEventORM(
-                        event_id=evt_id,
-                        rule_id=tr.rule_id,
-                        severity=tr.severity,
-                        source_component=tr.source_component,
-                        timestamp=packet.timestamp,
-                        observed_value=tr.observed_value,
-                        configured_threshold=tr.configured_threshold,
-                        explanation=tr.explanation,
-                        data_source=tr.data_source,
-                        event_state="ACTIVE",
-                    )
+        # Rules (the shared rule set, with hysteresis): store an event only when a rule starts
+        # firing or changes level.
+        has_bms_frame = packet.bms is not None and packet.bms.has_frame()
+        bms_age = 0.0 if has_bms_frame else self.bms_age_seconds()
+        rule_results, new_alerts = self.rules.preview(packet.device_id, rule_inputs_for(packet, 0.0, bms_age))
+        triggered = [r for r in rule_results if r.state in (WARNING, CRITICAL)]
+        now_active: Dict[Tuple[str, str], str] = {(packet.device_id, r.id): r.state for r in triggered}
+        for tr in new_alerts:
+            db.add(
+                DiagnosticEventORM(
+                    event_id=f"EVT-{packet.device_id}-{tr.id}-{uuid.uuid4().hex}",
+                    rule_id=tr.id,
+                    severity=tr.state,
+                    source_component=tr.target_id,
+                    timestamp=effective_iso,
+                    observed_value=tr.observed_label,
+                    configured_threshold=tr.threshold_label,
+                    explanation=tr.explanation,
+                    data_source=packet.source.value,
+                    event_state="ACTIVE",
                 )
+            )
 
-        db.commit()
-        db.refresh(record)
+        try:
+            db.commit()
+            db.refresh(record)
+        except Exception as exc:  # noqa: BLE001 - any storage failure rejects the packet
+            db.rollback()
+            self.rejected_count += 1
+            emit_log("DATABASE", f"Packet {packet.device_id}#{packet.sequence} not stored: {exc}", level="ERROR")
+            raise IngestionError("Telemetry packet could not be stored") from exc
 
+        # Committed: only now advance SoC and the runtime state.
+        self.soc_service.apply(soc_step)
+        self.sequence_gap_count += gap
         self.last_sequence_by_device[packet.device_id] = packet.sequence
+        self.rules.commit(packet.device_id, rule_results)
+        if has_bms_frame:
+            self.last_bms_frame_monotonic = time.monotonic()
+        for key in [k for k in self.active_rules if k[0] == packet.device_id]:
+            del self.active_rules[key]
+        self.active_rules.update(now_active)
         self.active_source = packet.source
         self.last_packet = packet
         self.last_received_monotonic = time.monotonic()
-        self.last_received_iso = now_iso
+        self.last_received_iso = received_iso
         self.accepted_count += 1
 
         snapshot: Dict[str, Any] = {
@@ -196,35 +376,37 @@ class TelemetryIngestionService:
             "schema_version": packet.schema_version,
             "device_id": packet.device_id,
             "sequence": packet.sequence,
-            "timestamp": packet.timestamp,
-            "received_at": now_iso,
+            "timestamp": effective_iso,
+            "received_at": received_iso,
+            "device_timestamp": device_ts,
+            "uptime_ms": packet.uptime_ms,
             "source": packet.source.value,
+            "ingest_channel": channel,
             "freshness": "LIVE",
             "pack_voltage": packet.pack_voltage,
             "pack_current": packet.pack_current,
             "power": derived_power,
-            "state_of_charge": soc_res.soc_pct,
-            "soc_status": soc_res.status,
+            "state_of_charge": soc_step.result.soc_pct,
+            "soc_status": soc_step.result.status,
             "temperatures": {
                 "TEMP-01": record.temp_01,
                 "TEMP-02": record.temp_02,
                 "TEMP-03": record.temp_03,
                 "TEMP-04": record.temp_04,
             },
-            "accelerometer": {
-                "x": record.accel_x,
-                "y": record.accel_y,
-                "z": record.accel_z,
-            },
-            "gyroscope": {
-                "x": record.gyro_x,
-                "y": record.gyro_y,
-                "z": record.gyro_z,
-            },
-            "cell_voltages": packet.cell_voltages,
+            "accelerometer": {"x": record.accel_x, "y": record.accel_y, "z": record.accel_z},
+            "gyroscope": {"x": record.gyro_x, "y": record.gyro_y, "z": record.gyro_z},
+            "cell_voltages": groups,
+            "group_voltages": groups,
+            "imbalance_mv": imbalance,
+            "current_acs758": packet.current_acs758,
+            "load_on": packet.load_on,
+            "bms": bms_dump,
             "sensor_status": packet.sensor_status,
             "validity": packet.validity,
+            "error_flags": packet.error_flags,
             "validation_warnings": warnings,
+            "rules": [r.to_dict() for r in rule_results],
         }
         self.last_snapshot = snapshot
 
@@ -236,4 +418,6 @@ class TelemetryIngestionService:
             record_id=record.id,
             snapshot=snapshot,
             triggered_rules=triggered,
+            new_alerts=new_alerts,
+            effective_ts_ms=effective_ms,
         )
