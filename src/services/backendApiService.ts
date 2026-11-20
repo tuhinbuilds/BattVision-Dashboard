@@ -1,57 +1,103 @@
-import { BATTERY_PACK_SPEC } from '../config/systemConfig';
+/**
+ * REST client for the Raspberry Pi backend and the mapping from its telemetry packets
+ * to TelemetrySnapshots. A missing value in a packet stays null: nothing here invents a
+ * 0, a 1 g, or a mean to fill a gap.
+ */
+import { HardwareConfig, parseBackendHardwareConfig, sensorSource } from '../config/hardware';
+import { isValidNumber, roundTo } from '../lib/format';
 import {
-  BatteryTelemetry,
-  CellGroupReading,
-  SeriesGroup,
-  TemperatureSensor,
-  TelemetryHistoryPoint,
-} from '../types/telemetry';
-import {
-  buildSensorChannelStatuses,
-  buildSubsystemStatuses,
-  buildUnavailableHardwareSeriesGroups,
-  classifyThermalZone,
-  formatTimeShort,
-} from './simulationService';
+  BmsSnapshot,
+  Measurement,
+  measurement,
+  ProbeMeasurement,
+  Provenance,
+  TelemetrySnapshot,
+  unavailable,
+} from '../types/measurement';
+import { deriveImbalanceMv } from './snapshotBuilders';
 
 export interface BackendHealthSnapshot {
   reachable: boolean;
-  systemId: string;
-  databaseConnected: boolean;
-  telemetryRecordsCount: number;
+  systemId: string | null;
+  databaseConnected: boolean | null;
+  telemetryRecordsCount: number | null;
   activeSource: string | null;
-  freshness: string;
-  websocketClients: number;
-  mlStatus: string;
-  bmsStatus: string;
+  freshness: string | null;
+  websocketClients: number | null;
+  mlStatus: string | null;
+  bmsStatus: string | null;
 }
 
+/** `backend_status` WebSocket message (sent once on connect). */
+export interface BackendStatusMessage {
+  systemId: string | null;
+  activeSource: string | null;
+  freshness: string | null;
+  mlStatus: string | null;
+  bmsStatus: string | null;
+}
+
+/** `diagnostic_alert` WebSocket message: one triggered backend rule. */
+export interface BackendDiagnosticAlert {
+  ruleId: string;
+  ruleName: string;
+  outcome: string;
+  severity: string;
+  sourceComponent: string;
+  observedValue: string;
+  configuredThreshold: string;
+  explanation: string;
+  dataSource: string;
+  receivedAt: number;
+}
+
+interface Vec3Payload {
+  x?: number | null;
+  y?: number | null;
+  z?: number | null;
+}
+
+/** Telemetry packet as broadcast by the backend (v1.0, plus the optional v1.1 fields). */
 export interface BackendTelemetryPayload {
   id?: number;
-  schema_version: string;
-  device_id: string;
-  sequence: number;
-  timestamp: string;
-  source: string;
+  schema_version?: string;
+  device_id?: string;
+  sequence?: number;
+  timestamp?: string;
+  received_at?: string;
+  source?: string;
   freshness?: string;
-  pack_voltage: number | null;
-  pack_current: number | null;
-  power: number | null;
-  state_of_charge: number | null;
-  temperatures: Record<string, number | null>;
-  accelerometer: { x: number | null; y: number | null; z: number | null };
-  gyroscope: { x: number | null; y: number | null; z: number | null };
+  pack_voltage?: number | null;
+  pack_current?: number | null;
+  power?: number | null;
+  state_of_charge?: number | null;
+  soc_status?: string;
+  temperatures?: Record<string, number | null> | null;
+  accelerometer?: Vec3Payload | null;
+  gyroscope?: Vec3Payload | null;
+  /** v1.0: the series-group voltages. */
   cell_voltages?: (number | null)[] | null;
+  /** v1.1 name for the same thing. */
+  group_voltages?: (number | null)[] | null;
+  current_acs758?: number | null;
+  load_on?: boolean | null;
+  bms?: {
+    cell_voltages?: (number | null)[] | null;
+    soc?: number | null;
+    chg_mos?: boolean | null;
+    dsg_mos?: boolean | null;
+    cycles?: number | null;
+  } | null;
   sensor_status?: Record<string, string>;
 }
 
 export function getBackendHttpBase(): string {
-  const envBase = (import.meta as unknown as { env?: Record<string, string | undefined> }).env
-    ?.VITE_API_BASE_URL;
+  const envBase = import.meta.env.VITE_API_BASE_URL;
   if (envBase) return envBase.replace(/\/$/, '');
   if (typeof window !== 'undefined') {
-    // When served directly by the backend or in production (not Vite dev ports 5173 / 3000 / 4173)
-    if (window.location.port !== '5173' && window.location.port !== '3000' && window.location.port !== '4173') {
+    // Served by the backend itself (not a Vite dev/preview port): same origin.
+    const port = window.location.port;
+    if (port !== '5173' && port !== '3000' && port !== '4173') {
       return window.location.origin;
     }
   }
@@ -59,8 +105,19 @@ export function getBackendHttpBase(): string {
 }
 
 export function getBackendWsUrl(): string {
-  const httpBase = getBackendHttpBase();
-  return `${httpBase.replace(/^http/, 'ws')}/ws/telemetry`;
+  return `${getBackendHttpBase().replace(/^http/, 'ws')}/ws/telemetry`;
+}
+
+function str(v: unknown): string | null {
+  return typeof v === 'string' && v.length ? v : null;
+}
+
+function num(v: unknown): number | null {
+  return isValidNumber(v) ? v : null;
+}
+
+function bool(v: unknown): boolean | null {
+  return typeof v === 'boolean' ? v : null;
 }
 
 export async function fetchBackendHealth(): Promise<BackendHealthSnapshot | null> {
@@ -69,18 +126,31 @@ export async function fetchBackendHealth(): Promise<BackendHealthSnapshot | null
       signal: AbortSignal.timeout(2000),
     });
     if (!res.ok) return null;
-    const body = await res.json();
+    const body = (await res.json()) as Record<string, unknown>;
     return {
       reachable: true,
-      systemId: body.system_id ?? 'BATTVISION-EDGE-01',
-      databaseConnected: Boolean(body.database_connected),
-      telemetryRecordsCount: Number(body.telemetry_records_count ?? 0),
-      activeSource: body.active_source ?? null,
-      freshness: body.freshness ?? 'OFFLINE',
-      websocketClients: Number(body.websocket_clients ?? 0),
-      mlStatus: body.ml_status ?? 'MODEL_NOT_DEPLOYED',
-      bmsStatus: body.bms_status ?? 'NOT_CONFIGURED',
+      systemId: str(body.system_id),
+      databaseConnected: bool(body.database_connected),
+      telemetryRecordsCount: num(body.telemetry_records_count),
+      activeSource: str(body.active_source),
+      freshness: str(body.freshness),
+      websocketClients: num(body.websocket_clients),
+      mlStatus: str(body.ml_status),
+      bmsStatus: str(body.bms_status),
     };
+  } catch {
+    return null;
+  }
+}
+
+/** GET /api/v1/config: the backend's copy of shared/hardware.json, or null. */
+export async function fetchBackendHardwareConfig(): Promise<HardwareConfig | null> {
+  try {
+    const res = await fetch(`${getBackendHttpBase()}/api/v1/config`, {
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return null;
+    return parseBackendHardwareConfig(await res.json());
   } catch {
     return null;
   }
@@ -92,264 +162,386 @@ export async function fetchBackendHistory(limit = 60): Promise<BackendTelemetryP
       signal: AbortSignal.timeout(3000),
     });
     if (!res.ok) return [];
-    const body = await res.json();
-    return Array.isArray(body.records) ? body.records : [];
+    const body = (await res.json()) as { records?: unknown };
+    if (!Array.isArray(body.records)) return [];
+    return body.records.map(parseTelemetryPayload).filter((r): r is BackendTelemetryPayload => r !== null);
   } catch {
     return [];
   }
 }
 
-const PROBE_ZONES = [
-  { id: 'TEMP-01', probeId: 'T1', title: 'Zone A · Negative Bus Side', sub: 'Illustrative placement near S1-S2 banks' },
-  { id: 'TEMP-02', probeId: 'T2', title: 'Zone B · Inner Core Left', sub: 'Illustrative placement near S3-S4 banks' },
-  { id: 'TEMP-03', probeId: 'T3', title: 'Zone C · Inner Core Right', sub: 'Illustrative placement near S5-S6 banks' },
-  { id: 'TEMP-04', probeId: 'T4', title: 'Zone D · Positive Bus Side', sub: 'Illustrative placement near S7-S8 banks' },
-] as const;
+export function parseTelemetryPayload(data: unknown): BackendTelemetryPayload | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  return data as BackendTelemetryPayload;
+}
+
+export function parseBackendStatus(data: unknown): BackendStatusMessage | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  return {
+    systemId: str(d.system_id),
+    activeSource: str(d.active_source),
+    freshness: str(d.freshness),
+    mlStatus: str(d.ml_status),
+    bmsStatus: str(d.bms_status),
+  };
+}
+
+export function parseDiagnosticAlert(data: unknown, receivedAt: number): BackendDiagnosticAlert | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  const ruleId = str(d.rule_id);
+  if (!ruleId) return null;
+  return {
+    ruleId,
+    ruleName: str(d.rule_name) ?? ruleId,
+    outcome: str(d.outcome) ?? 'TRIGGERED',
+    severity: str(d.severity) ?? 'WARNING',
+    sourceComponent: str(d.source_component) ?? '',
+    observedValue: str(d.observed_value) ?? '',
+    configuredThreshold: str(d.configured_threshold) ?? '',
+    explanation: str(d.explanation) ?? '',
+    dataSource: str(d.data_source) ?? '',
+    receivedAt,
+  };
+}
+
+export interface BackendSnapshotContext {
+  /** Dashboard clock when the packet arrived. */
+  receivedAt: number;
+  /** Receive time of the previous DALY frame, carried over while BMS data is missing. */
+  prevBmsLastFrameAt: number | null;
+}
+
+const MIN_PLAUSIBLE_EPOCH_MS = Date.UTC(2020, 0, 1);
 
 /**
- * Converts a validated Python backend WebSocket/REST packet into the shared BatteryTelemetry
- * contract while preserving null/missing sensor channels honestly.
+ * Maps a backend packet to a snapshot.
+ * - Packets the backend marks SIMULATION are SIMULATED, everything else MEASURED.
+ * - SoC is coulomb-counted by the backend, so it is ESTIMATED.
+ * - null (or a non-finite number) stays null with provenance UNAVAILABLE.
  */
-export function mapBackendPayloadToTelemetry(p: BackendTelemetryPayload): {
-  frame: BatteryTelemetry;
-  historyPoint: TelemetryHistoryPoint;
-} {
-  const parsedMs = Date.parse(p.timestamp);
-  const epochMs = Number.isNaN(parsedMs) ? Date.now() : parsedMs;
-  const timeLabel = formatTimeShort(epochMs);
+export function snapshotFromBackendPacket(
+  p: BackendTelemetryPayload,
+  hw: HardwareConfig,
+  ctx: BackendSnapshotContext
+): TelemetrySnapshot {
+  const parsedMs = typeof p.timestamp === 'string' ? Date.parse(p.timestamp) : NaN;
+  // The ESP32 has no clock: a missing or pre-2020 device time falls back to the receive time.
+  const at = Number.isFinite(parsedMs) && parsedMs >= MIN_PLAUSIBLE_EPOCH_MS ? parsedMs : ctx.receivedAt;
+
   const isBackendSim = p.source === 'SIMULATION';
-  const sourceLabel = isBackendSim ? 'DEMO' : 'HARDWARE';
+  const base: Exclude<Provenance, 'UNAVAILABLE'> = isBackendSim ? 'SIMULATED' : 'MEASURED';
+  const via = isBackendSim ? 'Backend simulated sender, modelling ' : '';
+  const src = (sensorId: string): string => `${via}${sensorSource(hw, sensorId)}`;
+  const m = <T>(value: T | null, sensorId: string, missing: string): Measurement<T> =>
+    value === null ? unavailable<T>(missing) : measurement(value, base, src(sensorId), at);
 
-  const validTemps = PROBE_ZONES.map((z) => p.temperatures?.[z.id]).filter(
-    (v): v is number => typeof v === 'number' && Number.isFinite(v)
+  const packVoltage = m(num(p.pack_voltage), 'INA226', 'INA226 voltage missing in packet');
+  const packCurrent = m(num(p.pack_current), 'INA226', 'INA226 current missing in packet');
+
+  let powerValue = num(p.power);
+  if (powerValue === null && packVoltage.value !== null && packCurrent.value !== null) {
+    powerValue = roundTo(packVoltage.value * packCurrent.value, 2);
+  }
+  const power: Measurement =
+    powerValue === null
+      ? unavailable('Needs pack voltage and current')
+      : measurement(powerValue, base, `${via}V × I of ${sensorSource(hw, 'INA226')}`, at);
+
+  const socValue = num(p.state_of_charge);
+  const soc: Measurement =
+    socValue === null
+      ? unavailable('SoC not initialised by the backend')
+      : measurement(
+          socValue,
+          isBackendSim ? 'SIMULATED' : 'ESTIMATED',
+          `${via}Backend coulomb counting on INA226 current`,
+          at
+        );
+
+  const rawGroups = Array.isArray(p.group_voltages) ? p.group_voltages : p.cell_voltages;
+  const groupsOk = Array.isArray(rawGroups) && rawGroups.length === hw.pack.seriesCount;
+  const groupVoltages: Measurement[] = Array.from({ length: hw.pack.seriesCount }, (_, i) =>
+    groupsOk
+      ? m(num(rawGroups[i]), 'ADS1115', `Group S${i + 1} voltage missing in packet`)
+      : unavailable('Packet carries no series-group voltages')
   );
-  const meanTemp = validTemps.length
-    ? Number((validTemps.reduce((a, b) => a + b, 0) / validTemps.length).toFixed(1))
-    : 0;
-  const maxTemp = validTemps.length ? Math.max(...validTemps) : 0;
-  const minTemp = validTemps.length ? Math.min(...validTemps) : 0;
 
-  const temperatureSensors: TemperatureSensor[] = PROBE_ZONES.map((z) => {
-    const val = p.temperatures?.[z.id];
-    const valid = typeof val === 'number' && Number.isFinite(val);
+  const temperatures: ProbeMeasurement[] = hw.probes.map((probe) => {
+    const value = num(p.temperatures?.[probe.packetKey]);
     return {
-      id: z.id,
-      probeCode: z.probeId,
-      hardwareModel: 'DS18B20',
-      zoneTitle: z.title,
-      zoneSubtitle: z.sub,
-      illustrativePlacement: true,
-      temperatureC: valid ? val : null,
-      status: valid ? classifyThermalZone(val) : 'UNAVAILABLE',
-      freshnessSeconds: valid ? 0 : null,
-      timestamp: valid ? p.timestamp : null,
-      dataSource: valid ? sourceLabel : 'UNAVAILABLE',
+      ...m(value, 'DS18B20', `${probe.id} missing in packet`),
+      probeId: probe.id,
     };
   });
 
-  // Series groups only if 8 group voltages were supplied by backend packet
-  const suppliedCells =
-    Array.isArray(p.cell_voltages) && p.cell_voltages.length === 8
-      ? p.cell_voltages
-      : null;
+  const vec = (v: Vec3Payload | null | undefined, missing: string) => ({
+    x: m(num(v?.x), 'MPU6050', missing),
+    y: m(num(v?.y), 'MPU6050', missing),
+    z: m(num(v?.z), 'MPU6050', missing),
+  });
+  const accel = vec(p.accelerometer, 'MPU6050 acceleration missing in packet');
+  const gyro = vec(p.gyroscope, 'MPU6050 rotation missing in packet');
 
-  let seriesGroups: SeriesGroup[] = buildUnavailableHardwareSeriesGroups();
-  let cellVoltages: CellGroupReading[] = Array.from({ length: 8 }, (_, idx) => ({
-    groupIndex: idx + 1,
-    label: `S${idx + 1}`,
-    voltage: 0,
-    deltaFromMeanMv: 0,
-    balancing: false,
-  }));
-  let cellDeltaMv = 0;
-
-  if (suppliedCells && suppliedCells.every((v) => typeof v === 'number')) {
-    const nums = suppliedCells as number[];
-    const mean = nums.reduce((a, b) => a + b, 0) / nums.length;
-    cellDeltaMv = Math.round((Math.max(...nums) - Math.min(...nums)) * 1000);
-    cellVoltages = nums.map((v, idx) => ({
-      groupIndex: idx + 1,
-      label: `S${idx + 1}`,
-      voltage: Number(v.toFixed(3)),
-      deltaFromMeanMv: Math.round((v - mean) * 1000),
-      balancing: false,
-    }));
-    seriesGroups = cellVoltages.map((cv) => ({
-      id: cv.label,
-      groupIndex: cv.groupIndex,
-      parallelCellCount: 4,
-      nominalVoltageV: BATTERY_PACK_SPEC.cellNominalVoltageV,
-      nominalCapacityAh: BATTERY_PACK_SPEC.nominalCapacityAh,
-      cells: [1, 2, 3, 4].map((pi) => ({
-        id: `${cv.label}-C${pi}`,
-        seriesGroupId: cv.label,
-        groupIndex: cv.groupIndex,
-        parallelIndex: pi,
-        format: '32700',
-        nominalVoltageV: BATTERY_PACK_SPEC.cellNominalVoltageV,
-        nominalCapacityAh: BATTERY_PACK_SPEC.cellCapacityAh,
-        measurement: {
-          available: false,
-          voltageV: null,
-          dataSource: sourceLabel,
-          note: 'Individual cell voltage is not independently measured. All 4 parallel cells share the parent series-group electrical potential.',
-        },
-      })),
-      measurement: {
-        available: true,
-        voltageV: cv.voltage,
-        deltaFromMeanMv: cv.deltaFromMeanMv,
-        status: cv.voltage > 3.55 ? 'ELEVATED' : cv.voltage < 2.85 ? 'LOW' : 'NOMINAL',
-        dataSource: sourceLabel,
-        timestamp: p.timestamp,
-      },
-    }));
+  // Vibration RMS needs all three axes; gravity is removed from Z.
+  let vibrationRmsG: Measurement = unavailable('Needs all three acceleration axes');
+  if (accel.x.value !== null && accel.y.value !== null && accel.z.value !== null) {
+    const dz = accel.z.value - 1;
+    vibrationRmsG = measurement(
+      roundTo(Math.sqrt((accel.x.value ** 2 + accel.y.value ** 2 + dz ** 2) / 3), 4),
+      base,
+      `${via}RMS of ${sensorSource(hw, 'MPU6050')}`,
+      at
+    );
   }
 
-  const ax = p.accelerometer?.x ?? 0;
-  const ay = p.accelerometer?.y ?? 0;
-  const az = p.accelerometer?.z ?? 1;
-  const rms = Number(Math.sqrt((ax * ax + ay * ay + (az - 1) * (az - 1)) / 3).toFixed(3));
-  const gx = p.gyroscope?.x ?? 0;
-  const gy = p.gyroscope?.y ?? 0;
-  const gz = p.gyroscope?.z ?? 0;
-
-  const packVoltage = p.pack_voltage ?? 0;
-  const packCurrent = p.pack_current ?? 0;
-  const power =
-    p.power !== null && p.power !== undefined
-      ? p.power
-      : Number((packVoltage * packCurrent).toFixed(1));
-  const soc = p.state_of_charge ?? 0;
-
-  const subsystems = buildSubsystemStatuses().map((sub) => {
-    if (sub.id === 'edge-sbc' || sub.id === 'local-db') {
-      return {
-        ...sub,
-        status: 'CONNECTED' as const,
-        detail: `Python FastAPI + SQLite live (${p.device_id} seq #${p.sequence})`,
+  // DALY data arrives in the optional `bms` block (packet schema 1.1).
+  const bmsCells = p.bms && Array.isArray(p.bms.cell_voltages) ? p.bms.cell_voltages : null;
+  const hasBmsFrame = bmsCells !== null && bmsCells.length === hw.pack.seriesCount && bmsCells.some((v) => num(v) !== null);
+  const bmsMissing = 'No DALY frame in this packet';
+  const bms: BmsSnapshot = hasBmsFrame
+    ? {
+        cellVoltages: bmsCells.map((v, i) => m(num(v), 'DALY', `DALY cell ${i + 1} missing`)),
+        soc: m(num(p.bms?.soc), 'DALY', 'DALY SoC missing'),
+        chargeMosOn: m(bool(p.bms?.chg_mos), 'DALY', 'DALY MOSFET state missing'),
+        dischargeMosOn: m(bool(p.bms?.dsg_mos), 'DALY', 'DALY MOSFET state missing'),
+        cycleCount: m(num(p.bms?.cycles), 'DALY', 'DALY cycle count missing'),
+        lastFrameAt: ctx.receivedAt,
+      }
+    : {
+        cellVoltages: Array.from({ length: hw.pack.seriesCount }, () => unavailable(bmsMissing)),
+        soc: unavailable(bmsMissing),
+        chargeMosOn: unavailable<boolean>(bmsMissing),
+        dischargeMosOn: unavailable<boolean>(bmsMissing),
+        cycleCount: unavailable(bmsMissing),
+        lastFrameAt: ctx.prevBmsLastFrameAt,
       };
-    }
-    if (sub.id === 'esp32') {
-      return {
-        ...sub,
-        status: isBackendSim ? ('SIMULATED' as const) : ('CONNECTED' as const),
-        detail: `${p.device_id} streaming ${p.source} packets`,
-      };
-    }
-    return sub;
-  });
+  const bmsAge = bms.lastFrameAt === null ? Infinity : ctx.receivedAt - bms.lastFrameAt;
 
-  const sensorStatuses = buildSensorChannelStatuses(
-    isBackendSim ? 'DEMO' : 'HARDWARE',
-    timeLabel
-  ).map((ch) => {
-    if (ch.channel === 'CH-04' && p.temperatures?.['TEMP-03'] === null) {
-      return {
-        ...ch,
-        status: 'STALE' as const,
-        availabilityNote: 'TEMP-03 Missing (null in packet)',
-      };
-    }
-    return ch;
-  });
+  const anyValue =
+    packVoltage.value !== null ||
+    packCurrent.value !== null ||
+    groupVoltages.some((g) => g.value !== null) ||
+    temperatures.some((t) => t.value !== null);
 
-  const frame: BatteryTelemetry = {
-    timestamp: p.timestamp,
-    epochMs,
-    source: isBackendSim ? 'DEMO' : 'HARDWARE',
+  return {
+    mode: 'HARDWARE',
+    at,
+    receivedAt: ctx.receivedAt,
+    sequence: num(p.sequence),
+    deviceId: str(p.device_id),
+    stale: false,
+    provenance: anyValue ? base : 'UNAVAILABLE',
+    unavailableReason: anyValue ? null : 'The packet carried no sensor values',
     packVoltage,
     packCurrent,
     power,
-    stateOfCharge: soc,
-    temperature: meanTemp,
-    maxTemperature: maxTemp,
-    minTemperature: minTemp,
-    vibration: { x: ax, y: ay, z: az, rms },
-    accelerometer: {
-      xG: ax,
-      yG: ay,
-      zG: az,
-      xMs2: Number((ax * 9.80665).toFixed(2)),
-      yMs2: Number((ay * 9.80665).toFixed(2)),
-      zMs2: Number((az * 9.80665).toFixed(2)),
-      dynamicRmsG: rms,
+    soc,
+    groupVoltages,
+    imbalanceMv: deriveImbalanceMv(groupVoltages, bms.cellVoltages, at),
+    acsCurrent: m(num(p.current_acs758), 'ACS758-50B', 'ACS758 cross-check not in packet'),
+    temperatures,
+    accel,
+    gyro,
+    vibrationRmsG,
+    loadOn: m(bool(p.load_on), 'ADS1115', 'Load state not in packet'),
+    bms,
+    soh: unavailable('Model not deployed'),
+    rulCycles: unavailable('Model not deployed'),
+    links: {
+      backend: 'UP',
+      stream: 'UP',
+      bms: hasBmsFrame ? 'UP' : bmsAge > hw.timeouts.bmsLinkLostMs ? 'DOWN' : 'STALE',
     },
-    gyroscope: {
-      xDps: gx,
-      yDps: gy,
-      zDps: gz,
-      magnitudeDps: Number(Math.sqrt(gx * gx + gy * gy + gz * gz).toFixed(2)),
-    },
-    cellVoltages,
-    cellTemperatures: PROBE_ZONES.map((z) => ({
-      probeId: z.probeId,
-      location: z.title,
-      sensor: 'DS18B20',
-      temperature: p.temperatures?.[z.id] ?? 0,
-    })),
-    seriesGroups,
-    temperatureSensors,
-    sensorStatuses,
-    dataFreshness: p.freshness === 'STALE' ? 'STALE' : 'LIVE',
-    cellDeltaMv,
-    soh: {
-      status: 'MODEL_NOT_CONNECTED',
-      value: null,
-      unit: '%',
-      confidence: null,
-      sourceLabel: 'MODEL NOT DEPLOYED',
-      description: 'Backend ML runtime reports MODEL_NOT_DEPLOYED.',
-    },
-    rul: {
-      status: 'MODEL_NOT_CONNECTED',
-      value: null,
-      unit: 'cycles',
-      confidence: null,
-      sourceLabel: 'MODEL NOT DEPLOYED',
-      description: 'Backend ML runtime reports insufficient ageing data & no deployed model.',
-    },
-    socEstimate: {
-      status: 'DEMO_ESTIMATE',
-      value: p.state_of_charge,
-      unit: '%',
-      confidence: null,
-      sourceLabel: `BACKEND COULOMB (${p.source})`,
-      description: 'Received from Python backend Coulomb-counting SoC service.',
-    },
-    systemStatus: {
-      operatingMode: isBackendSim ? 'DEMO' : 'HARDWARE',
-      simulationProfile: 'NOMINAL_DRIVE',
-      demoScenario: 'NORMAL_OPERATION',
-      monitoringState: 'ACTIVE_SIMULATION',
-      subsystems,
-      esp32Status: isBackendSim ? 'SIMULATED' : 'CONNECTED',
-      edgeComputerStatus: 'CONNECTED',
-      bmsStatus: 'NOT_CONNECTED',
-    },
+    sim: null,
   };
+}
 
-  const historyPoint: TelemetryHistoryPoint = {
-    epochMs,
-    timeLabel,
-    packVoltage,
-    packCurrent,
-    power,
-    temperature: meanTemp,
-    stateOfCharge: soc,
-    vibrationRms: rms,
-    cellDeltaMv,
-    temp1: p.temperatures?.['TEMP-01'] ?? meanTemp,
-    temp2: p.temperatures?.['TEMP-02'] ?? meanTemp,
-    temp3: p.temperatures?.['TEMP-03'] ?? meanTemp,
-    temp4: p.temperatures?.['TEMP-04'] ?? meanTemp,
-    accXG: ax,
-    accYG: ay,
-    accZG: az,
-    gyroXDps: gx,
-    gyroYDps: gy,
-    gyroZDps: gz,
+/* ------------------------------------------------------------------ link & time */
+
+export type Esp32LinkState = 'CONNECTED' | 'NO_DATA' | 'DISCONNECTED';
+
+/** `link_status` WebSocket message / `link` in backend_status: ESP32 -> Pi link health. */
+export interface BackendLinkStatus {
+  esp32Link: Esp32LinkState | null;
+  transport: 'SERIAL' | 'HTTP' | null;
+  lastFrameAgeS: number | null;
+  framesPerS: number | null;
+  badFrames: number | null;
+  piLinkLost: boolean | null;
+  receivedAt: number;
+}
+
+export function parseLinkStatus(data: unknown, receivedAt: number): BackendLinkStatus | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  const link = d.esp32_link;
+  return {
+    esp32Link: link === 'CONNECTED' || link === 'NO_DATA' || link === 'DISCONNECTED' ? link : null,
+    transport: d.transport === 'SERIAL' || d.transport === 'HTTP' ? d.transport : null,
+    lastFrameAgeS: num(d.last_frame_age_s),
+    framesPerS: num(d.frames_per_s),
+    badFrames: num(d.bad_frames),
+    piLinkLost: bool(d.pi_link_lost),
+    receivedAt,
   };
+}
 
-  return { frame, historyPoint };
+export interface TimeSyncResult {
+  offsetMs: number;
+  offsetApplied: boolean;
+  syncedAt: string | null;
+}
+
+/** POST /api/v1/time/sync with this browser's clock (the Pi has no RTC). */
+export async function postTimeSync(clientEpochMs: number): Promise<TimeSyncResult | null> {
+  try {
+    const res = await fetch(`${getBackendHttpBase()}/api/v1/time/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_epoch_ms: Math.round(clientEpochMs) }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as Record<string, unknown>;
+    return {
+      offsetMs: num(body.offset_ms) ?? 0,
+      offsetApplied: body.offset_applied === true,
+      syncedAt: str(body.synced_at),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/* ----------------------------------------------------------------- capacity tests */
+
+export interface CapacityApiResult {
+  ok: boolean;
+  data: unknown;
+  error: string | null;
+}
+
+async function capacityCall(path: string, body?: unknown): Promise<CapacityApiResult> {
+  try {
+    const res = await fetch(`${getBackendHttpBase()}${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = (await res.json().catch(() => null)) as unknown;
+    if (!res.ok) {
+      const detail = data && typeof data === 'object' ? (data as Record<string, unknown>).detail : null;
+      return { ok: false, data, error: typeof detail === 'string' ? detail : `HTTP ${res.status}` };
+    }
+    return { ok: true, data, error: null };
+  } catch (err) {
+    return { ok: false, data: null, error: err instanceof Error ? err.message : 'Backend not reachable' };
+  }
+}
+
+export const backendCapacityApi = {
+  list: () => capacityCall('/api/v1/capacity-tests'),
+  start: (notes = '') => capacityCall('/api/v1/capacity-tests/start', { notes }),
+  stop: (testId: string) => capacityCall(`/api/v1/capacity-tests/${encodeURIComponent(testId)}/stop`, {}),
+  /** One test with its V-vs-Ah curve. */
+  get: (testId: string) => capacityCall(`/api/v1/capacity-tests/${encodeURIComponent(testId)}`),
+};
+
+/* -------------------------------------------------------------- history & cycles */
+
+/** GET /api/v1/history/aggregate (min / mean / max per bucket). Null if unreachable. */
+export async function fetchAggregate(fromMs: number, toMs: number, bucketS: number): Promise<unknown | null> {
+  try {
+    const q = new URLSearchParams({ from: String(Math.round(fromMs)), to: String(Math.round(toMs)), bucket: String(bucketS) });
+    const res = await fetch(`${getBackendHttpBase()}/api/v1/history/aggregate?${q}`, { signal: AbortSignal.timeout(8000) });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** GET /api/v1/cycles (charge / discharge sessions). Null if unreachable. */
+export async function fetchCycles(fromMs: number, toMs: number): Promise<unknown | null> {
+  try {
+    const q = new URLSearchParams({ from: String(Math.round(fromMs)), to: String(Math.round(toMs)) });
+    const res = await fetch(`${getBackendHttpBase()}/api/v1/cycles?${q}`, { signal: AbortSignal.timeout(8000) });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------ health */
+
+async function getJson(path: string, timeoutMs = 8000): Promise<unknown | null> {
+  try {
+    const res = await fetch(`${getBackendHttpBase()}${path}`, { signal: AbortSignal.timeout(timeoutMs) });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** GET /api/v1/ml/status: model status, card and (once a runtime exists) its outputs. */
+export function fetchMlStatus(): Promise<unknown | null> {
+  return getJson('/api/v1/ml/status', 5000);
+}
+
+/** GET /api/v1/health/load-steps: load on/off steps with R = -dV/dI. */
+export function fetchLoadSteps(fromMs: number, toMs: number): Promise<unknown | null> {
+  const q = new URLSearchParams({ from: String(Math.round(fromMs)), to: String(Math.round(toMs)) });
+  return getJson(`/api/v1/health/load-steps?${q}`, 15000);
+}
+
+/* ------------------------------------------------------------------ system */
+
+export interface PiSystemInfo {
+  isLinux: boolean;
+  platform: string | null;
+  cpuPct: number | null;
+  cpuCount: number | null;
+  memUsedPct: number | null;
+  memTotalMb: number | null;
+  socTempC: number | null;
+  diskUsedPct: number | null;
+  diskFreeGb: number | null;
+  diskTotalGb: number | null;
+  uptimeS: number | null;
+  backendUptimeS: number | null;
+  dbSizeMb: number | null;
+  timeSync: { offsetMs: number | null; applied: boolean; syncedAt: string | null; thresholdS: number | null } | null;
+}
+
+/** GET /api/v1/system: real /proc and sysfs values from the Pi (null where unreadable). */
+export async function fetchSystem(): Promise<PiSystemInfo | null> {
+  try {
+    const res = await fetch(`${getBackendHttpBase()}/api/v1/system`, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return null;
+    const b = (await res.json()) as Record<string, unknown>;
+    const o = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
+    const mem = o(b.memory);
+    const disk = o(b.disk);
+    const ts = b.time_sync && typeof b.time_sync === 'object' ? o(b.time_sync) : null;
+    return {
+      isLinux: b.is_linux === true,
+      platform: str(b.platform),
+      cpuPct: num(b.cpu_pct),
+      cpuCount: num(b.cpu_count),
+      memUsedPct: num(mem.used_pct),
+      memTotalMb: num(mem.total_mb),
+      socTempC: num(b.soc_temp_c),
+      diskUsedPct: num(disk.used_pct),
+      diskFreeGb: num(disk.free_gb),
+      diskTotalGb: num(disk.total_gb),
+      uptimeS: num(b.uptime_s),
+      backendUptimeS: num(b.backend_uptime_s),
+      dbSizeMb: num(o(b.database).size_mb),
+      timeSync: ts ? { offsetMs: num(ts.offset_ms), applied: ts.offset_applied === true, syncedAt: str(ts.synced_at), thresholdS: num(ts.threshold_s) } : null,
+    };
+  } catch {
+    return null;
+  }
 }
