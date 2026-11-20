@@ -1,61 +1,28 @@
 """Automated test suite for BattVision Offline Edge Backend."""
 from __future__ import annotations
 
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import sessionmaker
 
 # Ensure backend/ is importable
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.database.connection import build_engine, get_db, init_database
-from app.diagnostics.rule_engine import BackendDiagnosticRuleEngine
+from app.config import HARDWARE_CONFIG_PATH, settings
+from app.diagnostics.alert_rules import AlertRuleEngine, RuleInputs
+from app.hardware.bms_adapter import DalySmartBMSAdapter
 from app.hardware.serial_transport import LineFramedTelemetryTransport, PacketParseError
-from app.main import create_app
 from app.ml.health_services import RemainingUsefulLifeService, StateOfHealthService
 from app.ml.inference_engine import EdgeMLInferenceEngine
 from app.schemas.telemetry import DataSourceType, TelemetryPacketV1
-from app.services.state_store import state_store
 from app.telemetry.soc_service import CoulombCountingSoCService
 from tools.simulated_esp32_sender import build_simulated_packet
-
-
-@pytest.fixture()
-def client(tmp_path: Path):
-    db_file = tmp_path / "test_battvision.db"
-    test_engine = build_engine(db_file)
-    init_database(test_engine)
-    TestingSessionLocal = sessionmaker(
-        bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False
-    )
-
-    # Reset singleton runtime state cleanly per test
-    state_store.ingestion.last_packet = None
-    state_store.ingestion.last_snapshot = None
-    state_store.ingestion.last_sequence_by_device.clear()
-    state_store.ingestion.accepted_count = 0
-    state_store.ingestion.duplicate_count = 0
-    state_store.ingestion.sequence_gap_count = 0
-    state_store.soc_service.reset()
-
-    app = create_app()
-
-    def override_get_db():
-        db = TestingSessionLocal()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as tc:
-        yield tc
 
 
 def test_health_and_initial_honest_offline_state(client: TestClient):
@@ -123,33 +90,156 @@ def test_duplicate_and_sequence_gap_detection(client: TestClient):
     assert r_gap["sequence_gap"] == 3
 
 
-def test_diagnostic_rule_engine_honest_not_evaluated():
-    engine = BackendDiagnosticRuleEngine()
-    pkt = TelemetryPacketV1(
-        schema_version="1.0",
-        device_id="BV-TEST",
-        sequence=1,
-        timestamp=datetime.now(timezone.utc).isoformat(),
-        source=DataSourceType.SERIAL_HARDWARE,
-        pack_voltage=None,
-        pack_current=None,
-        temperatures={"TEMP-01": 29.0, "TEMP-02": None, "TEMP-03": 42.5, "TEMP-04": 28.5},
+def test_config_endpoint_returns_shared_hardware_json_unchanged(client: TestClient):
+    with HARDWARE_CONFIG_PATH.open("r", encoding="utf-8") as handle:
+        on_disk = json.load(handle)
+    assert HARDWARE_CONFIG_PATH.name == "hardware.json"
+    assert HARDWARE_CONFIG_PATH.parent.name == "shared"
+
+    res = client.get("/api/v1/config")
+    assert res.status_code == 200
+    assert res.json() == on_disk
+    assert list(res.json().keys()) == list(on_disk.keys())
+
+
+def test_derived_pack_values_are_4s2p():
+    b = settings.battery
+    assert b.pack_id == "BV-PACK-4S2P"
+    assert b.topology == "4S2P"
+    assert b.cell_count == 8
+    assert b.series_groups == 4 and b.parallel_cells_per_group == 2
+    assert b.pack_nominal_voltage_v == 12.8
+    assert b.pack_full_charge_voltage_v == 14.6
+    assert b.pack_cutoff_voltage_v == 10.0
+    assert b.pack_nominal_capacity_ah == 12.0
+    assert b.pack_nominal_energy_wh == 153.6
+    # Thresholds, timeouts and bounds come from the same document
+    doc = json.loads(HARDWARE_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert settings.thresholds.cell_over_voltage_v.warning == doc["thresholds"]["cell_over_voltage_v"]["warning"]
+    assert settings.thresholds.heatsink_over_temperature_c.critical == doc["thresholds"]["heatsink_over_temperature_c"]["critical"]
+    assert settings.thresholds.freshness_stale_seconds == doc["timeouts"]["stream_stale_seconds"]
+    assert settings.sensor_validation_bounds["pack_voltage_v"] == tuple(doc["validation_bounds"]["pack_voltage_v"])
+
+
+def test_status_reports_shared_pack_spec_and_daly_placeholder(client: TestClient):
+    body = client.get("/api/v1/status").json()
+    assert body["battery_spec"]["topology"] == "4S2P"
+    assert body["battery_spec"]["pack_nominal_capacity_ah"] == 12.0
+    assert body["hardware_config"]["edge_computer_model"] == "Raspberry Pi 4 Model B"
+    assert body["soh"]["reference_capacity_ah"] == 12.0
+    assert body["bms"]["status"] == "NOT_CONFIGURED"
+    assert body["bms"]["connected"] is False
+    assert "DALY" in body["bms"]["model"]
+    assert DalySmartBMSAdapter().read_group_voltages() is None
+
+
+RULE_CASES = json.loads((BACKEND_DIR.parent / "shared" / "alert_rule_cases.json").read_text(encoding="utf-8"))
+PROBE_KEYS = {pid: key for key, pid in settings.thresholds.probe_ids.items()}
+
+
+def case_inputs(case: dict) -> RuleInputs:
+    """Builds the rules' inputs from a shared case (the dashboard builds a snapshot from the same case)."""
+    x = {**RULE_CASES["base"], **case["input"]}
+    stale_after = settings.thresholds.pi_link_lost_seconds
+    return RuleInputs(
+        source=x["source"],
+        pack_voltage=x["pack_voltage"],
+        pack_current=x["pack_current"],
+        group_voltages=list(x["groups"] or []),
+        bms_cell_voltages=list(x["bms_cells"] or []),
+        temperatures={PROBE_KEYS[pid]: v for pid, v in x["temps"].items()},
+        accel=tuple(x["accel"]) if x["accel"] else (None, None, None),
+        stream_age_s=x["stream_age_s"],
+        stream_up=x["stream_age_s"] is not None and x["stream_age_s"] <= stale_after,
+        bms_age_s=x["bms_age_s"],
     )
-    results = engine.evaluate(pkt, freshness_age_sec=0.5)
-    by_id = {r.rule_id: r for r in results}
-    assert by_id["VOLT-001"].outcome == "NOT_EVALUATED"
-    assert by_id["CURR-001"].outcome == "NOT_EVALUATED"
-    assert by_id["TEMP-001"].outcome == "TRIGGERED"
-    assert by_id["SENSOR-TEMP-MISS"].outcome == "TRIGGERED"
+
+
+@pytest.mark.parametrize("case", RULE_CASES["cases"], ids=[c["name"] for c in RULE_CASES["cases"]])
+def test_shared_rule_cases(case):
+    engine = AlertRuleEngine(settings.thresholds, settings.battery)
+    results = engine.evaluate(case_inputs(case), case.get("prev"))
+    by_id = {r.id: r for r in results}
+    assert len(by_id) == len(results), "each rule is reported once per evaluation"
+    for rule_id, state in case["expect"].items():
+        assert by_id[rule_id].state == state, f"{rule_id}: {by_id[rule_id].observed_label}"
+        if state == "NOT_EVALUATED":
+            assert by_id[rule_id].observed is None and by_id[rule_id].provenance == "UNAVAILABLE"
+    for rule_id, target in case.get("target", {}).items():
+        assert by_id[rule_id].target_id == target
+
+
+def test_rule_set_matches_the_dashboard_ids():
+    results = AlertRuleEngine(settings.thresholds, settings.battery).evaluate(case_inputs({"input": {}}))
+    assert [r.id for r in results] == [
+        "CELL_OVER_VOLTAGE", "CELL_UNDER_VOLTAGE", "CELL_IMBALANCE", "DISCHARGE_OVER_CURRENT", "CHARGE_OVER_CURRENT",
+        "TEMP_T1", "TEMP_T2", "TEMP_T3", "TEMP_T4", "PI_LINK", "BMS_LINK", "SENSOR_FAULT",
+    ]
+
+
+def test_no_packet_at_all_is_not_evaluated_except_the_pi_link():
+    from app.telemetry.ingestion import rule_inputs_for
+
+    results = AlertRuleEngine(settings.thresholds, settings.battery).evaluate(rule_inputs_for(None, None, None))
+    by_id = {r.id: r.state for r in results}
+    assert by_id.pop("PI_LINK") == "WARNING"
+    assert set(by_id.values()) == {"NOT_EVALUATED"}
+
+
+def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: TestClient):
+    pkt = build_simulated_packet(seq=7, soc_pct=60.0)
+    pkt["pack_current"] = 8.5
+    with client.websocket_connect("/ws/telemetry") as ws:
+        handshake = ws.receive_json()
+        assert set(handshake["data"]) >= {"system_id", "active_source", "freshness", "ml_status", "bms_status", "link", "time_sync"}
+        res = client.post("/api/v1/telemetry/ingest", json=pkt).json()
+        assert res["accepted"] is True
+        telemetry = ws.receive_json()
+        assert telemetry["event"] == "telemetry"
+        rules = {r["id"]: r for r in telemetry["data"]["rules"]}
+        assert rules["DISCHARGE_OVER_CURRENT"]["state"] == "WARNING"
+        assert rules["TEMP_T3"]["target_id"] == "T3"
+        alerts = []
+        for _ in range(res["new_alerts"]):
+            msg = ws.receive_json()
+            assert msg["event"] == "diagnostic_alert"
+            alerts.append(msg["data"])
+    dsg = next(a for a in alerts if a["rule_id"] == "DISCHARGE_OVER_CURRENT")
+    assert dsg["severity"] == "WARNING" and dsg["state"] == "WARNING" and dsg["data_source"] == "SIMULATION"
+
+    # the same level on the next packet is not a new event (stored on transitions only)
+    pkt2 = build_simulated_packet(seq=8, soc_pct=60.0)
+    pkt2["pack_current"] = 8.4
+    client.post("/api/v1/telemetry/ingest", json=pkt2)
+    events = client.get("/api/v1/diagnostics/events").json()
+    assert [e["rule_id"] for e in events["stored_events"]].count("DISCHARGE_OVER_CURRENT") == 1
+    assert {r["id"] for r in events["current_evaluation"]} >= {"CELL_OVER_VOLTAGE", "TEMP_T1", "PI_LINK"}
+    assert {r["id"] for r in client.get("/api/v1/alerts/rules").json()["rules"]} == set(rules)
+
+    sensors = {s["sensor_id"]: s for s in client.get("/api/v1/sensors").json()["sensors"]}
+    assert sensors["INA226"]["pack_current_a"] == 8.4
+    assert sensors["TEMP-03"]["role"] == "LOAD_HEATSINK"
+
+
+def test_hysteresis_on_the_wire_a_value_hovering_at_the_limit_fires_once(client: TestClient):
+    now = datetime.now(timezone.utc)
+    for k, amps in enumerate([8.2, 7.98, 8.1, 7.95, 8.3, 7.97]):  # flapping around the 8 A warning
+        pkt = build_simulated_packet(seq=20 + k, soc_pct=60.0)
+        pkt["timestamp"] = (now - timedelta(seconds=10 - k)).isoformat()
+        pkt["pack_current"] = amps
+        assert client.post("/api/v1/telemetry/ingest", json=pkt).status_code == 200
+    events = client.get("/api/v1/diagnostics/events").json()["stored_events"]
+    assert [e["rule_id"] for e in events].count("DISCHARGE_OVER_CURRENT") == 1
 
 
 def test_coulomb_counting_soc_service():
-    soc = CoulombCountingSoCService(reference_capacity_ah=24.0)
+    soc = CoulombCountingSoCService()
+    assert soc.reference_capacity_ah == 12.0
     t0 = datetime(2026, 11, 18, 10, 0, 0, tzinfo=timezone.utc)
     soc.calibrate(80.0, t0.isoformat())
-    # Discharge 12 A for 180 seconds (0.05 h) => 0.6 Ah => 2.5% of 24 Ah => 77.5%
+    # Discharge 6 A for 180 seconds (0.05 h) => 0.3 Ah => 2.5% of 12 Ah => 77.5%
     t1 = t0 + timedelta(seconds=180)
-    res = soc.update(t1.isoformat(), pack_current_a=12.0, pack_voltage_v=25.6)
+    res = soc.update(t1.isoformat(), pack_current_a=6.0, pack_voltage_v=12.8)
     assert res.soc_pct == pytest.approx(77.5, abs=0.05)
     assert res.calibrated is True
 
@@ -159,17 +249,26 @@ def test_coulomb_counting_soc_service():
     assert held.status == "MISSING_CURRENT_HELD"
     assert held.soc_pct == pytest.approx(77.5, abs=0.05)
 
+    # Full-charge anchor: 14.6 V with the charge current tapered below the stop current
+    fresh = CoulombCountingSoCService(initial_soc_pct=90.0)
+    fresh.update(t0.isoformat(), pack_current_a=-5.0, pack_voltage_v=14.2)
+    bulk = fresh.update(t1.isoformat(), pack_current_a=-5.0, pack_voltage_v=14.6)
+    assert bulk.calibrated is False  # still in constant-current phase
+    full = fresh.update(t2.isoformat(), pack_current_a=-0.2, pack_voltage_v=14.6)
+    assert full.soc_pct == 100.0 and full.calibrated is True
+
 
 def test_soh_rul_ml_no_fabrication():
     ml = EdgeMLInferenceEngine()
     assert ml.get_status()["status"] == "MODEL_NOT_DEPLOYED"
-    out = ml.run_inference({"pack_voltage": 25.6})
+    out = ml.run_inference({"pack_voltage": 12.8})
     assert out.soh_pct is None and out.rul_cycles is None
 
     soh = StateOfHealthService()
-    no_cap = soh.evaluate_from_capacity_test(None, 24.0)
+    no_cap = soh.evaluate_from_capacity_test(None, 12.0)
     assert no_cap["status"] == "SOH_MODEL_NOT_AVAILABLE"
-    has_cap = soh.evaluate_from_capacity_test(22.8, 24.0, validated=False)
+    assert "12 Ah" in no_cap["note"]
+    has_cap = soh.evaluate_from_capacity_test(11.4, 12.0, validated=False)
     assert has_cap["soh_pct"] == 95.0
 
     rul = RemainingUsefulLifeService()
@@ -186,17 +285,14 @@ def test_experiments_capacity_tests_and_websocket(client: TestClient):
     assert exp.status_code == 200 and exp.json()["created"] is True
     assert client.get("/api/v1/experiments").json()["count"] == 1
 
-    cap = client.post(
+    # Measured capacity can no longer be typed in: tests are started and integrated by the backend
+    typed = client.post(
         "/api/v1/capacity-tests",
-        json={
-            "test_date": "2026-11-18",
-            "measured_capacity_ah": 23.04,
-            "reference_capacity_ah": 24.0,
-            "data_source": "SIMULATION",
-        },
+        json={"test_date": "2026-11-18", "measured_capacity_ah": 11.52, "data_source": "SIMULATION"},
     )
-    assert cap.status_code == 200
-    assert cap.json()["soh_evaluation"]["soh_pct"] == 96.0
+    assert typed.status_code == 405
+    listing = client.get("/api/v1/capacity-tests").json()
+    assert listing == {"count": 0, "running": None, "tests": []}
 
     # WebSocket live handshake + broadcast on ingest
     with client.websocket_connect("/ws/telemetry") as ws:
