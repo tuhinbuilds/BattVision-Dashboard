@@ -1,113 +1,137 @@
 /**
- * BattVision Embedded Acquisition Firmware Skeleton
- * Target: PCBCupid Glyph ESP32-S3
+ * BattVision ESP32-S3 acquisition firmware (PRD v4.0, telemetry packet schema 1.1)
+ * Target: PCBCupid Glyph ESP32-S3 -> Raspberry Pi 4 over USB-C serial (USB CDC), 1 Hz NDJSON.
  *
- * Modular Architecture:
- *  1. SensorManager (INA226, ADS1115, ACS758-50B, 4x DS18B20, MPU6050)
- *  2. Calibration & Validation Layer (rejects NaN/out-of-range; preserves null for missing)
- *  3. TelemetryPacketBuilder (newline-delimited JSON v1.0)
- *  4. CommunicationManager (USB Serial / configurable local transport)
- *  5. Watchdog & Error Handling
+ * Modules:
+ *   sensors.cpp   INA226, ADS1115 (B1..B3 taps, ACS758), MPU6050, 4 x DS18B20, G1..G4
+ *   daly_bms.cpp  DALY Smart BMS UART client (STUB, see TODOs)
+ *   alarms.cpp    local informational alarms + WS2812B / buzzer
+ *   commands.cpp  Pi commands (HB, LOAD ON <id>, LOAD OFF) and load MOSFET control
+ *   packet.cpp    v1.1 JSON line serializer
  *
- * IMPORTANT: Do not connect to the physical 8S4P LiFePO4 battery until all TBD values in
- * include/board_config.h and external voltage/current conditioning circuits are verified.
+ * Cycle rule (honest source): a telemetry frame is sent with source "SERIAL_HARDWARE" only when
+ * at least one sensor value passed validation this cycle, or the DALY sent a valid frame since
+ * the previous cycle. Otherwise NOTHING is sent for that cycle (the backend only accepts
+ * telemetry lines, and an all-null frame would wrongly look like live hardware data). Skipped
+ * cycles are counted and reported in the next frame as "NO_DATA_CYCLES_SKIPPED:<n>"; the
+ * sequence number only advances on frames actually sent. The Pi sees the gap as a stale stream.
+ *
+ * SAFETY: the DALY BMS is the only protection authority. All GPIO numbers are PROVISIONAL
+ * (see include/board_config.h).
  */
 #include <Arduino.h>
+#include <esp_task_wdt.h>
+#include <esp_timer.h>
+#if __has_include(<esp_arduino_version.h>)
+#include <esp_arduino_version.h>
+#endif
+
+#include "alarms.h"
 #include "board_config.h"
-#include "telemetry_packet.h"
+#include "commands.h"
+#include "daly_bms.h"
+#include "packet.h"
+#include "sensors.h"
 
 namespace {
 
+using namespace bv_config;
+
 uint32_t gSequence = 0;
-unsigned long gLastSampleMs = 0;
+uint32_t gLastCycleMs = 0;
+uint32_t gSkippedSinceLastFrame = 0;
+uint32_t gDroppedSinceLastFrame = 0;
+uint32_t gLastBmsFrameCount = 0;
+alarms::Result gAlarm;
+bool gNoSensorData = true;
+char gFrameBuffer[kFrameBufferSize];
 
-void appendOptionalFloat(String& out, const OptionalFloat& field, int decimals) {
-  if (!field.valid) {
-    out += "null";
-  } else {
-    out += String(field.value, decimals);
+// Task watchdog, 5 s, for the Arduino loop task. The API changed between Arduino-ESP32 2.x
+// (ESP-IDF 4.4: init(timeout_s, panic)) and 3.x (ESP-IDF 5.x: config struct; the TWDT is already
+// running, so it is reconfigured).
+void watchdogBegin() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t config = {};
+  config.timeout_ms = kWatchdogTimeoutMs;
+  config.idle_core_mask = 0;  // watch only the subscribed loop task, not the idle tasks
+  config.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&config) != ESP_OK) {
+    esp_task_wdt_init(&config);
   }
+#else
+  esp_task_wdt_init(kWatchdogTimeoutMs / 1000, /*panic=*/true);
+#endif
+  esp_task_wdt_add(nullptr);  // nullptr = the calling task (loopTask)
 }
 
-void acquireSensors(TelemetryPacketV1& pkt) {
-  // All channels default to invalid (JSON null) until corresponding drivers & board_config.h
-  // pins/addresses are verified on physical hardware.
-  pkt.packVoltage.clear();
-  pkt.packCurrent.clear();
-  pkt.power.clear();
-  for (int i = 0; i < bv_config::kTempProbeCount; ++i) {
-    pkt.temperatures[i].clear();
-  }
-  pkt.accelX.clear();
-  pkt.accelY.clear();
-  pkt.accelZ.clear();
-  pkt.gyroX.clear();
-  pkt.gyroY.clear();
-  pkt.gyroZ.clear();
+void runTelemetryCycle(uint32_t nowMs) {
+  sensor_io::Readings readings;
+  sensor_io::read(readings, nowMs);
 
-  // Compute derived power strictly when both voltage and current are valid
-  if (pkt.packVoltage.valid && pkt.packCurrent.valid) {
-    pkt.power.set(pkt.packVoltage.value * pkt.packCurrent.value);
-  }
-}
+  daly::Snapshot bms;
+  daly::snapshot(bms, nowMs);
+  const uint32_t bmsFrames = daly::validFrameCount();
+  const bool bmsAnswered = bmsFrames != gLastBmsFrameCount;
+  gLastBmsFrameCount = bmsFrames;
 
-String serializePacketJson(const TelemetryPacketV1& pkt) {
-  String json;
-  json.reserve(512);
-  json += "{\"schema_version\":\"";
-  json += bv_config::kSchemaVersion;
-  json += "\",\"device_id\":\"";
-  json += bv_config::kDeviceId;
-  json += "\",\"sequence\":";
-  json += String(pkt.sequence);
-  json += ",\"timestamp\":\"1970-01-01T00:00:00Z\"";  // Edge SBC attaches synchronized UTC or RTC time
-  json += ",\"source\":\"";
-  json += pkt.source;
-  json += "\",\"pack_voltage\":";
-  appendOptionalFloat(json, pkt.packVoltage, 3);
-  json += ",\"pack_current\":";
-  appendOptionalFloat(json, pkt.packCurrent, 3);
-  json += ",\"power\":";
-  appendOptionalFloat(json, pkt.power, 2);
-  json += ",\"temperatures\":{\"TEMP-01\":";
-  appendOptionalFloat(json, pkt.temperatures[0], 2);
-  json += ",\"TEMP-02\":";
-  appendOptionalFloat(json, pkt.temperatures[1], 2);
-  json += ",\"TEMP-03\":";
-  appendOptionalFloat(json, pkt.temperatures[2], 2);
-  json += ",\"TEMP-04\":";
-  appendOptionalFloat(json, pkt.temperatures[3], 2);
-  json += "},\"accelerometer\":{\"x\":";
-  appendOptionalFloat(json, pkt.accelX, 3);
-  json += ",\"y\":";
-  appendOptionalFloat(json, pkt.accelY, 3);
-  json += ",\"z\":";
-  appendOptionalFloat(json, pkt.accelZ, 3);
-  json += "},\"gyroscope\":{\"x\":";
-  appendOptionalFloat(json, pkt.gyroX, 2);
-  json += ",\"y\":";
-  appendOptionalFloat(json, pkt.gyroY, 2);
-  json += ",\"z\":";
-  appendOptionalFloat(json, pkt.gyroZ, 2);
-  json += "},\"sensor_status\":{\"INA226\":\"NOT_CONFIGURED\",\"ACS758-50B\":\"NOT_CONFIGURED\",\"ADS1115\":\"NOT_CONFIGURED\",\"MPU6050\":\"NOT_CONFIGURED\",\"TEMP-01\":\"NOT_CONFIGURED\",\"TEMP-02\":\"NOT_CONFIGURED\",\"TEMP-03\":\"NOT_CONFIGURED\",\"TEMP-04\":\"NOT_CONFIGURED\"},\"validity\":{}}";
-  return json;
+  gAlarm = alarms::evaluate(readings);
+  gNoSensorData = readings.successfulReads == 0 && !bmsAnswered;
+
+  if (gNoSensorData) {
+    ++gSkippedSinceLastFrame;  // nothing measured: do not claim hardware data
+    return;
+  }
+
+  packet::Inputs in;
+  in.sequence = gSequence + 1;
+  in.uptimeMs = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+  in.sensors = &readings;
+  in.bms = &bms;
+  in.alarm = &gAlarm;
+  in.loadOn = control::loadOn();
+  in.heartbeatLost = control::heartbeatLost(nowMs);
+  in.skippedCycles = gSkippedSinceLastFrame;
+  in.droppedFrames = gDroppedSinceLastFrame;
+
+  const size_t len = packet::serialize(in, gFrameBuffer, sizeof(gFrameBuffer));
+  if (len == 0) {
+    ++gDroppedSinceLastFrame;  // never send a truncated line
+    return;
+  }
+  Serial.write(reinterpret_cast<const uint8_t*>(gFrameBuffer), len);
+  Serial.write('\n');
+  gSequence = in.sequence;
+  gSkippedSinceLastFrame = 0;
+  gDroppedSinceLastFrame = 0;
 }
 
 }  // namespace
 
 void setup() {
-  Serial.begin(115200);
-  delay(200);
+  control::begin();  // load MOSFET OFF before anything else
+  alarms::begin();
+  Serial.begin(kPiSerialBaud);
+  watchdogBegin();
+  sensor_io::begin();
+  esp_task_wdt_reset();
+  daly::begin();
+  gLastCycleMs = millis();
 }
 
 void loop() {
-  const unsigned long now = millis();
-  if (now - gLastSampleMs >= bv_config::kTelemetryIntervalMs) {
-    gLastSampleMs = now;
-    TelemetryPacketV1 pkt;
-    pkt.sequence = ++gSequence;
-    pkt.source = "SERIAL_HARDWARE";
-    acquireSensors(pkt);
-    Serial.println(serializePacketJson(pkt));
+  esp_task_wdt_reset();
+  const uint32_t now = millis();
+
+  control::pollSerial(now, gAlarm.level == alarms::Level::kCritical);
+  daly::poll(now);
+
+  // Wrap-safe 1 Hz scheduler (unsigned subtraction survives the millis() rollover).
+  if ((uint32_t)(now - gLastCycleMs) >= kTelemetryIntervalMs) {
+    gLastCycleMs = now;
+    runTelemetryCycle(now);
   }
+
+  control::enforceSafety(millis(), gAlarm.level == alarms::Level::kCritical);
+  alarms::updateIndicators(gAlarm.level, gNoSensorData, millis());
+  delay(1);  // yield
 }
