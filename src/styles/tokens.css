@@ -1,60 +1,111 @@
+/* =============================================================================
+ * OLIVINE design tokens: the one place for colour, type, space, shape and motion.
+ * LiFePO4's crystal structure is called olivine; the UI looks into a living cell.
+ * ============================================================================= */
 :root {
-  /* Core Palette - Industrial Instrument Foundation */
-  --bg-primary: #171a18;
-  --bg-secondary: #202420;
-  --bg-panel: #272c27;
-  --bg-panel-hover: #2d332d;
-  --bg-recessed: #131614;
-  --bg-instrument-well: #151916;
+  color-scheme: dark;
 
-  /* Neutrals & Typography */
-  --warm-neutral: #d6d2c5;
-  --text-primary: #f0f0e8;
-  --text-secondary: #92998d;
-  --text-muted: #6e756a;
+  /* ---- ink (backgrounds) ---- */
+  --ink-0: #07090a;          /* page */
+  --ink-1: #0d1112;          /* faceplate */
+  --ink-2: #141a1b;          /* raised: dock, palette, toasts */
+  --ink-3: #1a2223;          /* hover / active slab */
+  --scrim: rgba(4, 6, 7, 0.72);
 
-  /* Functional Signal Colours (Used Sparingly) */
-  --phosphor-green: #b8d65a;
-  --phosphor-green-dim: rgba(184, 214, 90, 0.12);
-  --phosphor-green-border: rgba(184, 214, 90, 0.38);
+  /* ---- hairlines ---- */
+  --line: #1f2829;
+  --line-strong: #2c3839;
 
-  --signal-amber: #e69a42;
-  --signal-amber-dim: rgba(230, 154, 66, 0.12);
-  --signal-amber-border: rgba(230, 154, 66, 0.42);
+  /* ---- text (all pass WCAG AA on --ink-0 / --ink-1) ---- */
+  --fg-0: #ecf1ea;           /* primary, numerals */
+  --fg-1: #a9b4ac;           /* body */
+  --fg-2: #8a968e;           /* labels, meta (>= 4.6:1 on ink-0) */
 
-  --warning-red: #d75c4b;
-  --warning-red-dim: rgba(215, 92, 75, 0.14);
-  --warning-red-border: rgba(215, 92, 75, 0.45);
+  /* ---- signal ---- */
+  --olivine: #b6e35a;        /* brand; current flowing out (discharge) */
+  --olivine-deep: #5e7f1f;
+  --ion: #4fd8e8;            /* current flowing in (charge) */
+  --ember: #ffb547;          /* warning */
+  --flare: #ff6a5a;          /* critical */
+  --idle: #8a968e;           /* no flow */
+  --dead: #3a4440;           /* no data */
 
-  /* Borders & Hairlines */
-  --border-color: #3b4139;
-  --border-subtle: #2e342d;
-  --border-strong: #4e564c;
+  /* Flow colour follows the measured current (set on <html data-flow="...">) */
+  --flow: var(--idle);
+  --flow-rgb: 138, 150, 142;
 
-  /* Typography Families */
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  /* Simulated data is marked with a hatch, never with an extra colour */
+  --hatch: repeating-linear-gradient(45deg, rgba(169, 180, 172, 0.22) 0 1.5px, transparent 1.5px 6px);
+  --hatch-strong: repeating-linear-gradient(45deg, rgba(169, 180, 172, 0.38) 0 1.5px, transparent 1.5px 5px);
 
-  /* Radii - Sharp Industrial Precision */
-  --radius-none: 0px;
-  --radius-xs: 2px;
-  --radius-sm: 3px;
+  /* ---- type ---- */
+  --font-display: "Big Shoulders Display Variable", "Arial Narrow", sans-serif;
+  --font-ui: "Geist Variable", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
 
-  /* Spacing Scale */
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-5: 20px;
-  --space-6: 24px;
+  --text-12: 0.75rem;        /* smallest text allowed anywhere */
+  --text-13: 0.8125rem;
+  --text-14: 0.875rem;
+  --text-16: 1rem;
+  --text-20: 1.25rem;
+  --text-28: 1.75rem;
+  --text-40: 2.5rem;
+  --text-56: 3.5rem;
+  --num-sm: 1.75rem;         /* readout sizes (display face) */
+  --num-md: 2.75rem;
+  --num-lg: clamp(2.75rem, 4.6vw, 4.5rem);
+  --num-hero: clamp(3.25rem, 6.2vw, 6.5rem);
 
-  /* Shell Dimensions */
-  --sidebar-width: 260px;
-  --sidebar-collapsed-width: 68px;
-  --topbar-height: 46px;
+  --track-label: 0.04em;
+  --track-display: 0.01em;
 
-  /* Motion */
-  --ease-instrument: cubic-bezier(0.2, 0.7, 0.2, 1);
-  --transition-fast: 140ms var(--ease-instrument);
-  --transition-med: 220ms var(--ease-instrument);
+  /* ---- space (4 px grid) ---- */
+  --s-1: 4px;  --s-2: 8px;  --s-3: 12px; --s-4: 16px; --s-5: 20px;
+  --s-6: 24px; --s-8: 32px; --s-10: 40px; --s-12: 48px; --s-16: 64px;
+  --gutter: clamp(16px, 2.6vw, 40px);
+
+  /* ---- shape ---- */
+  --r-1: 6px; --r-2: 10px; --r-3: 14px; --r-4: 20px; --r-pill: 999px;
+
+  /* ---- layout ---- */
+  --rail-h: 48px;
+  --dock-h: 64px;
+  --content-max: 1480px;
+
+  /* ---- motion ---- */
+  --ease-settle: cubic-bezier(0.16, 1, 0.3, 1);   /* arrive and settle: the house curve */
+  --ease-swift: cubic-bezier(0.3, 0, 0.2, 1);     /* small UI state changes */
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --d-fast: 140ms;
+  --d-base: 240ms;
+  --d-slow: 420ms;
+  --d-roll: 340ms;                                /* digit step */
+  --d-flow: 700ms;                                /* flow colour cross-fade */
+
+  /* ---- focus ---- */
+  --focus-ring: 0 0 0 2px var(--ink-0), 0 0 0 4px var(--olivine);
+
+  /* ---- depth ---- */
+  --shadow-float: 0 18px 48px rgba(0, 0, 0, 0.55), 0 2px 0 rgba(255, 255, 255, 0.02) inset;
+}
+
+:root[data-flow="discharge"] { --flow: var(--olivine); --flow-rgb: 182, 227, 90; }
+:root[data-flow="charge"]    { --flow: var(--ion);     --flow-rgb: 79, 216, 232; }
+:root[data-flow="rest"]      { --flow: var(--idle);    --flow-rgb: 138, 150, 142; }
+:root[data-flow="none"]      { --flow: var(--dead);    --flow-rgb: 58, 68, 64; }
+
+/* Reduced motion (OS setting or the in-app preference): calm, static, still beautiful */
+:root[data-motion="reduce"] {
+  --d-fast: 0ms; --d-base: 0ms; --d-slow: 0ms; --d-roll: 0ms; --d-flow: 0ms;
+}
+
+/* Large screens (wall monitors, 1440p and up): use the width and scale the type with it,
+   rather than leaving a narrow column in the middle. Text sizes are rem, so they follow. */
+@media (min-width: 1920px) {
+  :root { --content-max: 1800px; }
+  html { font-size: 17px; }
+}
+@media (min-width: 2400px) {
+  :root { --content-max: 2160px; }
+  html { font-size: 19px; }
 }

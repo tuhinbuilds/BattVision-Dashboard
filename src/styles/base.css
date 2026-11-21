@@ -1,0 +1,92 @@
+/* Base: reset, typography, focus, scrollbars, small utilities. */
+*, *::before, *::after { box-sizing: border-box; }
+* { margin: 0; padding: 0; }
+
+html, body, #root { height: 100%; }
+html { -webkit-text-size-adjust: 100%; text-rendering: optimizeLegibility; }
+body {
+  background: var(--ink-0);
+  color: var(--fg-1);
+  font-family: var(--font-ui);
+  font-size: var(--text-14);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: pointer; }
+a { color: inherit; text-decoration: none; }
+svg { display: block; }
+:focus { outline: none; }
+:focus-visible { box-shadow: var(--focus-ring); border-radius: var(--r-1); }
+
+::selection { background: rgba(182, 227, 90, 0.28); color: var(--fg-0); }
+
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 8px; }
+
+.mono { font-family: var(--font-mono); }
+.display { font-family: var(--font-display); }
+.muted { color: var(--fg-2); }
+.visually-hidden {
+  position: absolute !important; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap; border: 0; padding: 0; margin: -1px;
+}
+
+/* A label is set in mono, sentence case, never shouted. */
+.o-label {
+  font-family: var(--font-mono);
+  font-size: var(--text-12);
+  letter-spacing: var(--track-label);
+  color: var(--fg-2);
+}
+
+.o-kbd {
+  font-family: var(--font-mono);
+  font-size: var(--text-12);
+  color: var(--fg-2);
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 0 6px;
+  line-height: 18px;
+}
+
+.o-btn {
+  display: inline-flex; align-items: center; gap: var(--s-2);
+  min-height: 36px; padding: 0 var(--s-4);
+  border: 1px solid var(--line-strong); border-radius: var(--r-pill);
+  font-family: var(--font-mono); font-size: var(--text-12); letter-spacing: var(--track-label);
+  color: var(--fg-1); background: var(--ink-1);
+  transition: color var(--d-fast) var(--ease-swift), border-color var(--d-fast) var(--ease-swift),
+    background var(--d-fast) var(--ease-swift);
+}
+.o-btn:hover { color: var(--fg-0); border-color: var(--fg-2); }
+.o-btn[aria-pressed="true"], .o-btn[aria-checked="true"], .o-btn--on { color: var(--ink-0); background: var(--olivine); border-color: var(--olivine); }
+.o-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+/* The one action that matters on a page */
+.o-btn--primary { color: var(--ink-0); background: var(--olivine); border-color: var(--olivine); font-weight: 600; }
+.o-btn--primary:hover { color: var(--ink-0); background: #c6ee72; border-color: #c6ee72; }
+.o-btn--primary:disabled:hover { background: var(--olivine); border-color: var(--olivine); }
+/* Stopping something that is running */
+.o-btn--stop { color: var(--flare); border-color: rgba(255, 106, 90, 0.6); }
+.o-btn--stop:hover { color: var(--flare); border-color: var(--flare); background: rgba(255, 106, 90, 0.1); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+:root[data-motion="reduce"] *, :root[data-motion="reduce"] *::before, :root[data-motion="reduce"] *::after {
+  animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important;
+}
+
+/* Touch: every control is at least 44 x 44 px (WCAG 2.5.5). Page rules that make buttons
+   compact for a mouse are overridden here on purpose. */
+@media (pointer: coarse), (max-width: 720px) {
+  .o-btn, .o-seg .o-btn { min-height: 44px !important; min-width: 44px; }
+  .o-chip, .o-tl__row, .o-tests__row, .o-sess__row, .o-demo__item, .o-check__box, .o-bay__close, .o-toast__close, .o-kiosk-exit { min-height: 44px; }
+  .o-bay__close, .o-toast__close { min-width: 44px; }
+  .o-pill { min-height: 44px; }
+}
