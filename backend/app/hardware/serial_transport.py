@@ -1,5 +1,6 @@
 """
-Configurable newline-delimited JSON packet framing parser for ESP32-S3 USB/UART/Network transports.
+Newline-delimited JSON packet framing parser for the ESP32-S3 -> Raspberry Pi link
+(USB-C serial by default; see esp32_pi_link in shared/hardware.json).
 Rejects corrupted or malformed packets explicitly without silently accepting bad data.
 """
 from __future__ import annotations
@@ -24,8 +25,8 @@ class LineFramedTelemetryTransport(TelemetryTransport):
         self,
         transport_name: str = "ESP32_LINE_TRANSPORT",
         source_type: DataSourceType = DataSourceType.SERIAL_HARDWARE,
-        port_label: str = "TBD",
-        baud_label: str = "TBD",
+        port_label: Optional[str] = None,
+        baud_label: Optional[str] = None,
     ) -> None:
         self.transport_name = transport_name
         self.source_type = source_type
@@ -86,7 +87,7 @@ class LineFramedTelemetryTransport(TelemetryTransport):
     def get_health(self) -> TransportHealth:
         status = (
             "NOT_CONFIGURED"
-            if self.port_label == "TBD" and self._packets_received == 0
+            if not self.port_label and self._packets_received == 0
             else "CONNECTED"
             if self._connected
             else "DISCONNECTED"
