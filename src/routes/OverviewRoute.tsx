@@ -1,0 +1,110 @@
+/**
+ * Overview: the pack is the dominant element; the four headline values sit beside it and
+ * a supporting row answers "is it healthy, is anything wrong, is everything connected".
+ */
+import { useShallow } from 'zustand/react/shallow';
+import { fmt, isValidNumber } from '../lib/format';
+import { PackStage } from '../pack/PackStage';
+import { useAlertSummary } from '../shell/alerts';
+import { useAlertStore } from '../stores/alertStore';
+import { linkLeds } from '../shell/linkStates';
+import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
+import { useTelemetryStore } from '../stores/telemetryStore';
+import { ProvenanceGlyph } from '../ui/ProvenanceGlyph';
+import { HeroReadouts } from './HeroReadouts';
+import { useHealthSummary } from '../health/summary';
+import type { Measurement } from '../types/measurement';
+
+function HealthCell({ label, valueText, note, m }: { label: string; valueText: string; note: string; m: Measurement }) {
+  return (
+    <div className="o-support__cell">
+      <span className="o-support__k"><ProvenanceGlyph provenance={m.provenance} source={m.source} />{label}</span>
+      <b className="o-support__v" data-missing={!isValidNumber(m.value) || undefined}>{valueText}</b>
+      <span className="o-support__n">{note}</span>
+    </div>
+  );
+}
+
+function AlertsCell() {
+  const alerts = useAlertSummary();
+  const evaluated = useTelemetryStore((s) => s.rules.filter((r) => r.state !== 'NOT_EVALUATED').length);
+  const firing = useAlertStore(useShallow((s) => s.alerts.filter((a) => a.state !== 'CLEARED').map((a) => a.name)));
+  const tone = alerts.critical ? 'crit' : alerts.open ? 'warn' : evaluated ? 'ok' : 'none';
+  return (
+    <div className="o-support__cell" data-tone={tone}>
+      <span className="o-support__k">Alerts</span>
+      <b className="o-support__v">{evaluated || alerts.open ? alerts.open : '—'}</b>
+      <span className="o-support__n">
+        {alerts.open ? firing.slice(0, 2).join(' · ') + (firing.length > 2 ? ` +${firing.length - 2}` : '') : !evaluated ? 'Rules not evaluated' : 'All within limits'}
+      </span>
+    </div>
+  );
+}
+
+function HottestCell() {
+  const hw = useHardwareConfig();
+  const temps = useTelemetryStore((s) => s.snapshot.temperatures);
+  type Hot = { id: string; label: string; value: number; provenance: (typeof temps)[number]['provenance']; source: string };
+  const h = hw.probes.reduce<Hot | null>((best, p, k) => {
+    const m = temps[k];
+    if (p.role !== 'CELL' || !m || !isValidNumber(m.value)) return best;
+    return !best || m.value > best.value ? { id: p.id, label: p.label, value: m.value, provenance: m.provenance, source: m.source } : best;
+  }, null);
+  const limit = hw.thresholds.cellOverTemperatureC;
+  const tone = h === null ? 'none' : h.value > limit.critical ? 'crit' : h.value > limit.warning ? 'warn' : 'ok';
+  return (
+    <div className="o-support__cell" data-tone={tone}>
+      <span className="o-support__k">{h && <ProvenanceGlyph provenance={h.provenance} source={h.source} />}Hottest cell probe</span>
+      <b className="o-support__v">{fmt(h?.value ?? null, '°C', 1)}</b>
+      <span className="o-support__n">{h ? `${h.id} · ${h.label} · limit ${limit.warning} °C` : 'No cell probe reading'}</span>
+    </div>
+  );
+}
+
+function LinksCell() {
+  const meta = useMetaStore(useShallow((s) => ({ mode: s.mode, backendHealth: s.backendHealth, backendLink: s.backendLink, backendStatus: s.backendStatus, socketStatus: s.socketStatus })));
+  const links = useTelemetryStore(useShallow((s) => s.snapshot.links));
+  const leds = linkLeds({ links }, meta);
+  return (
+    <div className="o-support__cell o-support__cell--links">
+      <span className="o-support__k">Links</span>
+      <ul className="o-support__links">
+        {leds.map((l) => (
+          <li key={l.id} className="o-led" data-state={l.state} title={l.detail}>
+            <i aria-hidden="true" />
+            <span>{l.label}</span>
+            <small>{l.detail}</small>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export default function OverviewRoute() {
+  const hw = useHardwareConfig();
+  // Same decision as the Health page: a capacity test, else a model, else empty placeholder.
+  const { soh, rul, basis } = useHealthSummary();
+  const p = hw.pack;
+  return (
+    <div className="o-overview">
+      <header className="o-overview__head">
+        <h1 className="o-pagehead__title">{p.id}</h1>
+        <p className="o-pagehead__line">
+          {p.chemistry} · {p.cellCount} × {p.cellFormat} · {p.topology} · {p.nominalVoltageV} V · {p.capacityAh} Ah · {p.energyWh} Wh
+        </p>
+      </header>
+      <div className="o-overview__stage">
+        <PackStage />
+        <HeroReadouts />
+      </div>
+      <section className="o-support" aria-label="Health, alerts and links">
+        <HealthCell label="State of health" valueText={fmt(soh.value, '%', 1)} note={isValidNumber(soh.value) ? `${basis === 'TEST' ? (soh.provenance === 'SIMULATED' ? 'Simulated capacity test' : 'Measured by capacity test') : 'Model estimate'}` : 'Model not deployed · no capacity test yet'} m={soh} />
+        <HealthCell label="Remaining life" valueText={fmt(rul.value, 'cycles', 0)} note={isValidNumber(rul.value) ? `to 80 % SoH · ${rul.source}` : `${rul.source} · cycles to 80 % SoH`} m={rul} />
+        <AlertsCell />
+        <HottestCell />
+        <LinksCell />
+      </section>
+    </div>
+  );
+}
