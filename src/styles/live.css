@@ -1,0 +1,144 @@
+/* ============================ LIVE ============================
+ * Everything measured right now. The scope lanes dominate; each lane carries its value
+ * in display type on the left so it reads from across the bench. */
+
+.o-live2__head { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s-4) var(--s-6); margin-bottom: var(--s-6); }
+.o-live2__title { display: grid; gap: var(--s-2); min-width: 0; }
+.o-live2__actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: var(--s-2); }
+
+.o-paused {
+  display: flex; align-items: center; gap: var(--s-3);
+  margin: calc(var(--s-2) * -1) 0 var(--s-5); padding: 10px var(--s-4);
+  border: 1px solid var(--line-strong); border-radius: var(--r-2);
+  background: var(--ink-2);
+  font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-0);
+}
+.o-paused::before { content: ""; width: 10px; height: 12px; flex: none; border-left: 3px solid var(--fg-0); border-right: 3px solid var(--fg-0); }
+
+/* ---- scope lanes ---- */
+.o-live2__scope {
+  margin-bottom: var(--s-6);
+  border: 1px solid var(--line); border-radius: var(--r-4);
+  background: linear-gradient(180deg, rgba(20, 26, 27, 0.92), rgba(13, 17, 18, 0.92));
+  padding: var(--s-4) var(--s-6) var(--s-5);
+}
+.o-lanes__bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-3); margin-bottom: var(--s-2); }
+.o-lanes__bar .o-btn { min-height: 32px; padding: 0 12px; }
+.o-btn--trace i { width: 10px; height: 10px; border-radius: 3px; flex: none; box-shadow: 0 0 0 1px rgba(7, 9, 10, 0.6); }
+.o-btn--trace[aria-pressed="false"] i { opacity: 0.45; }
+
+.o-lane { display: grid; grid-template-columns: 228px minmax(0, 1fr); align-items: center; gap: var(--s-4); padding: var(--s-3) 0; border-top: 1px solid var(--line); }
+.o-lane:first-of-type { border-top: 0; }
+.o-lane__head { display: grid; gap: 4px; min-width: 0; }
+.o-lane__label { display: flex; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: var(--text-12); letter-spacing: var(--track-label); color: var(--fg-2); }
+.o-lane__value {
+  font-family: var(--font-display); font-weight: 700; font-size: var(--num-md); line-height: 1;
+  color: var(--fg-0); font-variant-numeric: tabular-nums; letter-spacing: var(--track-display);
+  transition: color var(--d-flow) var(--ease-settle);
+}
+.o-lane__value small { font-size: max(12px, 0.36em); font-weight: 600; color: var(--fg-2); margin-left: 0.2em; }
+.o-lane__value[data-missing] { color: var(--fg-2); }
+.o-lane__value[data-sign="dsg"] { color: var(--olivine); }
+.o-lane__value[data-sign="chg"] { color: var(--ion); }
+.o-lane__meta { font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); min-height: 1.3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.o-lane .o-scope { min-width: 0; }
+
+/* ---- panel grid ---- */
+.o-live2__grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--s-6); align-items: start; }
+.o-live2__grid > .o-cells, .o-live2__grid > .o-temps2 { grid-column: span 3; }
+.o-live2__grid > .o-currents, .o-live2__grid > .o-vib, .o-live2__grid > .o-sensors { grid-column: span 2; }
+
+.o-note { margin-top: var(--s-3); font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); line-height: 1.5; }
+.o-note--warn { color: var(--ember); padding-left: var(--s-3); border-left: 2px solid var(--ember); }
+
+.o-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--s-4); margin-top: var(--s-3); font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
+.o-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.o-legend i { display: inline-block; width: 14px; height: 2px; border-radius: 1px; flex: none; }
+.o-legend i.o-legend__dash { background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 7px); }
+.o-legend i.o-legend__band { height: 8px; border-radius: 2px; background: rgba(236, 241, 234, 0.18); }
+
+/* cells */
+.o-cells__table { display: grid; }
+.o-cells__row {
+  display: grid; grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.35fr);
+  align-items: center; gap: var(--s-3); padding: 9px 0; border-top: 1px solid var(--line);
+}
+.o-cells__row--head { border-top: 0; padding-top: 0; font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
+.o-cells__id { font-family: var(--font-display); font-weight: 700; font-size: var(--text-20); color: var(--fg-1); }
+.o-cells__v { display: inline-flex; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: var(--text-16); color: var(--fg-0); font-variant-numeric: tabular-nums; }
+.o-cells__dev { display: grid; grid-template-columns: minmax(0, 1fr) 64px; align-items: center; gap: var(--s-3); }
+.o-cells__dev b { font-family: var(--font-mono); font-size: var(--text-13); font-weight: 500; color: var(--fg-1); text-align: right; font-variant-numeric: tabular-nums; }
+.o-devbar { position: relative; display: block; height: 6px; border-radius: 3px; background: var(--line); }
+.o-devbar::after { content: ""; position: absolute; left: 50%; top: -3px; bottom: -3px; width: 1px; background: var(--fg-2); }
+.o-devbar i { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: var(--fg-1); transition: left var(--d-slow) var(--ease-settle), width var(--d-slow) var(--ease-settle); }
+.o-cells__imb { margin-top: var(--s-5); }
+.o-cells__imb .o-meter { margin-top: var(--s-2); }
+
+/* temperatures */
+.o-probe { display: grid; grid-template-columns: 150px 104px minmax(0, 1fr); align-items: center; gap: var(--s-4); padding: var(--s-3) 0; border-top: 1px solid var(--line); }
+.o-probe:first-child { border-top: 0; padding-top: 0; }
+.o-probe__id { display: grid; gap: 2px; min-width: 0; }
+.o-probe__id b { font-family: var(--font-mono); font-size: var(--text-12); font-weight: 600; color: var(--fg-0); }
+.o-probe__id span { font-size: var(--text-13); color: var(--fg-1); }
+.o-probe__id small { font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
+.o-probe .o-readout__label:empty { display: none; }
+.o-probe__trace { min-width: 0; }
+.o-probe[data-tone="warn"] .o-probe__id b { color: var(--ember); }
+.o-probe[data-tone="crit"] .o-probe__id b { color: var(--flare); }
+
+/* current sources */
+.o-currents__grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-4); }
+.o-currents__diff { display: flex; flex-direction: column; gap: 6px; }
+.o-currents__diff b { font-family: var(--font-display); font-weight: 700; font-size: var(--num-sm); line-height: 1; color: var(--fg-0); font-variant-numeric: tabular-nums; }
+.o-currents__diff[data-tone="warn"] b { color: var(--ember); }
+
+/* vibration */
+.o-vib .o-scope { margin-top: var(--s-3); }
+
+/* sensors */
+.o-sensors__list { list-style: none; display: grid; }
+.o-sensors__list li {
+  display: grid; grid-template-columns: 56px 74px minmax(0, 1fr) auto; align-items: baseline; gap: 2px var(--s-3);
+  padding: 7px 0; border-top: 1px solid var(--line); font-size: var(--text-13);
+}
+.o-sensors__list li:first-child { border-top: 0; padding-top: 0; }
+.o-sensors__list b { font-family: var(--font-mono); font-size: var(--text-12); font-weight: 600; color: var(--fg-0); }
+.o-sensors__state { font-family: var(--font-mono); font-size: var(--text-12); display: inline-flex; align-items: center; gap: 6px; }
+.o-sensors__state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; transform: translateY(-1px); }
+.o-sensors__label { color: var(--fg-1); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.o-sensors__age { font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); text-align: right; }
+.o-sensors__detail { grid-column: 3 / -1; font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
+.o-sensors__list li[data-state="OK"] .o-sensors__state { color: var(--olivine); }
+.o-sensors__list li[data-state="STALE"] .o-sensors__state { color: var(--ember); }
+.o-sensors__list li[data-state="MISSING"] .o-sensors__state { color: var(--flare); }
+.o-sensors__list li[data-state="MISSING"] .o-sensors__detail { color: var(--fg-1); }
+/* everything offline: one reason at the top of the page says why; keep the list calm */
+.o-sensors__list[data-offline] li[data-state="MISSING"] .o-sensors__state { color: var(--fg-2); }
+.o-sensors__list[data-offline] .o-sensors__detail { display: none; }
+
+@media (max-width: 1100px) {
+  .o-live2__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .o-live2__grid > .o-cells, .o-live2__grid > .o-temps2, .o-live2__grid > .o-sensors { grid-column: span 2; }
+  .o-live2__grid > .o-currents, .o-live2__grid > .o-vib { grid-column: span 1; }
+}
+@media (max-width: 720px) {
+  .o-live2__head { margin-bottom: var(--s-5); }
+  .o-live2__actions { margin-left: 0; width: 100%; }
+  .o-live2__actions .o-btn { flex: 1 1 auto; justify-content: center; white-space: nowrap; padding: 0 12px; }
+  .o-live2__scope { padding: var(--s-3) var(--s-4) var(--s-4); border-radius: var(--r-3); margin-left: calc(var(--s-2) * -1); margin-right: calc(var(--s-2) * -1); }
+  .o-lane { grid-template-columns: minmax(0, 1fr); gap: var(--s-2); }
+  .o-lane__head { grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: var(--s-3); }
+  .o-lane__value { grid-column: 2; grid-row: 1 / span 2; font-size: 2.25rem; text-align: right; }
+  .o-lane__label, .o-lane__meta { grid-column: 1; }
+  .o-live2__grid { grid-template-columns: minmax(0, 1fr); gap: var(--s-5); }
+  .o-live2__grid > * { grid-column: auto !important; }
+  .o-cells__row { grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr) 54px; gap: var(--s-2); }
+  .o-cells__v { font-size: var(--text-14); gap: 6px; }
+  .o-cells__dev { grid-template-columns: minmax(0, 1fr); }
+  .o-devbar { display: none; }
+  .o-probe { grid-template-columns: minmax(0, 1fr) auto; row-gap: var(--s-2); }
+  .o-probe__trace { grid-column: 1 / -1; }
+  .o-currents__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .o-currents__diff { grid-column: 1 / -1; flex-direction: row; align-items: baseline; justify-content: space-between; }
+  .o-sensors__list li { grid-template-columns: 56px 64px minmax(0, 1fr) auto; }
+}
