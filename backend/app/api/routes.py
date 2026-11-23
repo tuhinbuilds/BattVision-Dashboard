@@ -1,66 +1,163 @@
-"""REST API and WebSocket routes for BattVision Offline Edge Backend."""
+"""REST API and WebSocket routes for the BattVision offline edge backend."""
 from __future__ import annotations
 
 import json
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
+from pydantic import ValidationError
 from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
-from app.config import settings
-from app.database.connection import DB_SCHEMA_VERSION, get_db
+from app.config import get_hardware_document, settings
+from app.database.connection import DB_SCHEMA_VERSION, check_database, get_db
 from app.database.models import (
-    CapacityTestORM,
+    CapacityTestRunORM,
     DiagnosticEventORM,
     ExperimentSessionORM,
+    TelemetryMinuteORM,
     TelemetryRecordORM,
 )
 from app.schemas.telemetry import (
-    CapacityTestCreateSchema,
+    CapacityTestStartSchema,
+    DataSourceType,
     ExperimentCreateSchema,
     TelemetryPacketV1,
+    TimeSyncSchema,
 )
+from app.services import history
+from app.services.capacity_tests import STATUS_COMPLETED, CapacityTestError
 from app.services.state_store import state_store
+from app.telemetry.ingestion import IngestionError
+from app.utils.clock import MIN_PLAUSIBLE_TIME, epoch_ms, parse_time_param
 from app.utils.logging_config import emit_log, log_buffer
 
 router = APIRouter()
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
+
+# ----------------------------------------------------------------- helpers
+def _db_connected() -> bool:
+    return check_database(state_store.session_factory)
+
+
+def _database_size() -> Dict[str, Any]:
+    """Size of the SQLite file plus its write-ahead log (null when unreadable)."""
+    path = settings.database_path
+    total = 0
+    found = False
+    for p in (path, path.with_name(path.name + "-wal")):
+        try:
+            total += p.stat().st_size
+            found = True
+        except OSError:
+            pass
+    return {"size_mb": round(total / 1e6, 2) if found else None, "file": path.name}
+
+
+def _time_sync_status() -> Dict[str, Any]:
+    st = state_store.clock.state()
+    return {
+        "offset_ms": st.offset_ms,
+        "offset_applied": st.applied,
+        "synced_at": st.synced_at,
+        "last_difference_ms": st.last_difference_ms,
+        "threshold_s": settings.runtime.time_sync_threshold_seconds,
+        "note": "The Pi has no RTC; a DS3231 module is the hardware fix.",
+    }
+
+
+def backend_status_payload() -> Dict[str, Any]:
+    return {
+        "system_id": settings.system_id,
+        "active_source": (
+            state_store.ingestion.active_source.value if state_store.ingestion.active_source else None
+        ),
+        "freshness": state_store.ingestion.freshness_state(),
+        "ml_status": state_store.ml_engine.get_status()["status"],
+        "bms_status": state_store.bms_adapter.get_status()["status"],
+        "link": state_store.link_monitor.status(),
+        "time_sync": _time_sync_status(),
+        "capacity_test_running": state_store.capacity.running_id,
+    }
+
+
+def origin_allowed(origin: Optional[str], host_header: Optional[str]) -> bool:
+    """Non-browser clients send no Origin; browsers must be same-origin or listed."""
+    if not origin:
+        return True
+    normalised = origin.rstrip("/")
+    if normalised in settings.runtime.cors_origins:
+        return True
+    try:
+        return bool(host_header) and urlsplit(normalised).netloc == host_header
+    except ValueError:
+        return False
+
+
+def _range(from_: Optional[str], to: Optional[str], default_span_ms: int) -> tuple[int, int]:
+    try:
+        parsed_to = parse_time_param(to)
+        to_ms = parsed_to if parsed_to is not None else state_store.clock.now_ms()
+        parsed_from = parse_time_param(from_)
+        from_ms = parsed_from if parsed_from is not None else to_ms - default_span_ms
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid time: {exc}") from exc
+    if to_ms <= from_ms:
+        raise HTTPException(status_code=422, detail="'to' must be after 'from'")
+    return from_ms, to_ms
+
+
+# ------------------------------------------------------------------ status
 @router.get("/api/v1/health")
 def get_health(db: Session = Depends(get_db)) -> Dict[str, Any]:
-    total_records = db.query(func.count(TelemetryRecordORM.id)).scalar() or 0
+    connected = _db_connected()
+    total_records = db.query(func.count(TelemetryRecordORM.id)).scalar() if connected else None
     return {
-        "status": "OK",
+        "status": "OK" if connected else "DEGRADED",
         "system_id": settings.system_id,
         "api_version": settings.api_version,
         "schema_version": settings.schema_version,
         "db_schema_version": DB_SCHEMA_VERSION,
-        "database_connected": True,
-        "database_path": str(settings.database_path),
+        "database_connected": connected,
         "telemetry_records_count": total_records,
         "active_source": (
-            state_store.ingestion.active_source.value
-            if state_store.ingestion.active_source
-            else None
+            state_store.ingestion.active_source.value if state_store.ingestion.active_source else None
         ),
         "freshness": state_store.ingestion.freshness_state(),
         "freshness_age_seconds": state_store.ingestion.freshness_age_seconds(),
         "websocket_clients": state_store.ws_hub.client_count,
         "ml_status": state_store.ml_engine.get_status()["status"],
         "bms_status": state_store.bms_adapter.get_status()["status"],
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "esp32_link": state_store.link_monitor.state(),
+        "timestamp": state_store.clock.now().isoformat(),
     }
+
+
+@router.get("/api/v1/config")
+def get_hardware_config() -> Dict[str, Any]:
+    """Returns shared/hardware.json exactly as loaded (same keys, same values, no wrapping)."""
+    return get_hardware_document()
 
 
 @router.get("/api/v1/status")
 def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
     total_records = db.query(func.count(TelemetryRecordORM.id)).scalar() or 0
-    validated_caps = (
-        db.query(func.count(CapacityTestORM.test_id))
-        .filter(CapacityTestORM.validation_status == "VALIDATED")
+    minute_rows = db.query(func.count(TelemetryMinuteORM.minute_ms)).scalar() or 0
+    latest_completed = (
+        db.query(CapacityTestRunORM)
+        .filter(CapacityTestRunORM.status == STATUS_COMPLETED)
+        .order_by(desc(CapacityTestRunORM.started_at))
+        .first()
+    )
+    completed_count = (
+        db.query(func.count(CapacityTestRunORM.test_id))
+        .filter(CapacityTestRunORM.status == STATUS_COMPLETED)
         .scalar()
         or 0
     )
@@ -69,9 +166,7 @@ def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
         "battery_spec": asdict(settings.battery),
         "hardware_config": asdict(settings.hardware),
         "active_source": (
-            state_store.ingestion.active_source.value
-            if state_store.ingestion.active_source
-            else "NONE"
+            state_store.ingestion.active_source.value if state_store.ingestion.active_source else "NONE"
         ),
         "freshness": state_store.ingestion.freshness_state(),
         "freshness_age_seconds": state_store.ingestion.freshness_age_seconds(),
@@ -81,57 +176,96 @@ def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
             "duplicates": state_store.ingestion.duplicate_count,
             "sequence_gaps": state_store.ingestion.sequence_gap_count,
         },
+        "link": state_store.link_monitor.status(),
+        "serial_bridge": state_store.bridge.health() if state_store.bridge else None,
+        "time_sync": _time_sync_status(),
         "database": {
             "engine": "SQLite",
-            "connected": True,
+            "connected": _db_connected(),
             "schema_version": DB_SCHEMA_VERSION,
             "telemetry_records": total_records,
-            "validated_capacity_tests": validated_caps,
+            "minute_aggregates": minute_rows,
+            "raw_retention_days": settings.runtime.raw_retention_days,
+            "completed_capacity_tests": completed_count,
         },
         "bms": state_store.bms_adapter.get_status(),
         "edge_metrics": state_store.edge_metrics.read_metrics(),
         "soc": asdict(state_store.soc_service.snapshot()),
         "soh": state_store.soh_service.evaluate_from_capacity_test(
-            measured_usable_capacity_ah=None,
-            reference_capacity_ah=settings.battery.pack_nominal_capacity_ah,
+            measured_usable_capacity_ah=latest_completed.ah_integrated if latest_completed else None,
+            reference_capacity_ah=(
+                latest_completed.reference_capacity_ah
+                if latest_completed
+                else settings.battery.pack_nominal_capacity_ah
+            ),
+            validated=False,
         ),
         "rul": state_store.rul_service.evaluate(
-            validated_ageing_records=validated_caps,
+            validated_ageing_records=completed_count,
             model_deployed=False,
         ),
         "ml": state_store.ml_engine.get_status(),
+        "capacity_test_running": state_store.capacity.running_id,
     }
 
 
+@router.get("/api/v1/system")
+def get_edge_system() -> Dict[str, Any]:
+    """Real host metrics (Raspberry Pi: /proc and sysfs). Unreadable values are null."""
+    return {
+        **state_store.edge_metrics.read_system(),
+        "database": _database_size(),
+        "time_sync": _time_sync_status(),
+        "timestamp": state_store.clock.now().isoformat(),
+    }
+
+
+# ------------------------------------------------------------------ ingest
 @router.post("/api/v1/telemetry/ingest")
-async def ingest_telemetry(
-    packet: TelemetryPacketV1,
-    db: Session = Depends(get_db),
-) -> Dict[str, Any]:
-    res = state_store.ingestion.ingest_packet(packet, db)
+async def ingest_telemetry(request: Request, payload: Any = Body(...)) -> Dict[str, Any]:
+    host = request.client.host if request.client else None
+    if not settings.runtime.allow_lan_ingest and host not in LOOPBACK_HOSTS:
+        state_store.ingestion.note_rejected()
+        raise HTTPException(
+            status_code=403,
+            detail="Ingest is accepted only from this machine. Set BV_ALLOW_LAN_INGEST=1 to allow the LAN sender.",
+        )
+    try:
+        packet = TelemetryPacketV1.model_validate(payload)
+    except ValidationError as exc:
+        state_store.ingestion.note_rejected()
+        raise HTTPException(
+            status_code=422, detail=json.loads(exc.json(include_input=False, include_url=False))
+        ) from exc
+    if packet.source == DataSourceType.SERIAL_HARDWARE:
+        state_store.ingestion.note_rejected()
+        raise HTTPException(
+            status_code=403,
+            detail="SERIAL_HARDWARE packets are accepted only from the USB serial bridge.",
+        )
+
+    try:
+        outcome = await run_in_threadpool(state_store.pipeline.process, packet, "HTTP")
+    except IngestionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    res = outcome.result
     if res.duplicate:
-        return {
-            "accepted": False,
-            "duplicate": True,
-            "warnings": res.validation_warnings,
-        }
-
-    if res.snapshot is not None:
-        await state_store.ws_hub.broadcast("telemetry", res.snapshot)
-    for tr in res.triggered_rules:
-        await state_store.ws_hub.broadcast("diagnostic_alert", asdict(tr))
-
+        return {"accepted": False, "duplicate": True, "warnings": res.validation_warnings}
+    await state_store.pipeline.broadcast(outcome)
     return {
         "accepted": True,
         "record_id": res.record_id,
         "sequence": packet.sequence,
         "source": packet.source.value,
+        "received_at": res.snapshot["received_at"] if res.snapshot else None,
         "sequence_gap": res.sequence_gap,
         "warnings": res.validation_warnings,
         "triggered_rules": len(res.triggered_rules),
+        "new_alerts": len(res.new_alerts),
     }
 
 
+# --------------------------------------------------------------- telemetry
 @router.get("/api/v1/telemetry/latest")
 def get_latest_telemetry() -> Dict[str, Any]:
     if state_store.ingestion.last_snapshot is None:
@@ -145,11 +279,37 @@ def get_latest_telemetry() -> Dict[str, Any]:
     snap = dict(state_store.ingestion.last_snapshot)
     snap["freshness"] = state_store.ingestion.freshness_state()
     snap["freshness_age_seconds"] = state_store.ingestion.freshness_age_seconds()
+    return {"available": True, "freshness": snap["freshness"], "active_source": snap["source"], "data": snap}
+
+
+def _record_dict(r: TelemetryRecordORM) -> Dict[str, Any]:
+    groups = json.loads(r.cell_voltages_json) if r.cell_voltages_json else None
     return {
-        "available": True,
-        "freshness": snap["freshness"],
-        "active_source": snap["source"],
-        "data": snap,
+        "id": r.id,
+        "device_id": r.device_id,
+        "sequence": r.sequence,
+        "timestamp": r.timestamp,
+        "ts_ms": r.ts_ms,
+        "received_at": r.received_at,
+        "source": r.source,
+        "pack_voltage": r.pack_voltage,
+        "pack_current": r.pack_current,
+        "power": r.power,
+        "state_of_charge": r.soc_estimate,
+        "temperatures": {
+            "TEMP-01": r.temp_01,
+            "TEMP-02": r.temp_02,
+            "TEMP-03": r.temp_03,
+            "TEMP-04": r.temp_04,
+        },
+        "accelerometer": {"x": r.accel_x, "y": r.accel_y, "z": r.accel_z},
+        "gyroscope": {"x": r.gyro_x, "y": r.gyro_y, "z": r.gyro_z},
+        "cell_voltages": groups,
+        "group_voltages": groups,
+        "imbalance_mv": r.imbalance_mv,
+        "current_acs758": r.current_acs758,
+        "load_on": r.load_on,
+        "bms": json.loads(r.bms_json) if r.bms_json else None,
     }
 
 
@@ -157,41 +317,22 @@ def get_latest_telemetry() -> Dict[str, Any]:
 def get_telemetry_history(
     limit: int = Query(default=120, ge=1, le=900),
     source: Optional[str] = Query(default=None),
-    since: Optional[str] = Query(default=None),
+    since: Optional[str] = Query(default=None, description="ISO-8601 or epoch ms"),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     q = db.query(TelemetryRecordORM)
     if source:
         q = q.filter(TelemetryRecordORM.source == source.upper())
     if since:
-        q = q.filter(TelemetryRecordORM.timestamp >= since)
+        try:
+            since_ms = parse_time_param(since)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid 'since': {exc}") from exc
+        q = q.filter(TelemetryRecordORM.ts_ms >= since_ms)
 
-    rows = q.order_by(desc(TelemetryRecordORM.id)).limit(limit).all()
+    rows = q.order_by(desc(TelemetryRecordORM.ts_ms), desc(TelemetryRecordORM.id)).limit(limit).all()
     rows.reverse()
-
-    items = [
-        {
-            "id": r.id,
-            "device_id": r.device_id,
-            "sequence": r.sequence,
-            "timestamp": r.timestamp,
-            "source": r.source,
-            "pack_voltage": r.pack_voltage,
-            "pack_current": r.pack_current,
-            "power": r.power,
-            "state_of_charge": r.soc_estimate,
-            "temperatures": {
-                "TEMP-01": r.temp_01,
-                "TEMP-02": r.temp_02,
-                "TEMP-03": r.temp_03,
-                "TEMP-04": r.temp_04,
-            },
-            "accelerometer": {"x": r.accel_x, "y": r.accel_y, "z": r.accel_z},
-            "gyroscope": {"x": r.gyro_x, "y": r.gyro_y, "z": r.gyro_z},
-        }
-        for r in rows
-    ]
-
+    items = [_record_dict(r) for r in rows]
     return {
         "record_count": len(items),
         "limit": limit,
@@ -205,6 +346,43 @@ def get_telemetry_history(
     }
 
 
+@router.get("/api/v1/history/aggregate")
+def get_history_aggregate(
+    from_: Optional[str] = Query(default=None, alias="from", description="ISO-8601 or epoch ms; default to - 1 h"),
+    to: Optional[str] = Query(default=None, description="ISO-8601 or epoch ms; default now"),
+    bucket: int = Query(default=60, ge=1, le=86_400, description="bucket size in seconds"),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    from_ms, to_ms = _range(from_, to, 3_600_000)
+    try:
+        return history.aggregate(db, from_ms, to_ms, bucket)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/api/v1/cycles")
+def get_cycles(
+    from_: Optional[str] = Query(default=None, alias="from", description="ISO-8601 or epoch ms; default to - 7 d"),
+    to: Optional[str] = Query(default=None),
+    min_duration_s: float = Query(default=60.0, ge=0, le=86_400),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    from_ms, to_ms = _range(from_, to, 7 * 86_400_000)
+    return history.detect_cycles(db, from_ms, to_ms, min_duration_s)
+
+
+@router.get("/api/v1/health/load-steps")
+def get_load_steps(
+    from_: Optional[str] = Query(default=None, alias="from", description="ISO-8601 or epoch ms; default to - 7 d"),
+    to: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Load-bank on/off steps in the raw data, with R = -dV/dI (internal resistance, voltage sag)."""
+    from_ms, to_ms = _range(from_, to, 7 * 86_400_000)
+    return history.detect_load_steps(db, from_ms, to_ms)
+
+
+# --------------------------------------------------------- sensors & links
 @router.get("/api/v1/sensors")
 def get_sensor_statuses() -> Dict[str, Any]:
     pkt = state_store.ingestion.last_packet
@@ -219,56 +397,83 @@ def get_sensor_statuses() -> Dict[str, Any]:
         if pkt.source.value == "SIMULATION"
         else "ONLINE"
     )
+    document = get_hardware_document()
+    catalog = {entry["id"]: entry for entry in document["sensors"]}
+    probe_labels = {p["packet_key"]: p for p in document["temperature_probes"]}
+
+    def interface_of(sensor_id: str) -> str:
+        entry = catalog[sensor_id]
+        bus, address = entry["bus"], entry["address"]
+        return bus if address in bus else f"{bus} ({address})"
+
+    def status_of(sensor_id: str, value_present: bool = True) -> str:
+        if pkt is None:
+            return "NOT_CONNECTED"
+        if not value_present:
+            return "UNAVAILABLE"
+        return pkt.sensor_status.get(sensor_id, default_state)
+
+    groups = (pkt.group_voltages if pkt else None) or None
+    bms = state_store.bms_adapter.get_status()
     sensors = [
         {
             "sensor_id": "INA226",
-            "interface": "I2C",
-            "status": pkt.sensor_status.get("INA226", default_state) if pkt else "NOT_CONNECTED",
+            "interface": interface_of("INA226"),
+            "role": catalog["INA226"]["role"],
+            "status": status_of("INA226", bool(pkt and pkt.pack_voltage is not None)),
             "last_value": pkt.pack_voltage if pkt else None,
             "unit": "V",
+            "pack_current_a": pkt.pack_current if pkt else None,
             "data_source": src,
         },
         {
             "sensor_id": "ACS758-50B",
-            "interface": "Conditioned Analog -> ADS1115",
-            "status": pkt.sensor_status.get("ACS758-50B", default_state) if pkt else "NOT_CONNECTED",
-            "last_value": pkt.pack_current if pkt else None,
+            "interface": interface_of("ACS758-50B"),
+            "role": catalog["ACS758-50B"]["role"],
+            "status": status_of("ACS758-50B", bool(pkt and pkt.current_acs758 is not None)),
+            "last_value": pkt.current_acs758 if pkt else None,
             "unit": "A",
-            "nominal_range": "±50 A",
             "data_source": src,
         },
         {
             "sensor_id": "ADS1115",
-            "interface": "I2C",
-            "status": pkt.sensor_status.get("ADS1115", default_state) if pkt else "NOT_CONNECTED",
-            "last_value": None,
-            "unit": "V_adc",
+            "interface": interface_of("ADS1115"),
+            "role": catalog["ADS1115"]["role"],
+            "status": status_of("ADS1115", bool(groups and any(g is not None for g in groups))),
+            "last_value": groups,
+            "unit": "V (group voltages)",
             "data_source": src,
         },
         *[
             {
                 "sensor_id": probe,
                 "interface": "1-Wire (DS18B20)",
-                "status": (
-                    "NOT_CONNECTED"
-                    if pkt is None
-                    else "UNAVAILABLE"
-                    if pkt.temperatures.get(probe) is None
-                    else pkt.sensor_status.get(probe, default_state)
-                ),
+                "role": probe_labels[probe]["role"],
+                "label": probe_labels[probe]["label"],
+                "status": status_of(probe, bool(pkt and pkt.temperatures.get(probe) is not None)),
                 "last_value": pkt.temperatures.get(probe) if pkt else None,
                 "unit": "°C",
                 "data_source": src,
             }
-            for probe in ("TEMP-01", "TEMP-02", "TEMP-03", "TEMP-04")
+            for probe in probe_labels
         ],
         {
             "sensor_id": "MPU6050",
-            "interface": "I2C",
-            "status": pkt.sensor_status.get("MPU6050", default_state) if pkt else "NOT_CONNECTED",
-            "last_value": asdict(pkt.accelerometer) if pkt else None,
+            "interface": interface_of("MPU6050"),
+            "role": catalog["MPU6050"]["role"],
+            "status": status_of("MPU6050", bool(pkt and pkt.accelerometer.z is not None)),
+            "last_value": pkt.accelerometer.model_dump() if pkt else None,
             "unit": "g",
             "data_source": src,
+        },
+        {
+            "sensor_id": "DALY",
+            "interface": interface_of("DALY"),
+            "role": catalog["DALY"]["role"],
+            "status": bms["status"],
+            "last_value": (bms.get("latest") or {}).get("cell_voltages") if bms.get("latest") else None,
+            "unit": "V (cell voltages)",
+            "data_source": src if bms["status"] == "CONNECTED" else "UNAVAILABLE",
         },
     ]
     return {"freshness": freshness, "sensors": sensors}
@@ -276,9 +481,10 @@ def get_sensor_statuses() -> Dict[str, Any]:
 
 @router.get("/api/v1/communication")
 def get_communication_status() -> Dict[str, Any]:
-    transport = state_store.serial_transport.get_health()
     return {
-        "esp32_transport": asdict(transport),
+        "esp32_transport": asdict(state_store.serial_transport.get_health()),
+        "serial_bridge": state_store.bridge.health() if state_store.bridge else None,
+        "link": state_store.link_monitor.status(),
         "bms": state_store.bms_adapter.get_status(),
         "websocket_clients": state_store.ws_hub.client_count,
         "freshness": state_store.ingestion.freshness_state(),
@@ -286,24 +492,35 @@ def get_communication_status() -> Dict[str, Any]:
     }
 
 
+@router.post("/api/v1/time/sync")
+def sync_time(body: TimeSyncSchema) -> Dict[str, Any]:
+    """Called by the dashboard on connect with the browser's clock (the Pi has no RTC)."""
+    if body.client_epoch_ms < epoch_ms(MIN_PLAUSIBLE_TIME):
+        raise HTTPException(status_code=422, detail="Client time is before 2020; refusing to sync.")
+    st = state_store.clock.sync(body.client_epoch_ms, settings.runtime.time_sync_threshold_seconds)
+    if st.applied:
+        emit_log("TIME", f"Pi clock differs from the browser by {st.offset_ms / 1000:.0f} s; offset applied to received_at")
+    return {
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        "corrected_time": state_store.clock.now().isoformat(),
+        **_time_sync_status(),
+    }
+
+
+# ------------------------------------------------------------- diagnostics
+@router.get("/api/v1/alerts/rules")
+def get_alert_rules() -> Dict[str, Any]:
+    """The shared rule set evaluated now on the latest packet (same ids as the dashboard)."""
+    return {"rules": [r.to_dict() for r in state_store.ingestion.evaluate_rules_now()], "timestamp": state_store.clock.now().isoformat()}
+
+
 @router.get("/api/v1/diagnostics/events")
 def get_diagnostic_events(
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    rows = (
-        db.query(DiagnosticEventORM)
-        .order_by(desc(DiagnosticEventORM.id))
-        .limit(limit)
-        .all()
-    )
-    current_eval = [
-        asdict(r)
-        for r in state_store.rule_engine.evaluate(
-            state_store.ingestion.last_packet,
-            state_store.ingestion.freshness_age_seconds(),
-        )
-    ]
+    rows = db.query(DiagnosticEventORM).order_by(desc(DiagnosticEventORM.id)).limit(limit).all()
+    current_eval = [r.to_dict() for r in state_store.ingestion.evaluate_rules_now()]
     return {
         "current_evaluation": current_eval,
         "stored_events": [
@@ -324,6 +541,7 @@ def get_diagnostic_events(
     }
 
 
+# -------------------------------------------------------------- experiments
 @router.get("/api/v1/experiments")
 def list_experiments(db: Session = Depends(get_db)) -> Dict[str, Any]:
     rows = db.query(ExperimentSessionORM).order_by(desc(ExperimentSessionORM.start_timestamp)).all()
@@ -349,89 +567,84 @@ def list_experiments(db: Session = Depends(get_db)) -> Dict[str, Any]:
 
 
 @router.post("/api/v1/experiments")
-def create_experiment(
-    body: ExperimentCreateSchema,
-    db: Session = Depends(get_db),
-) -> Dict[str, Any]:
-    count = db.query(func.count(ExperimentSessionORM.id)).scalar() or 0
-    exp_id = f"EXP-DB-{count + 1:03d}"
-    row = ExperimentSessionORM(
-        id=exp_id,
-        title=body.title,
-        pack_id=settings.battery.pack_id,
-        category=body.category,
-        description=body.description,
-        test_conditions=body.test_conditions,
-        data_source=body.data_source.value,
-        status="ACTIVE",
+def create_experiment(body: ExperimentCreateSchema, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    import uuid
+
+    exp_id = f"EXP-{uuid.uuid4().hex[:10]}"
+    db.add(
+        ExperimentSessionORM(
+            id=exp_id,
+            title=body.title,
+            pack_id=settings.battery.pack_id,
+            category=body.category,
+            description=body.description,
+            test_conditions=body.test_conditions,
+            data_source=body.data_source.value,
+            status="ACTIVE",
+        )
     )
-    db.add(row)
     db.commit()
     emit_log("EXPERIMENT", f"Created experiment session {exp_id}: {body.title}")
     return {"created": True, "id": exp_id}
 
 
+# ----------------------------------------------------------- capacity tests
 @router.get("/api/v1/capacity-tests")
 def list_capacity_tests(db: Session = Depends(get_db)) -> Dict[str, Any]:
-    rows = db.query(CapacityTestORM).order_by(desc(CapacityTestORM.test_date)).all()
-    return {
-        "count": len(rows),
-        "tests": [
-            {
-                "test_id": r.test_id,
-                "pack_id": r.pack_id,
-                "test_date": r.test_date,
-                "measured_capacity_ah": r.measured_capacity_ah,
-                "measured_energy_wh": r.measured_energy_wh,
-                "reference_capacity_ah": r.reference_capacity_ah,
-                "calculated_soh_pct": round(
-                    (r.measured_capacity_ah / r.reference_capacity_ah) * 100.0, 2
-                ),
-                "test_temperature_c": r.test_temperature_c,
-                "discharge_profile": r.discharge_profile,
-                "validation_status": r.validation_status,
-                "data_source": r.data_source,
-                "notes": r.notes,
-            }
-            for r in rows
-        ],
-    }
+    tests = state_store.capacity.list_runs(db)
+    return {"count": len(tests), "running": state_store.capacity.current(), "tests": tests}
 
 
-@router.post("/api/v1/capacity-tests")
-def create_capacity_test(
-    body: CapacityTestCreateSchema,
-    db: Session = Depends(get_db),
+@router.get("/api/v1/capacity-tests/{test_id}")
+def get_capacity_test(test_id: str, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """One test with its V-vs-Ah curve (downsampled to <= 600 points once finished)."""
+    run = state_store.capacity.get_run(db, test_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Capacity test {test_id} not found.")
+    return run
+
+
+@router.post("/api/v1/capacity-tests/start")
+async def start_capacity_test(
+    body: Optional[CapacityTestStartSchema] = None, db: Session = Depends(get_db)
 ) -> Dict[str, Any]:
-    count = db.query(func.count(CapacityTestORM.test_id)).scalar() or 0
-    test_id = f"CAP-DB-{count + 1:03d}"
-    row = CapacityTestORM(
-        test_id=test_id,
-        pack_id=settings.battery.pack_id,
-        test_date=body.test_date,
-        measured_capacity_ah=body.measured_capacity_ah,
-        measured_energy_wh=body.measured_energy_wh,
-        reference_capacity_ah=body.reference_capacity_ah,
-        test_temperature_c=body.test_temperature_c,
-        discharge_profile=body.discharge_profile,
-        validation_status=body.validation_status,
-        data_source=body.data_source.value,
-        notes=body.notes,
-    )
-    db.add(row)
-    db.commit()
-    emit_log("CAPACITY_TEST", f"Stored capacity test {test_id} ({body.measured_capacity_ah} Ah)")
-    return {
-        "created": True,
-        "test_id": test_id,
-        "soh_evaluation": state_store.soh_service.evaluate_from_capacity_test(
-            measured_usable_capacity_ah=body.measured_capacity_ah,
-            reference_capacity_ah=body.reference_capacity_ah,
-            validated=(body.validation_status == "VALIDATED"),
-        ),
-    }
+    body = body or CapacityTestStartSchema()
+    active_critical = [
+        rule_id for (_dev, rule_id), severity in state_store.ingestion.active_rules.items() if severity == "CRITICAL"
+    ]
+    last = state_store.ingestion.last_packet
+    # Where the pack is in its life: equivalent full cycles from the stored throughput, and
+    # the DALY's own counter when it reports one.
+    efc = await run_in_threadpool(history.equivalent_full_cycles, db)
+    bms_cycles = last.bms.cycles if last is not None and last.bms is not None else None
+    try:
+        summary = await run_in_threadpool(
+            state_store.capacity.start,
+            body.reference_capacity_ah,
+            body.notes,
+            not state_store.link_monitor.pi_link_lost(),
+            last.source.value if last else None,
+            last.pack_voltage if last else None,
+            active_critical,
+            efc,
+            bms_cycles,
+            state_store.soc_service.snapshot().soc_pct,
+        )
+    except CapacityTestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return summary
 
 
+@router.post("/api/v1/capacity-tests/{test_id}/stop")
+async def stop_capacity_test(test_id: str) -> Dict[str, Any]:
+    try:
+        summary = await run_in_threadpool(state_store.capacity.stop, test_id)
+    except CapacityTestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return summary
+
+
+# ------------------------------------------------------------------- misc
 @router.get("/api/v1/ml/status")
 def get_ml_status() -> Dict[str, Any]:
     return state_store.ml_engine.get_status()
@@ -442,48 +655,27 @@ def get_backend_logs(
     limit: int = Query(default=100, ge=1, le=300),
     category: Optional[str] = Query(default=None),
 ) -> Dict[str, Any]:
-    return {
-        "count": limit,
-        "logs": log_buffer.list_recent(limit=limit, category=category),
-    }
+    logs = log_buffer.list_recent(limit=limit, category=category)
+    return {"count": len(logs), "limit": limit, "logs": logs}
 
 
 @router.websocket("/ws/telemetry")
 async def websocket_telemetry(ws: WebSocket) -> None:
+    if not origin_allowed(ws.headers.get("origin"), ws.headers.get("host")):
+        emit_log("WEBSOCKET", f"Refused WebSocket from origin {ws.headers.get('origin')}", level="WARNING")
+        await ws.close(code=1008)
+        return
     await state_store.ws_hub.connect(ws)
     try:
-        # Send immediate honest backend status handshake on connect
-        await ws.send_json(
-            {
-                "event": "backend_status",
-                "data": {
-                    "system_id": settings.system_id,
-                    "active_source": (
-                        state_store.ingestion.active_source.value
-                        if state_store.ingestion.active_source
-                        else None
-                    ),
-                    "freshness": state_store.ingestion.freshness_state(),
-                    "ml_status": state_store.ml_engine.get_status()["status"],
-                    "bms_status": state_store.bms_adapter.get_status()["status"],
-                },
-            }
-        )
+        await ws.send_json({"event": "backend_status", "data": backend_status_payload()})
         if state_store.ingestion.last_snapshot is not None:
-            await ws.send_json(
-                {
-                    "event": "telemetry",
-                    "data": state_store.ingestion.last_snapshot,
-                }
-            )
+            await ws.send_json({"event": "telemetry", "data": state_store.ingestion.last_snapshot})
         while True:
-            # Keep socket alive; ignore unexpected text pings gracefully
             msg = await ws.receive_text()
             if msg.strip().lower() == "ping":
                 await ws.send_json({"event": "pong", "data": {"ok": True}})
     except WebSocketDisconnect:
         state_store.ws_hub.disconnect(ws)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         emit_log("WEBSOCKET", f"WebSocket error: {exc}", level="WARNING")
         state_store.ws_hub.disconnect(ws)
-        raise HTTPException(status_code=500, detail="WebSocket interrupted") from exc

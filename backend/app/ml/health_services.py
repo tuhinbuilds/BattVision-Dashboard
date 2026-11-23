@@ -1,12 +1,14 @@
 """
 SoH and RUL Service Interfaces.
 - SoH requires measured usable capacity relative to an explicitly configured reference capacity.
-- Never treats nominal 24 Ah as a measured capacity test result.
+- Never treats the nominal pack capacity (shared/hardware.json) as a measured capacity test result.
 - RUL requires validated ageing records, a configurable EoL criterion, and a deployed model.
 """
 from __future__ import annotations
 
 from typing import Dict, Optional
+
+from app.config import settings
 
 
 class StateOfHealthService:
@@ -24,7 +26,10 @@ class StateOfHealthService:
                 "measured_capacity_ah": None,
                 "reference_capacity_ah": reference_capacity_ah,
                 "validated": False,
-                "note": "No measured discharge capacity test available. Nominal 24 Ah is not a measured capacity result.",
+                "note": (
+                    "No measured discharge capacity test available. Nominal "
+                    f"{settings.battery.pack_nominal_capacity_ah:g} Ah is not a measured capacity result."
+                ),
             }
         soh = round((measured_usable_capacity_ah / reference_capacity_ah) * 100.0, 2)
         return {
