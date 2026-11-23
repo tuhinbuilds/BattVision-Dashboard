@@ -1,0 +1,49 @@
+/* ============================ PRINT ============================
+ * "Print report" on Health and History: a clean, light A4 page. The tokens flip to a
+ * light palette (SVG charts follow them); uPlot draws on canvas, so its canvases are
+ * inverted with the hue kept. Chrome, motion and controls are hidden. */
+
+@page { size: A4; margin: 14mm 12mm 16mm; }
+
+.o-print-only { display: none; }
+
+@media print {
+  :root, :root[data-flow] {
+    color-scheme: light;
+    --ink-0: #ffffff; --ink-1: #ffffff; --ink-2: #f3f5f2; --ink-3: #eaede8;
+    --line: #d4d9d3; --line-strong: #b5bcb4;
+    --fg-0: #101512; --fg-1: #333b36; --fg-2: #535d56;
+    --olivine: #4a6a10; --olivine-deep: #4a6a10; --ion: #0a6c78; --ember: #94570a; --flare: #b02a20; --idle: #535d56; --dead: #8a928c;
+    --flow: #101512;
+    --hatch: repeating-linear-gradient(45deg, rgba(16, 21, 18, 0.16) 0 1px, transparent 1px 5px);
+    --shadow-float: none;
+  }
+  html, body, #root { height: auto !important; background: #fff !important; }
+  body { font-size: 10pt; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+
+  /* no chrome, no motion, no controls */
+  .o-lattice, .o-rail, .o-dock, .o-toasts, .o-flare, .o-palette, .o-palette__scrim, .o-boot, .o-kiosk-bar, .o-skip,
+  .o-bay, .o-life__running, .o-health2__actions, .o-history2__actions, .o-history2__controls, .o-custom,
+  .o-stack__cursor, .o-tl__filters, .visually-hidden { display: none !important; }
+  .o-app, .o-stage { display: block !important; height: auto !important; overflow: visible !important; }
+  .o-page { padding: 0 !important; max-width: none !important; min-height: 0 !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+
+  .o-print-only { display: block; }
+  .o-print-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8mm; padding-bottom: 3mm; border-bottom: 1px solid var(--line-strong); font-family: var(--font-mono); font-size: 8.5pt; color: var(--fg-1); }
+  .o-print-head b { font-family: var(--font-ui); font-size: 10pt; color: var(--fg-0); }
+
+  .o-pagehead__title { font-size: 26pt !important; }
+  .o-face--plate, .o-life, .o-wear, .o-tests, .o-model, .o-history2__stack, .o-history2__sessions {
+    background: #fff !important; border: 1px solid var(--line) !important; box-shadow: none !important; break-inside: avoid;
+  }
+  .o-face--plate::before { display: none; }
+  .o-life { display: grid !important; grid-template-columns: 80mm 1fr !important; gap: 6mm !important; padding: 5mm !important; }
+  .o-ring { max-width: 80mm; }
+  .o-health2__grid { grid-template-columns: 1fr 1fr !important; gap: 5mm !important; }
+  .o-ring__glow { display: none; }
+  /* canvas charts and inline-coloured swatches were drawn for a dark page: invert, keep hues */
+  .o-scope canvas, .o-legend i, .o-btn--trace i { filter: invert(1) hue-rotate(180deg); }
+  .o-sess__row, .o-tests__row { break-inside: avoid; }
+  a[href]::after { content: none; }
+}
