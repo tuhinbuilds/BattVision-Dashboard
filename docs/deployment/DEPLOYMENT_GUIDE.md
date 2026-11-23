@@ -1,167 +1,264 @@
-# BATTVISION WORKSTATION - COMPLETE DEPLOYMENT GUIDE
+# BattVision deployment guide
 
-This guide provides end-to-end instructions for deploying the **BattVision EV Battery Health Monitoring System**.
+BattVision runs in three places:
 
----
+| Where | What runs | Data | Guide |
+|---|---|---|---|
+| **Raspberry Pi 4 on the bench** (the real target, PRD v4) | FastAPI backend + SQLite + the built dashboard, one process, offline, own Wi-Fi hotspot | Real ESP32-S3 packets over USB serial | §1 |
+| **Vercel** (online demo link) | The dashboard only, static | DEMO mode: the in-browser simulator, labelled SIMULATED | §2 |
+| **Laptop** (development) | Vite dev server + backend, or the backend serving `dist/` | Simulator, fake ESP32, or a real ESP32 on USB | §3 |
 
-## 1. Executive Deployment Comparison
-
-Depending on your objective, choose the deployment model that best fits your needs:
-
-| Deployment Path | Target Environment | Best For | Estimated Setup Time | Cost | Real Backend API & WS | In-Browser Simulation |
-|---|---|---|:---:|:---:|:---:|:---:|
-| **Path A: Vercel / Netlify** | Global Edge CDN | Portfolio showcase, university evaluation, public demo URL | 2 minutes | Free | No (falls to demo mode) | Yes (100% interactive) |
-| **Path B: Render / Railway / Docker** | Cloud Container (Linux) | Full-stack cloud demo, live FastAPI REST API, SQLite, and WebSockets | 5 minutes | Free tier available | Yes (live over HTTP/WSS) | Yes |
-| **Path C: Linux SBC (Edge Hardware)** | Raspberry Pi 4/5, Radxa, Orange Pi | Target laboratory bench, EV onboard computing, air-gapped offline use | 10 minutes | Hardware cost | Yes (local SQLite/WS) | Yes |
-| **Path D: Local Workstation** | macOS / Linux / Windows | Active engineering development, rapid prototyping | 1 minute | Free | Yes (localhost) | Yes |
+A Docker image exists for an x86 or cloud demo host (§4); the Pi does not use it.
 
 ---
 
-## 2. Path A: Vercel / Netlify (Recommended for Instant Public Web Review)
+## 1. Raspberry Pi 4, offline
 
-Use this path when sharing BattVision with recruiters, professors, team members, or clients who want to open a URL and immediately interact with the battery dashboard on mobile, tablet, or desktop.
+The Pi needs **no internet, no Node and no apt** to install. The laptop builds everything once into one archive:
+- the dashboard is built on the laptop (`dist/`);
+- the backend's Python packages are downloaded on the laptop as wheels for linux/aarch64;
+- the Pi installs from that archive with `pip install --no-index`.
 
-### Why It Works
-In `DEMO MODE`, the entire BattVision frontend runs 100% client-side in React 18:
-- All 8 modules function with realistic 8S4P LiFePO4 battery dynamics.
-- Full CAD-grade 32-cell Pack Explorer with cell inspection drawers.
-- Synchronized live oscilloscope with time-window slicing.
-- 6 interactive fault scenarios via Demo Controls drawer.
-- Presentation Mode (`Shift + P`) for large screens.
-- Client-side CSV dataset importer and Data Quality Inspector.
+### 1.1 What you need
 
-### Steps to Deploy on Vercel (1-Click via Git)
-1. Push your repository to GitHub: `https://github.com/tuhinbuilds/BattVision-Dashboard.git`.
-2. Go to [https://vercel.com](https://vercel.com) and log in with GitHub.
-3. Click **Add New Project** and select `BattVision-Dashboard`.
-4. Vercel automatically detects the Vite framework settings:
-   - **Framework Preset:** `Vite`
-   - **Build Command:** `npm run build`
-   - **Output Directory:** `dist`
-   - **Install Command:** `npm install`
-5. Click **Deploy**.
-6. The included `vercel.json` automatically configures client-side SPA routing (`/* -> /index.html`).
-7. Your dashboard is immediately live on `https://battvision-dashboard.vercel.app` (or custom domain).
+- Raspberry Pi 4 Model B with **64-bit Raspberry Pi OS** (Bookworm or later; `uname -m` must say `aarch64`).
+- Its Python version: run `python3 -V` on the Pi. Bookworm ships 3.11 (the default), Trixie 3.13.
+- On the laptop:
+  - Node 20+ with `node_modules` installed (`npm ci` once, online);
+  - [uv](https://docs.astral.sh/uv/) (`brew install uv`) or a Python 3 with pip.
 
-### Steps to Deploy on Netlify
-1. Go to [https://netlify.com](https://netlify.com) and log in with GitHub.
-2. Click **Add new site** > **Import an existing project**.
-3. Select `BattVision-Dashboard`.
-4. Configure build settings:
-   - **Build command:** `npm run build`
-   - **Publish directory:** `dist`
-5. Click **Deploy Site**.
-
----
-
-## 3. Path B: Render / Railway / Docker (Full-Stack Cloud Deployment)
-
-Use this path to run both the **Python FastAPI Edge Backend** and the **React Dashboard** in a single container with live WebSockets, SQLite persistence, and REST endpoints.
-
-### Method 1: Deploying via Docker (Render / Railway / Fly.io / DigitalOcean)
-
-The repository includes a production multi-stage [Dockerfile](../../Dockerfile) that builds the Vite frontend in Stage 1 and copies it directly into a lightweight Python 3.11 runtime in Stage 2.
-
-#### Render Deployment Steps
-1. Log in to [https://render.com](https://render.com).
-2. Click **New +** > **Web Service**.
-3. Connect your repository: `https://github.com/tuhinbuilds/BattVision-Dashboard`.
-4. Configure settings:
-   - **Name:** `battvision-edge`
-   - **Runtime:** `Docker`
-   - **Region:** Choose closest region
-   - **Instance Type:** `Free` (or Starter)
-5. Add Environment Variables (optional, defaults provided):
-   - `PORT`: `8000` (Render sets this automatically)
-   - `BV_HOST`: `0.0.0.0`
-6. Click **Create Web Service**.
-7. Render builds the Docker image and starts the server.
-8. Access your live full-stack dashboard at `https://battvision-edge.onrender.com`. Both the UI and `/api/v1/health` and `/ws/telemetry` are accessible.
-
-#### Railway Deployment Steps
-1. Log in to [https://railway.app](https://railway.app).
-2. Click **New Project** > **Deploy from GitHub repo**.
-3. Select `BattVision-Dashboard`.
-4. Railway automatically detects the `Dockerfile` and deploys.
-5. In **Settings** > **Networking**, click **Generate Domain** to get a public HTTPS/WSS URL.
-
----
-
-## 4. Path C: Linux Single-Board Computer (Real Target Offline Edge Deployment)
-
-This is the genuine target hardware deployment: an offline, air-gapped Linux SBC (e.g. Raspberry Pi 4/5, Radxa Rock 5, Orange Pi 5) installed inside the vehicle or battery testing laboratory.
-
-### Automated 1-Command Installation
-On the target Linux SBC terminal, run:
+### 1.2 Build the bundle (laptop, online)
 
 ```bash
-git clone https://github.com/tuhinbuilds/BattVision-Dashboard.git /opt/battvision
-cd /opt/battvision
-sudo ./deploy/setup_sbc.sh
+deploy/build_bundle.sh
 ```
 
-### What `deploy/setup_sbc.sh` Does Automatically:
-1. Installs system packages: `python3`, `python3-venv`, `python3-pip`, `nodejs`, `curl`.
-2. Builds the optimized React production bundle (`npm run build -> dist/`).
-3. Creates the Python 3 virtual environment (`backend/.venv`) and installs backend dependencies.
-4. Prepares SQLite telemetry storage directories (`data/telemetry/`).
-5. Installs and starts the systemd service (`battvision-backend.service`).
-6. Enables automatic reboot recovery (starts automatically on SBC power-up).
+For a Pi on Python 3.13 or with a newer glibc, set the versions first:
 
-### Verifying SBC Service
 ```bash
-# Check service status
-sudo systemctl status battvision-backend.service
-
-# View live structured log output
-sudo journalctl -u battvision-backend.service -f
+PI_PYTHON=3.13 PI_GLIBC=2_41 deploy/build_bundle.sh
 ```
 
-### Accessing the Dashboard on the Bench
-- **Direct HDMI / Kiosk Display on SBC:** Open `http://localhost:8000` in Chromium kiosk mode:
-  ```bash
-  chromium-browser --kiosk http://localhost:8000
-  ```
-- **From Engineer's Laptop over Local Wi-Fi / LAN:**
-  Connect laptop to the SBC network hotspot and open:
-  ```
-  http://<sbc-ip-address>:8000
-  # e.g., http://192.168.4.1:8000 or http://battvision.local:8000
-  ```
+The script:
+1. type-checks and builds the dashboard into the bundle. That build starts in **HARDWARE** mode on a visitor's first open (`VITE_DEFAULT_MODE=HARDWARE`). The repo's own `dist/` and the Vercel build still start in DEMO.
+2. runs `deploy/download_wheels.sh`. It downloads every package in `backend/requirements.txt`, plus `greenlet` and `pip`, as wheels for linux/aarch64. With uv present it then resolves `requirements.txt` against those wheels alone, using the Pi's platform markers. So the bundle is proven complete before it leaves the laptop.
+3. assembles `deploy/out/battvision/`:
+
+   | Path | Contents |
+   |---|---|
+   | `dist/` | built dashboard |
+   | `wheels/` | Python wheels |
+   | `backend/app`, `backend/tools` | backend code |
+   | `shared/` | hardware config |
+   | `setup_pi.sh`, `setup_hotspot.sh` | install scripts |
+   | `battvision-backend.service` | systemd unit |
+   | `env.example` | example `.env` |
+   | `BUILD_INFO` | build details |
+
+4. packs that folder as `deploy/out/battvision-pi.tar.gz`, about 20 MB.
+
+To copy the archive at the same time, give the Pi's address:
+
+```bash
+deploy/build_bundle.sh pi@<pi-address>
+```
+
+Otherwise copy it any way you like, for example with `scp` or a USB stick.
+
+### 1.3 Install (Pi, offline)
+
+```bash
+tar xzf battvision-pi.tar.gz
+```
+
+```bash
+sudo ./battvision/setup_pi.sh
+```
+
+`setup_pi.sh` uses `set -euo pipefail` and stops at the first error. It does this:
+
+1. **Checks:** it runs as root on aarch64, the Pi's Python matches the wheels, and the bundle is complete.
+2. **Creates the service user `battvision`:** a system user with no login shell, in the `dialout` group so it can open the ESP32 serial port.
+3. **Installs to `/opt/battvision`:**
+   - Code (`dist/`, `shared/`, `backend/app`, `backend/tools`) is owned by root and read-only for the service.
+   - `data/` (the SQLite database, exports, models) belongs to `battvision`. A database from an older root-run install is kept and handed over.
+   - `/opt/battvision/.env` is created from the example only if it does not exist. It is readable by the service.
+4. **Creates the venv `backend/.venv`** with `python3 -m venv --without-pip`, then runs pip from its own wheel. This works even where `python3-venv` / ensurepip is missing. It installs everything from `wheels/` with `--no-index`, checks the imports and precompiles the code.
+5. **Installs and starts the systemd unit** `battvision-backend.service`: `User=battvision`, `Restart=always`, never gives up restarting, starts at boot, read-only file system except `data/`.
+6. **Verifies the service really started.** The script fails, printing the last 60 log lines, unless:
+   - within 30 s `/api/v1/health` answers JSON and `/` serves the dashboard;
+   - 5 s later the unit is still active with no restarts;
+   - the unit runs as `battvision`.
+
+Re-running the script is an upgrade. It replaces the code, the venv and the unit, and keeps `data/` and `.env`.
+
+### 1.4 Connect the ESP32-S3
+
+`/opt/battvision/.env` starts with `BV_SERIAL_PORT=/dev/ttyACM0` (ESP32-S3 native USB CDC).
+
+1. Plug the ESP32-S3 into the Pi.
+2. Find its stable name:
+
+   ```bash
+   ls -l /dev/serial/by-id/
+   ```
+
+   A board with a USB-UART chip appears as `/dev/ttyUSB0` instead.
+3. Put that path in `/opt/battvision/.env`, for example `BV_SERIAL_PORT=/dev/serial/by-id/usb-Espressif_..._if00`.
+4. Restart the service:
+
+   ```bash
+   sudo systemctl restart battvision-backend.service
+   ```
+
+5. Check the link:
+
+   ```bash
+   curl -s http://127.0.0.1:8000/api/v1/status
+   ```
+
+   `link.esp32_link` should be `CONNECTED`, with `frames_per_s` near 1. In the dashboard, System → Signal path shows every hop.
+
+The bridge retries every 2 s, so the ESP32 can be plugged in before or after the service starts. More detail, including the command protocol and the clock, is in `docs/integration/HARDWARE_AND_DEPLOYMENT_GUIDE.md` §3.
+
+### 1.5 Wi-Fi hotspot for phones
+
+The Pi can be its own access point, so phones and laptops reach the dashboard with no router. Run this once on the Pi, from a keyboard or over Ethernet: if you are connected over Wi-Fi, it ends your SSH session.
+
+```bash
+sudo BV_WIFI_COUNTRY=IN BV_HOTSPOT_PASSWORD='choose-8+-chars' /opt/battvision/setup_hotspot.sh BattVision
+```
+
+`BV_WIFI_COUNTRY` is needed only if the Wi-Fi country was never set. Use your own two-letter code.
+
+The script:
+- needs NetworkManager (Raspberry Pi OS Bookworm or later);
+- sets the hostname to `battvision`;
+- creates the connection `battvision-hotspot`: WPA2-AES, 2.4 GHz, `10.42.0.1/24`, DHCP and DNS for the clients, starts at boot;
+- brings the connection up and checks that it is active.
+
+Then on a phone:
+
+1. Join the Wi-Fi `BattVision`.
+2. Open **http://10.42.0.1:8000**, or **http://battvision.local:8000**.
+   - `battvision.local` needs mDNS (avahi-daemon runs by default on Raspberry Pi OS).
+   - It works on iPhone, macOS, Windows 10+ and most Android 12+ phones. Otherwise use the IP.
+3. If the phone says "no internet", choose to stay connected.
+4. If the page still does not load, turn mobile data off. Android may otherwise send the request over mobile data.
+
+The dashboard and the API share one origin (`http://10.42.0.1:8000`), so no CORS setting is needed. The WebSocket accepts same-origin pages.
+
+**Undo the hotspot:**
+
+```bash
+sudo nmcli connection delete battvision-hotspot
+```
+
+**Access control:** the backend has no user accounts by design (playbook Part A). The hotspot password is the access control. Anyone on the hotspot can view the dashboard and start or stop a capacity test. HTTP ingest is loopback-only, and real-hardware packets come only from the USB bridge.
+
+### 1.6 Kiosk screen on the Pi
+
+On a monitor attached to the Pi, open Chromium in kiosk mode:
+
+```bash
+chromium-browser --kiosk http://127.0.0.1:8000
+```
+
+In the dashboard, press **K** for its own kiosk mode, which turns on the 20 s page cycle if enabled in System → Settings.
+
+### 1.7 Operate
+
+| What | Command |
+|---|---|
+| Status | `sudo systemctl status battvision-backend.service` |
+| Logs | `journalctl -u battvision-backend.service -f` |
+| Restart after editing `.env` | `sudo systemctl restart battvision-backend.service` |
+| Database | `/opt/battvision/data/telemetry/battvision.db` (SQLite WAL; raw 1 Hz rows kept 30 days, minute aggregates forever) |
+| Back up the database | `sudo systemctl stop battvision-backend.service`, copy the `.db` file, then `sudo systemctl start battvision-backend.service` |
+| Uninstall | `sudo systemctl disable --now battvision-backend.service`, remove `/etc/systemd/system/battvision-backend.service`, then remove `/opt/battvision` (this deletes the database) |
+
+The Pi has no real-time clock. The dashboard sends the browser's time on connect (`POST /api/v1/time/sync`). Fit a DS3231 RTC if timestamps must be right after an offline reboot with no browser connected.
+
+**An install made with the old `setup_sbc.sh`** (root service, whole repo copied with `node_modules` and `src/`) is upgraded in place by `setup_pi.sh`. The leftover `node_modules/`, `src/` and similar folders in `/opt/battvision` are unused and can be deleted.
+
+### 1.8 Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `this Pi has Python 3.13 but the wheels are for 3.11` | Rebuild on the laptop with `PI_PYTHON=3.13`. |
+| `pip install` on the Pi says a distribution was not found | The bundle was built without uv, so it was not checked. Install uv on the laptop and rebuild, or set `PI_GLIBC` to the Pi's glibc (`ldd --version`). |
+| `deploy/download_wheels.sh` crashes in pip with `invalid literal for int()` or a pyexpat error on macOS | That Python is broken (seen with a Homebrew 3.14 whose pyexpat could not load). The script uses uv's helper venv first; install uv. |
+| Service active but the ESP32 link is `DISCONNECTED` | Wrong `BV_SERIAL_PORT`, or the cable is power-only. Check `ls -l /dev/serial/by-id/` and run `id battvision`; it must list `dialout`. |
+| Phone cannot open the page | Turn mobile data off; try the IP instead of `battvision.local`. |
 
 ---
 
-## 5. Path D: Local Workstation (macOS / Linux / Windows)
+## 2. Vercel: online demo link
 
-For local evaluation and development:
+The dashboard is a static SPA. `vercel.json` builds with `npm run build`, serves `dist/` and rewrites every path to `index.html`, so deep links like `/health` work.
 
-```bash
-# 1. Install frontend packages and run Vite dev server
-npm install
-npm run dev
+On Vercel there is no backend:
+- the health probe fails safely and the app stays in **DEMO** mode;
+- every value is simulated and labelled so (hatch, `SIMULATED` glyph, print header);
+- HARDWARE mode can be selected, and it honestly shows "--" with the reason "no backend".
 
-# 2. In a separate terminal, start the Python Edge Backend
-cd backend
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+The build imports `shared/hardware.json`, so `shared/` must be committed.
 
-# 3. (Optional) Stream simulated ESP32-S3 packets into the backend
-.venv/bin/python tools/simulated_esp32_sender.py --interval 1.0
-```
+To deploy:
+1. Import the GitHub repository in Vercel. The preset is detected as Vite.
+2. Deploy. No environment variables are needed.
 
-- Open `http://localhost:5173` for hot-module-reloading frontend development.
-- Open `http://127.0.0.1:8000` to inspect the backend-hosted production build.
+Leave `VITE_API_BASE_URL` and `VITE_DEFAULT_MODE` unset there.
 
 ---
 
-## 6. Pre-Flight Verification Checklist
+## 3. Laptop: development and demo
 
-Before presenting or demonstrating your deployment, verify these checks:
+| Run | Commands |
+|---|---|
+| **Dashboard only (DEMO)** | `npm ci` then `npm run dev`, and open `http://localhost:5173` |
+| **Backend** (second terminal; empty `BV_SERIAL_PORT` = no bridge) | `cd backend` · `uv venv --python 3.11 .venv` · `uv pip install -r requirements.txt` · `BV_SERIAL_PORT= .venv/bin/python -m app` |
+| **Production build served by the backend** (what the Pi serves) | `npm run build`, then open `http://127.0.0.1:8000` |
+| **Data source: fake ESP32 on a pty** (packet v1.1 through the real serial bridge) | `cd backend && .venv/bin/python -m tools.fake_serial_esp32 --accel 60`, then start the backend with `BV_SERIAL_PORT=<printed pty path>` |
+| **Data source: simulated sender over HTTP** (packet v1.0) | `backend/.venv/bin/python backend/tools/simulated_esp32_sender.py --interval 1 --count 0` |
 
-- [ ] **Frontend Build:** `npm run typecheck && npm run build` exits with code 0.
-- [ ] **Backend Tests:** `pytest backend/tests/test_backend.py` passes 8/8 tests.
-- [ ] **Health Endpoint:** `GET /api/v1/health` returns `{"status":"OK", "database_connected":true}`.
-- [ ] **WebSocket Stream:** `ws://<host>:<port>/ws/telemetry` connects and emits `telemetry` frames.
-- [ ] **Missing Sensor Honesty:** Running `simulated_esp32_sender.py --drop-temp3` shows `TEMP-03` as `NOT CONNECTED` (never coerced to 0).
-- [ ] **Responsive Viewports:** Interface renders cleanly across 2560x1440 desktop, 1366x768 laptop, 1024x768 tablet, and 375px mobile viewports.
+The Vite dev server talks to `http://127.0.0.1:8000` by default; the backend's CORS default lists the Vite ports. Switch the dashboard to **HARDWARE** with the mode pill in the rail, or the command palette (`⌘K` / `Ctrl K`).
+
+To keep the real database untouched while experimenting, point the backend at a scratch folder:
+
+```bash
+BV_DATABASE_PATH=/tmp/bv/test.db BV_EXPORTS_DIR=/tmp/bv/exports BV_MODELS_DIR=/tmp/bv/models BV_SERIAL_PORT= .venv/bin/python -m app
+```
+
+---
+
+## 4. Docker (x86 or cloud demo host)
+
+```bash
+docker build -t battvision .
+```
+
+```bash
+docker run -p 8000:8000 -v battvision-data:/app/data battvision
+```
+
+- **Stage 1** (node:20-alpine): typecheck, then build.
+- **Stage 2** (python:3.11-slim): runs `python -m app` as the non-root user `battvision` (uid 10001). Only `/app/data` is writable.
+- A `HEALTHCHECK` polls `/api/v1/health` every 30 s.
+- **Mount a volume on `/app/data`**, or every stored row is lost with the container.
+- Hosts that set `PORT` (Render, Railway) override `BV_PORT`.
+- There is no ESP32 in the cloud and HTTP ingest accepts only loopback, so a hosted backend shows no live data unless something inside the container sends packets.
+
+---
+
+## 5. Pre-flight checklist
+
+- [ ] `npm run typecheck`, `npm run build` and `npm test` pass.
+- [ ] `cd backend && .venv/bin/python -m pytest -q` passes. Every test uses a temporary SQLite file.
+- [ ] `deploy/build_bundle.sh` ends with "OK: resolved offline" and writes `deploy/out/battvision-pi.tar.gz`.
+- [ ] On the Pi, `setup_pi.sh` ends with "BattVision is running as 'battvision'".
+- [ ] After a reboot, `systemctl is-active battvision-backend.service` says `active`, and the hotspot is up.
+- [ ] A phone on the hotspot opens `http://10.42.0.1:8000` and sees the Overview with MEASURED values once the ESP32 is connected.
+- [ ] `GET /api/v1/config` returns `shared/hardware.json` (pack `BV-PACK-4S2P`).
+- [ ] `GET /api/v1/status` shows `link.esp32_link = CONNECTED` with `frames_per_s` near 1.
+- [ ] System → Signal path shows every hop green. Unplugging the USB cable turns the ESP32 hop red and raises the Pi-link alert within 5 s.
