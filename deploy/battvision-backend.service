@@ -1,16 +1,40 @@
 [Unit]
-Description=BattVision Offline Edge Backend (FastAPI + SQLite + Dashboard Host)
+Description=BattVision edge backend and dashboard (FastAPI + SQLite, offline)
+Documentation=file:///opt/battvision/.env.example
 After=network.target
+# Never give up restarting: this is an unattended bench device.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+User=battvision
+Group=battvision
+# dialout: open the ESP32-S3 USB serial port (/dev/ttyACM0, /dev/serial/by-id/...).
+SupplementaryGroups=dialout
 WorkingDirectory=/opt/battvision/backend
-Environment="BV_HOST=0.0.0.0"
-Environment="BV_PORT=8000"
-Environment="BV_DATABASE_PATH=/opt/battvision/data/telemetry/battvision.db"
-ExecStart=/opt/battvision/backend/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
-Restart=on-failure
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=BV_DATABASE_PATH=/opt/battvision/data/telemetry/battvision.db
+Environment=BV_MODELS_DIR=/opt/battvision/data/models
+Environment=BV_EXPORTS_DIR=/opt/battvision/data/exports
+# Host, port and serial port come from /opt/battvision/.env (BV_HOST, BV_PORT, BV_SERIAL_PORT).
+# `python -m app` binds BV_HOST:BV_PORT (default 0.0.0.0:8000) and serves dist/ on the same port.
+ExecStart=/opt/battvision/backend/.venv/bin/python -m app
+Restart=always
 RestartSec=3
+TimeoutStopSec=15
+
+# Hardening: the code is read-only for the service; only data/ is writable.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/battvision/data
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target

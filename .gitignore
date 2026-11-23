@@ -8,6 +8,8 @@ dist/
 dist-ssr/
 build/
 *.tsbuildinfo
+# Pi install bundle made by deploy/build_bundle.sh (dist, wheels, archive)
+deploy/out/
 
 # Python & Virtual Environments
 __pycache__/
@@ -61,3 +63,7 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 *.log
+
+# Local project audit report & screenshots (not for GitHub)
+audit/
+.claude/

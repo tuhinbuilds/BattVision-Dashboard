@@ -1,24 +1,28 @@
 # ==============================================================================
-# BATTVISION WORKSTATION - PRODUCTION MULTI-STAGE DOCKERFILE
-# Stage 1: Build React 18 + TypeScript + Vite Single-Page Application (dist/)
-# Stage 2: Python 3.11 FastAPI + SQLite + WebSocket Edge Backend (Serving SPA)
+# BattVision: dashboard + edge backend in one image (cloud or x86 demo host).
+# The Raspberry Pi does NOT use this image; it installs the offline bundle from
+# deploy/build_bundle.sh (see docs/deployment/DEPLOYMENT_GUIDE.md).
+#
+#   docker build -t battvision .
+#   docker run -p 8000:8000 -v battvision-data:/app/data battvision
+#
+# Stage 1 builds the React dashboard (dist/). Stage 2 runs FastAPI + SQLite as the
+# non-root user "battvision" and serves dist/ on the same port.
 # ==============================================================================
 
-# ------------------------------------------------------------------------------
-# Stage 1: Frontend Build
-# ------------------------------------------------------------------------------
+# ------------------------------------------------------------------ stage 1: dashboard
 FROM node:20-alpine AS frontend-builder
 WORKDIR /build
 
 COPY package.json package-lock.json tsconfig*.json vite.config.ts index.html ./
 RUN npm ci
 
+# shared/hardware.json is the single hardware configuration (src/ imports it)
+COPY shared ./shared
 COPY src ./src
 RUN npm run typecheck && npm run build
 
-# ------------------------------------------------------------------------------
-# Stage 2: Python Edge Runtime & Offline Server
-# ------------------------------------------------------------------------------
+# ------------------------------------------------------------------ stage 2: backend
 FROM python:3.11-slim AS runtime
 WORKDIR /app
 
@@ -28,27 +32,28 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BV_PORT=8000 \
     PORT=8000
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Python backend dependencies
 COPY backend/requirements.txt ./backend/
 RUN pip install --no-cache-dir -r backend/requirements.txt
 
-# Copy backend code, data placeholders, and built frontend dist
+COPY shared ./shared
 COPY backend/app ./backend/app
 COPY backend/tools ./backend/tools
-COPY data ./data
-
-# Copy built frontend assets from Stage 1 into /app/dist
 COPY --from=frontend-builder /build/dist ./dist
 
-# Create runtime directories if not existing
-RUN mkdir -p data/telemetry data/experiments data/models data/exports
+# Non-root: only data/ (SQLite, exports, models) is writable. Mount a volume on /app/data,
+# or every database row is lost with the container.
+RUN useradd --system --uid 10001 --user-group --home-dir /app --shell /usr/sbin/nologin battvision \
+ && mkdir -p data/telemetry data/models data/exports data/experiments \
+ && chown -R battvision:battvision data
+VOLUME ["/app/data"]
+USER battvision
 
 EXPOSE 8000
 
-# Run FastAPI backend serving both API routes and frontend SPA on $PORT
-CMD ["sh", "-c", "cd backend && python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# python is in the image anyway; no curl needed.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import os, sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/api/v1/health' % os.environ.get('PORT', '8000'), timeout=4).status == 200 else 1)"
+
+WORKDIR /app/backend
+# PORT (set by hosts such as Render / Railway) overrides BV_PORT
+CMD ["python", "-m", "app"]
