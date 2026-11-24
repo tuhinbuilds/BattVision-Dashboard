@@ -35,14 +35,14 @@ describe('DEMO capacity test on the simulator', () => {
     const { record } = drive({ accel: 240, steps: 400 });
     expect(record.status).toBe('COMPLETED');
     expect(record.stopReason).toMatch(/Cut-off/);
-    // full charge to cut-off of a 12 Ah pack: close to the nominal capacity
-    expect(record.ahIntegrated).toBeGreaterThan(11);
-    expect(record.ahIntegrated).toBeLessThan(12.5);
+    // full charge to cut-off in this fixture
+    expect(record.ahIntegrated).toBeGreaterThan(17);
+    expect(record.ahIntegrated).toBeLessThan(19);
     expect(record.whIntegrated / record.ahIntegrated).toBeGreaterThan(12);
     expect(record.whIntegrated / record.ahIntegrated).toBeLessThan(13.5);
-    expect(record.sohPct).toBeCloseTo((record.ahIntegrated / 12) * 100, 6);
+    expect(record.sohPct).toBeCloseTo((record.ahIntegrated / 18) * 100, 6);
     expect(record.provenance).toBe('SIMULATED');
-    expect(record.durationS).toBeGreaterThan(2 * 3600); // about 2.3 h of simulated time
+    expect(record.durationS).toBeGreaterThan(3 * 3600);
     expect(record.endVoltage!).toBeLessThan(record.startVoltage!);
     expect(record.curve.length).toBeGreaterThan(10);
     expect(record.meanTempC).not.toBeNull();
@@ -86,10 +86,10 @@ describe('DEMO capacity test on the simulator', () => {
   it('parses a backend record; SoH only for COMPLETED, provenance from the data source', () => {
     const rec = parseBackendCapacityTest({
       test_id: 'CAP-1', status: 'COMPLETED', started_at: '2026-11-20T10:00:00+00:00', ended_at: '2026-11-20T12:20:00+00:00',
-      stop_reason: 'Cut-off reached', ah_integrated: 11.7, wh_integrated: 149.1, duration_s: 8400,
-      reference_capacity_ah: 12, soh_pct: 97.5, data_source: 'SERIAL_HARDWARE', load_commanded: true,
+      stop_reason: 'Cut-off reached', ah_integrated: 17.55, wh_integrated: 223.65, duration_s: 12600,
+      reference_capacity_ah: 18, soh_pct: 97.5, data_source: 'SERIAL_HARDWARE', load_commanded: true,
     });
-    expect(rec).toMatchObject({ testId: 'CAP-1', status: 'COMPLETED', ahIntegrated: 11.7, sohPct: 97.5, provenance: 'MEASURED' });
+    expect(rec).toMatchObject({ testId: 'CAP-1', status: 'COMPLETED', ahIntegrated: 17.55, sohPct: 97.5, provenance: 'MEASURED' });
     const aborted = parseBackendCapacityTest({ test_id: 'CAP-2', status: 'ABORTED', started_at: '2026-11-20T10:00:00Z', soh_pct: 50, data_source: 'SIMULATION' });
     expect(aborted?.sohPct).toBeNull();
     expect(aborted?.provenance).toBe('SIMULATED');

@@ -439,16 +439,16 @@ describe('backend link, time sync and capacity tests', () => {
     await useCapacityStore.getState().start();
     expect(useMetaStore.getState().timeAccel).toBe(20);
     expect(useCapacityStore.getState().current?.timeAcceleration).toBe(20);
-    // about 2.3 h at ~5.1 A = ~8300 simulated s = ~415 real s at x20
-    for (let k = 0; k < 60 && useCapacityStore.getState().current?.status === 'RUNNING'; k++) {
+    // Allow enough simulated time to discharge the 18 Ah pack.
+    for (let k = 0; k < 90 && useCapacityStore.getState().current?.status === 'RUNNING'; k++) {
       await vi.advanceTimersByTimeAsync(10_000);
     }
     const done = useCapacityStore.getState().history[0];
     expect(done.status).toBe('COMPLETED');
     expect(done.stopReason).toMatch(/Cut-off/);
-    expect(done.ahIntegrated).toBeGreaterThan(11);
-    expect(done.ahIntegrated).toBeLessThan(12.5);
-    expect(done.sohPct).toBeCloseTo((done.ahIntegrated / 12) * 100, 6);
+    expect(done.ahIntegrated).toBeGreaterThan(17);
+    expect(done.ahIntegrated).toBeLessThan(19);
+    expect(done.sohPct).toBeCloseTo((done.ahIntegrated / 18) * 100, 6);
     expect(done.startSocPct).toBeGreaterThanOrEqual(99.9);
     expect(done.curve.length).toBeGreaterThan(300);
     expect(done.curve[done.curve.length - 1].v).toBeLessThanOrEqual(10.0);
@@ -460,7 +460,7 @@ describe('backend link, time sync and capacity tests', () => {
     start();
     await vi.advanceTimersByTimeAsync(2000);
     await useCapacityStore.getState().start(); // the simulator starts at ~78 %
-    for (let k = 0; k < 60 && useCapacityStore.getState().current?.status === 'RUNNING'; k++) {
+    for (let k = 0; k < 90 && useCapacityStore.getState().current?.status === 'RUNNING'; k++) {
       await vi.advanceTimersByTimeAsync(10_000);
     }
     const done = useCapacityStore.getState().history[0];

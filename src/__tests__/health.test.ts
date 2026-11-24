@@ -18,12 +18,12 @@ const test = (over: Partial<CapacityTestRecord>): CapacityTestRecord => ({
   startVoltage: 13.6,
   endVoltage: 10,
   minCellVoltage: 2.5,
-  ahIntegrated: 11.7,
-  whIntegrated: 150,
+  ahIntegrated: 17.55,
+  whIntegrated: 225,
   durationS: 8000,
   meanTempC: 29,
   sampleCount: 8000,
-  referenceCapacityAh: 12,
+  referenceCapacityAh: 18,
   sohPct: 97.5,
   provenance: 'MEASURED',
   loadCommanded: true,
@@ -77,11 +77,11 @@ describe('model status and the projection (audit M-8)', () => {
 });
 
 describe('reference ageing curve', () => {
-  it('ships under 50 kB, labelled ILLUSTRATIVE until real dataset values replace it', () => {
+  it('ships the Severson capacity curve under 50 kB with dataset provenance', () => {
     expect(JSON.stringify(referenceRaw).length).toBeLessThan(50_000);
     const ref = parseReference(referenceRaw);
-    expect(ref?.status).toBe('ILLUSTRATIVE');
-    expect(ref?.label).toMatch(/ILLUSTRATIVE/);
+    expect(ref?.status).toBe('DATASET');
+    expect(ref?.label).toMatch(/Severson/);
     expect(ref?.label).toMatch(/not this pack/);
     expect(parseReference({ status: 'DATASET', dataset: 'Severson 2019', cell: 'b1c3', points: [[0, 100], [10, 99]] })?.label).toBe('Reference: Severson 2019, cell b1c3 · not this pack');
     // DATASET without naming the dataset is not trusted

@@ -8,7 +8,7 @@ const sum = (xs: number[]): number => xs.reduce((a, b) => a + b, 0);
 const ruleState = (rules: ReturnType<typeof evaluateRules>, id: string): string =>
   rules.find((r) => r.id === id)?.state ?? 'MISSING';
 
-describe('simulator profiles (4S2P)', () => {
+describe('simulator profiles (4S3P)', () => {
   it('is deterministic: same state and inputs give the same frames', () => {
     const a = runSim({ profile: 'LOAD_DISCHARGE', steps: 120 });
     const b = runSim({ profile: 'LOAD_DISCHARGE', steps: 120 });

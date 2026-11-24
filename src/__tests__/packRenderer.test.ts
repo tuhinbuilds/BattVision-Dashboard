@@ -30,10 +30,10 @@ describe('current words', () => {
   const m = (value: number | null): Measurement => ({ value, provenance: 'MEASURED', source: 'x', at: 1, stale: false });
   const opts = { loadOn: true, packVoltage: 13.0, chargerVoltage: 14.6 };
   it('describes discharge, CC and CV charge, and rest', () => {
-    expect(currentWords(m(5.12), opts)).toBe('Discharging into load bank · 5.1 A');
-    expect(currentWords(m(-5.0), { ...opts, packVoltage: 13.9 })).toBe('Charging · CC 5.0 A');
-    expect(currentWords(m(-1.2), { ...opts, packVoltage: 14.6 })).toBe('Charging · CV taper 1.2 A');
-    expect(currentWords(m(-1.2), { ...opts, simPhase: 'CHARGE_CC' })).toBe('Charging · CC 1.2 A');
+    expect(currentWords(m(5.12), opts)).toBe('Discharging into load bank · 5.12\u00a0A');
+    expect(currentWords(m(-5.0), { ...opts, packVoltage: 13.9 })).toBe('Charging · CC 5.00\u00a0A');
+    expect(currentWords(m(-1.2), { ...opts, packVoltage: 14.6 })).toBe('Charging · CV taper 1.20\u00a0A');
+    expect(currentWords(m(-1.2), { ...opts, simPhase: 'CHARGE_CC' })).toBe('Charging · CC 1.20\u00a0A');
     expect(currentWords(m(0), opts)).toBe('Resting');
     expect(currentWords(m(null), opts)).toBe('No current reading');
   });

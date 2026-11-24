@@ -5,11 +5,22 @@ import { EMPTY_SESSION_STATS, HistoryPoint } from '../types/measurement';
 
 describe('fmt', () => {
   it('formats valid numbers with unit and decimals', () => {
-    expect(fmt(13.214, 'V', 2)).toBe('13.21 V');
-    expect(fmt(78.44, '%', 1)).toBe('78.4%');
+    expect(fmt(13.214, 'V', 2)).toBe('13.21\u00a0V');
+    expect(fmt(78.44, '%', 1)).toBe('78.4\u00a0%');
     expect(fmt(5, '', 0)).toBe('5');
-    expect(fmtSigned(12, 'mV', 0)).toBe('+12 mV');
-    expect(fmtSigned(-12, 'mV', 0)).toBe('-12 mV');
+    expect(fmtSigned(12, 'mV', 0)).toBe('+12\u00a0mV');
+    expect(fmtSigned(-12, 'mV', 0)).toBe('-12\u00a0mV');
+  });
+
+  it('uses one precision per unit by default and never lets a unit wrap away', () => {
+    expect(fmt(13.2149, 'V')).toBe('13.21\u00a0V');
+    expect(fmt(-5.123, 'A')).toBe('-5.12\u00a0A');
+    expect(fmt(74.75, 'W')).toBe('74.8\u00a0W');
+    expect(fmt(85.34, '°C')).toBe('85.3\u00a0°C');
+    expect(fmt(100, '%')).toBe('100.0\u00a0%');
+    expect(fmt(17.456, 'Ah')).toBe('17.46\u00a0Ah');
+    expect(fmt(1234, 'cycles')).toBe('1234\u00a0cycles');
+    expect(fmt(null, 'V')).toBe(DASH);
   });
 
   it('renders an em dash for null, undefined, NaN and both infinities', () => {

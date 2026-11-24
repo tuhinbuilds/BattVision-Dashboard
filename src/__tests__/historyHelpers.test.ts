@@ -132,6 +132,6 @@ describe('CSV export', () => {
   });
 
   it('file name carries the pack id and the range', () => {
-    expect(exportFilename(hw, T0, T0 + 3_600_000, 'history')).toMatch(/^BV-PACK-4S2P_history_\d{8}-\d{4}_to_\d{8}-\d{4}\.csv$/);
+    expect(exportFilename(hw, T0, T0 + 3_600_000, 'history')).toMatch(/^BV-PACK-4S3P_history_\d{8}-\d{4}_to_\d{8}-\d{4}\.csv$/);
   });
 });

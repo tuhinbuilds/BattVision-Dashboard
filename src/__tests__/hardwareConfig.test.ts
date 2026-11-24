@@ -11,14 +11,14 @@ import {
 describe('hardware config (single source of truth)', () => {
   it('derives the PRD v4 pack from the series and parallel counts', () => {
     const p = BUNDLED_HARDWARE.pack;
-    expect(p.id).toBe('BV-PACK-4S2P');
-    expect(p.topology).toBe('4S2P');
-    expect(p.cellCount).toBe(8);
+    expect(p.id).toBe('BV-PACK-4S3P');
+    expect(p.topology).toBe('4S3P');
+    expect(p.cellCount).toBe(12);
     expect(p.nominalVoltageV).toBe(12.8);
     expect(p.fullChargeVoltageV).toBe(14.6);
     expect(p.cutoffVoltageV).toBe(10);
-    expect(p.capacityAh).toBe(12);
-    expect(p.energyWh).toBe(153.6);
+    expect(p.capacityAh).toBe(18);
+    expect(p.energyWh).toBe(230.4);
   });
 
   it('bundles exactly the shared JSON file the backend serves', () => {
@@ -53,9 +53,9 @@ describe('hardware config (single source of truth)', () => {
     raw.pack.series_count = 8;
     const hw = parseBackendHardwareConfig(raw);
     expect(hw?.origin).toBe('BACKEND');
-    expect(hw?.pack.topology).toBe('8S2P');
+    expect(hw?.pack.topology).toBe('8S3P');
     expect(hw?.pack.nominalVoltageV).toBe(25.6);
-    expect(hw?.pack.cellCount).toBe(16);
+    expect(hw?.pack.cellCount).toBe(24);
   });
 
   it('rejects a response that is not the hardware document', () => {
