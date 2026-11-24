@@ -24,25 +24,25 @@ export const SIMULATION_PROFILES: Record<SimulationProfile, SimulationProfileMet
     id: 'REST',
     label: 'Rest',
     shortLabel: 'REST',
-    description: 'Pack disconnected from load and charger (0 A). Voltage settles to open circuit.',
+    description: 'Pack disconnected from load and charger (0\u00a0A). Voltage settles to open circuit.',
   },
   BENCH_IDLE: {
     id: 'BENCH_IDLE',
     label: 'Bench idle',
     shortLabel: 'IDLE',
-    description: `Electronics only, about ${hw.loadBank.idleCurrentA} A. Load bank off.`,
+    description: `Electronics only, about ${hw.loadBank.idleCurrentA}\u00a0A. Load bank off.`,
   },
   LOAD_DISCHARGE: {
     id: 'LOAD_DISCHARGE',
     label: 'Load-bank discharge',
     shortLabel: 'DISCHARGE',
-    description: `Load bank on: I = V / ${hw.loadBank.resistanceOhm} Ω + idle, about ${hw.loadBank.nominalCurrentA.toFixed(1)} A. Stops at the ${hw.pack.cutoffVoltageV.toFixed(1)} V cut-off.`,
+    description: `Load bank on: I = V / ${hw.loadBank.resistanceOhm}\u00a0Ω + idle, about ${hw.loadBank.nominalCurrentA.toFixed(1)}\u00a0A. Stops at the ${hw.pack.cutoffVoltageV.toFixed(1)}\u00a0V cut-off.`,
   },
   CC_CV_CHARGE: {
     id: 'CC_CV_CHARGE',
     label: 'CC-CV charge',
     shortLabel: 'CHARGE',
-    description: `${hw.charger.currentA} A constant current up to ${hw.charger.voltageV} V, then the current tapers to ${hw.charger.taperStopCurrentA} A and charging stops.`,
+    description: `${hw.charger.currentA}\u00a0A constant current up to ${hw.charger.voltageV}\u00a0V, then the current tapers to ${hw.charger.taperStopCurrentA}\u00a0A and charging stops.`,
   },
 };
 
@@ -76,7 +76,7 @@ export const DEMO_SCENARIOS: Record<DemoScenarioId, DemoScenarioMeta> = {
     label: 'Cell overheating',
     shortLabel: 'CELL HOT',
     severityTag: 'WARNING',
-    description: `Cell probe T1 rises to about 48 °C, above the ${hw.thresholds.cellOverTemperatureC.warning} °C warning.`,
+    description: `Cell probe T1 rises to about 48\u00a0°C, above the ${hw.thresholds.cellOverTemperatureC.warning}\u00a0°C warning.`,
   },
   PROBE_DISCONNECTED: {
     id: 'PROBE_DISCONNECTED',
@@ -90,14 +90,14 @@ export const DEMO_SCENARIOS: Record<DemoScenarioId, DemoScenarioMeta> = {
     label: 'Cell imbalance',
     shortLabel: 'IMBALANCE',
     severityTag: 'WARNING',
-    description: `Series group 3 sits 70 mV low, above the ${hw.thresholds.cellImbalanceMv.warning} mV imbalance warning.`,
+    description: `Series group 3 sits 70\u00a0mV low, above the ${hw.thresholds.cellImbalanceMv.warning}\u00a0mV imbalance warning.`,
   },
   HEATSINK_HOT: {
     id: 'HEATSINK_HOT',
     label: 'Heatsink hot',
     shortLabel: 'HEATSINK',
     severityTag: 'WARNING',
-    description: `Load-bank heatsink probe T3 rises to about 75 °C, above its ${hw.thresholds.heatsinkOverTemperatureC.warning} °C warning.`,
+    description: `Load-bank heatsink probe T3 rises to about 75\u00a0°C, above its ${hw.thresholds.heatsinkOverTemperatureC.warning}\u00a0°C warning.`,
   },
   BMS_LINK_LOST: {
     id: 'BMS_LINK_LOST',

@@ -65,7 +65,7 @@ export interface PackSpec {
   id: string;
   chemistry: string;
   chemistryFull: string;
-  /** e.g. "4S2P" (derived from the counts) */
+  /** e.g. "4S3P" (derived from the counts) */
   topology: string;
   seriesCount: number;
   parallelCount: number;
