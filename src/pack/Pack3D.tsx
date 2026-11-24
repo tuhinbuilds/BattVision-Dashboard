@@ -1,5 +1,5 @@
 /**
- * The 4S2P pack in 3D (three.js via React Three Fiber). Loaded lazily: three.js is only
+ * The 4S3P pack in 3D (three.js via React Three Fiber). Loaded lazily: three.js is only
  * downloaded when this component is used.
  *
  * Performance: instanced cells / cores / caps / rings / particles, devicePixelRatio capped

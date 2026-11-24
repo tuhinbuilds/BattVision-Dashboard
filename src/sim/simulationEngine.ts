@@ -1,6 +1,6 @@
 /**
  * Deterministic bench simulator for the pack described by the hardware config
- * (PRD v4: 4S2P LiFePO4, 2.5 Ω load bank, 14.6 V / 5 A CC-CV charger).
+ * (PRD v4: 4S3P LiFePO4, 2.5 Ω load bank, 14.6 V / 5 A CC-CV charger).
  *
  * Pure functions only: the same state and inputs always give the same frame. All
  * randomness comes from a seeded PRNG carried in the state; nothing reads the clock.

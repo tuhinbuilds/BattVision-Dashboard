@@ -5,7 +5,8 @@
  * and alert rings at the exact spot. Used for reduced motion, no WebGL, or slow devices.
  * Under reduced motion the dashes stand still and small arrows show the direction.
  */
-import { useId } from 'react';
+import { useId, useRef } from 'react';
+import { useUnitsPerPixel } from '../ui/hooks';
 import { fmt } from '../lib/format';
 import { busbarOnTop } from './geometry';
 import { FLOW_COLOR, groupTooltip, heatColor, type PackView } from './packModel';
@@ -31,6 +32,8 @@ const BACK_DY = -16;
 
 export function Pack2D({ view, seriesCount: S, parallelCount: P, hover, focus, onHover, onFocus, reducedMotion }: Pack2DProps) {
   const uid = useId().replace(/:/g, '');
+  const svgRef = useRef<SVGSVGElement>(null);
+  const unitsPerPx = useUnitsPerPixel(svgRef, W, H);
   const pitch = 132;
   const x0 = W / 2 - ((S - 1) * pitch) / 2 - 40;
   const gx = (k: number) => x0 + k * pitch;
@@ -59,7 +62,7 @@ export function Pack2D({ view, seriesCount: S, parallelCount: P, hover, focus, o
   };
 
   return (
-    <svg className="o-pack2d" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Battery pack, two-dimensional view" data-flow={view.live ? view.flow : 'none'}>
+    <svg ref={svgRef} className="o-pack2d" style={{ '--u': unitsPerPx } as React.CSSProperties} viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Battery pack, two-dimensional view" data-flow={view.live ? view.flow : 'none'}>
       <defs>
         <linearGradient id={`core${uid}`} x1="0" y1="1" x2="0" y2="0">
           <stop offset="0" stopColor={flowCol} stopOpacity="0.95" />
@@ -159,12 +162,12 @@ export function Pack2D({ view, seriesCount: S, parallelCount: P, hover, focus, o
             <rect key={i} x={hsX - 28 + i * 11} y={endY - 34} width={5} height={58} rx={1.5} fill="#55605b" />
           ))}
           <rect x={hsX - 34} y={endY + 20} width={68} height={8} rx={2} fill={heatColor(view.heatsink.heat)} />
-          <text x={hsX} y={endY - 46} textAnchor="middle" className="o-pack2d__plabel">{`${view.heatsink.id} ${fmt(view.heatsink.value, '°C', 1)}`}</text>
+          <text x={hsX + 34} y={endY - 46} textAnchor="end" className="o-pack2d__plabel">{`${view.heatsink.id} ${fmt(view.heatsink.value, '°C', 1)}`}</text>
           {view.heatsink.alert !== 'none' && <circle cx={hsX} cy={endY} r={44} className="o-pack2d__pulse" data-level={view.heatsink.alert} />}
         </g>
       )}
       <text x={gx(0) - 70} y={bottom + 22} className="o-pack2d__term">B−</text>
-      <text x={hsX - 34} y={endY + (lastTop ? -58 : 50)} className="o-pack2d__term">load bank</text>
+      <text x={hsX + 34} y={endY + (lastTop ? -58 : 50)} textAnchor="end" className="o-pack2d__term">load bank</text>
     </svg>
   );
 }
