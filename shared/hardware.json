@@ -2,11 +2,11 @@
   "config_version": "4.0.0",
   "prd_version": "4.0",
   "pack": {
-    "id": "BV-PACK-4S2P",
+    "id": "BV-PACK-4S3P",
     "chemistry": "LiFePO4",
     "chemistry_full": "Lithium Iron Phosphate",
     "series_count": 4,
-    "parallel_count": 2,
+    "parallel_count": 3,
     "spare_cells": 2,
     "cell": {
       "model": "HX IFR32700",
@@ -168,5 +168,56 @@
     "temperature_c": [-40.0, 150.0],
     "accel_g": [-16.0, 16.0],
     "gyro_dps": [-500.0, 500.0]
+  },
+  "firmware": {
+    "note": "ESP32-S3 values that depend on the real hardware. firmware/esp32/include/board_config.h mirrors them; firmware/esp32/tools/check_config.py checks both agree. Every value with verified=false must be confirmed on the bench (docs/integration/BENCH_BRINGUP.md).",
+    "verified": false,
+    "daly_uart": {
+      "baud": 9600,
+      "format": "8N1",
+      "host_address": "0x40",
+      "reply_address": "0x01",
+      "request_gap_ms": 100,
+      "reply_timeout_ms": 250,
+      "inter_byte_timeout_ms": 20,
+      "logic_level_note": "Confirm the DALY UART port is 3.3 V logic before wiring it to the ESP32 (level shifter otherwise).",
+      "verified": false
+    },
+    "ina226": {
+      "shunt_ohm": 0.002,
+      "min_required_range_a": 8.0,
+      "current_sign": 1,
+      "note": "Confirm the shunt fitted on the module (many breakouts ship R100 = 0.1 Ohm, which saturates near 0.8 A). Boot warns if the range is below min_required_range_a.",
+      "verified": false
+    },
+    "acs758": {
+      "supply_v": 5.0,
+      "nominal_zero_v": 2.5,
+      "sensitivity_v_per_a": 0.04,
+      "current_sign": 1,
+      "zero_cal_samples": 32,
+      "zero_cal_max_ina_current_a": 0.5,
+      "zero_cal_tolerance_v": 0.25,
+      "zero_cal_max_spread_v": 0.05,
+      "verified": false
+    },
+    "ds18b20_roms": {
+      "T1": null,
+      "T2": null,
+      "T3": null,
+      "T4": null,
+      "allow_discovery_order": true,
+      "note": "64-bit ROM ids as 16 hex digits (e.g. 28FF641E8C160321). null = not pinned yet: roles then follow 1-Wire discovery order, which is NOT the physical position. Pin all four and set allow_discovery_order to false.",
+      "verified": false
+    },
+    "load_failsafe": {
+      "pi_link_lost_s": 10,
+      "pack_cutoff_v": 10.0,
+      "group_cutoff_v": 2.5,
+      "heatsink_cut_c": 85.0,
+      "heatsink_probe_missing_cut_s": 5,
+      "note": "Firmware switches the load OFF by itself, independent of the Pi: Pi heartbeat lost > pi_link_lost_s, pack < pack_cutoff_v (INA226, else DALY), any DALY group < group_cutoff_v, T3 >= heatsink_cut_c, or T3 missing for heatsink_probe_missing_cut_s while the load is on. The DALY BMS stays the protection authority."
+    },
+    "status_interval_s": 60
   }
 }
