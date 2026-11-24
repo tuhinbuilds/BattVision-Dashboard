@@ -162,7 +162,7 @@ function Confirm({ onBack }: { onBack: () => void }) {
         <div>
           <dt>How long</dt>
           <dd>
-            About {duration(hours * 3600)} at {fmt(amps, 'A', 1)}
+            About {duration(hours * 3600)} at {fmt(amps, 'A', 2)}
             {demo ? `, so about ${duration((hours * 3600) / DEMO_TEST_ACCEL)} here` : ''}.
           </dd>
         </div>
@@ -225,7 +225,7 @@ function Live({ record }: { record: CapacityTestRecord }) {
           <RollingNumber text={record.ahIntegrated.toFixed(2)} />
           <small>Ah</small>
         </span>
-        <span className="o-bay__of">of {record.referenceCapacityAh} Ah rated · {(frac * 100).toFixed(0)} %</span>
+        <span className="o-bay__of">of {record.referenceCapacityAh} Ah rated · {fmt(frac * 100, '%', 1)}</span>
         <span className="o-bay__bar" aria-hidden="true"><b style={{ width: `${frac * 100}%` }} /></span>
         <dl className="o-bay__stats">
           <div><dt>Elapsed</dt><dd>{duration(record.durationS)}{sim && accel > 1 ? <small> simulated · {duration((now - record.startedAt) / 1000)} real</small> : null}</dd></div>

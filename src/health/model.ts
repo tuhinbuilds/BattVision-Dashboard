@@ -10,6 +10,21 @@ import { isValidNumber } from '../lib/format';
 
 export type ModelStatus = 'NOT_DEPLOYED' | 'ARTIFACT_MISSING' | 'DEPLOYED' | 'UNKNOWN';
 
+/** One target's error as model_card.json states it (held-out cells, grouped cross-validation). */
+export interface TargetError {
+  unit: string | null;
+  heldOutCells: number | null;
+  heldOutMae: number;
+  cvMae: number | null;
+}
+
+export interface ModelErrors {
+  soh: TargetError | null;
+  rul: TargetError | null;
+}
+
+export const NO_ERRORS: ModelErrors = { soh: null, rul: null };
+
 export interface ModelCard {
   name: string;
   version: string;
@@ -19,6 +34,7 @@ export interface ModelCard {
   heldOut: { cells: number | null; mae: number | null; rmse: number | null; r2: number | null; unit: string | null };
   /** Epoch ms, or null. */
   deployedAt: number | null;
+  errors: ModelErrors;
 }
 
 /** SoH (%) against cycles, with a lower and upper bound at each cycle. */
@@ -51,6 +67,32 @@ export const NO_MODEL: ModelInfo = {
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const num = (v: unknown): number | null => (isValidNumber(v) ? v : null);
+
+/** The backend's `card.errors` ({soh, rul}: held_out_mae, cv_mae, held_out_cells, unit). */
+export function parseModelErrors(raw: unknown): ModelErrors {
+  if (!raw || typeof raw !== 'object') return NO_ERRORS;
+  const one = (v: unknown): TargetError | null => {
+    if (!v || typeof v !== 'object') return null;
+    const e = v as Record<string, unknown>;
+    const heldOutMae = num(e.held_out_mae);
+    if (heldOutMae === null) return null;
+    return { unit: str(e.unit), heldOutCells: num(e.held_out_cells), heldOutMae, cvMae: num(e.cv_mae) };
+  };
+  const r = raw as Record<string, unknown>;
+  return { soh: one(r.soh), rul: one(r.rul) };
+}
+
+/** "held-out MAE ≈1.2 pp" for a model SoH; null when the card states no error. */
+export function sohErrorText(e: TargetError | null): string | null {
+  return e ? `held-out MAE ≈${e.heldOutMae.toFixed(1)} pp` : null;
+}
+
+/** Every model RUL is indicative; the text carries both error figures from the card. */
+export function rulErrorText(e: TargetError | null): string {
+  if (!e) return 'indicative · error not stated by the model card';
+  const cv = e.cvMae !== null ? ` (cross-validated ≈${Math.round(e.cvMae)})` : '';
+  return `indicative · held-out MAE ≈${Math.round(e.heldOutMae)} cycles${cv}`;
+}
 
 function parseProjection(raw: unknown): Projection | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -89,6 +131,7 @@ export function parseMlStatus(body: unknown): ModelInfo {
           target: str(c.target),
           heldOut: { cells: num(held.cells), mae: num(held.mae), rmse: num(held.rmse), r2: num(held.r2), unit: str(held.unit) },
           deployedAt: deployed && Number.isFinite(Date.parse(deployed)) ? Date.parse(deployed) : null,
+          errors: parseModelErrors(c.errors),
         }
       : null;
   // Outputs count only from a deployed model.

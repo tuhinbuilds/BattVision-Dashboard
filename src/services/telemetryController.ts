@@ -153,7 +153,7 @@ export function startTelemetryController(overrides: Partial<ControllerDeps> = {}
     events.getState().logEvent(
       record.status === 'COMPLETED' ? 'CAP-200' : 'CAP-499',
       'CAPACITY TEST',
-      `${record.testId} ${record.status}: ${record.stopReason ?? ''} (${record.ahIntegrated.toFixed(3)} Ah)`,
+      `${record.testId} ${record.status}: ${record.stopReason ?? ''} (${record.ahIntegrated.toFixed(2)} Ah)`,
       record.status === 'COMPLETED' ? 'NOMINAL' : 'WARNING',
       record.provenance
     );

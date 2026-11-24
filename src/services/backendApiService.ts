@@ -490,6 +490,16 @@ export function fetchMlStatus(): Promise<unknown | null> {
   return getJson('/api/v1/ml/status', 5000);
 }
 
+/** GET /api/v1/ml/replay: is the dataset replay on? Small; null when no backend answers. */
+export function fetchDatasetReplayStatus(): Promise<unknown | null> {
+  return getJson('/api/v1/ml/replay', 5000);
+}
+
+/** GET /api/v1/ml/replay/timeline: every replay frame plus the model card (fetched once). */
+export function fetchDatasetReplay(): Promise<unknown | null> {
+  return getJson('/api/v1/ml/replay/timeline', 5000);
+}
+
 /** GET /api/v1/health/load-steps: load on/off steps with R = -dV/dI. */
 export function fetchLoadSteps(fromMs: number, toMs: number): Promise<unknown | null> {
   const q = new URLSearchParams({ from: String(Math.round(fromMs)), to: String(Math.round(toMs)) });

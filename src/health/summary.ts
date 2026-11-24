@@ -14,7 +14,7 @@ import { useCapacityStore } from '../stores/capacityStore';
 import { useHealthStore } from '../stores/healthStore';
 import { useMetaStore } from '../stores/metaStore';
 import { measurement, unavailable, type Measurement } from '../types/measurement';
-import { NO_MODEL, parseMlStatus, projectionEol, type EolEstimate, type ModelInfo } from './model';
+import { NO_ERRORS, NO_MODEL, parseMlStatus, projectionEol, type EolEstimate, type ModelErrors, type ModelInfo } from './model';
 
 const MODEL_REFRESH_MS = 60_000;
 
@@ -49,7 +49,7 @@ export function useModelInfo(): ModelInfo {
   return model;
 }
 
-export type SohBasis = 'TEST' | 'MODEL' | 'NONE';
+export type SohBasis = 'TEST' | 'MODEL' | 'REPLAY' | 'NONE';
 
 export interface HealthSummary {
   soh: Measurement;
@@ -60,6 +60,8 @@ export interface HealthSummary {
   /** RUL band and EoL crossing from the model's projection, when there is one. */
   eol: EolEstimate | null;
   model: ModelInfo;
+  /** The model's stated errors, shown wherever a model SoH or RUL is shown. */
+  errors: ModelErrors;
 }
 
 /** Tests that may set the SoH in this mode: completed, with a SoH, and of the right kind. */
@@ -86,13 +88,17 @@ export function summarise(history: CapacityTestRecord[], mode: 'DEMO' | 'HARDWAR
       test: latest,
       eol,
       model,
+      errors: model.card?.errors ?? NO_ERRORS,
     };
   }
   if (isValidNumber(model.sohPct)) {
-    return { soh: measurement(model.sohPct, 'ESTIMATED', `Estimated by ${modelName}`, Date.now()), rul, basis: 'MODEL', test: null, eol, model };
+    return { soh: measurement(model.sohPct, 'ESTIMATED', `Estimated by ${modelName}`, Date.now()), rul, basis: 'MODEL', test: null, eol, model, errors: model.card?.errors ?? NO_ERRORS };
   }
-  const why = model.status === 'UNKNOWN' ? 'No backend: tests and model unknown' : 'Model not deployed · no capacity test yet';
-  return { soh: unavailable(why), rul, basis: 'NONE', test: null, eol, model };
+  const why =
+    model.status === 'UNKNOWN' ? 'No backend: tests and model unknown'
+      : model.status === 'DEPLOYED' ? `${modelName} gives no SoH yet · no capacity test yet`
+        : 'Model not deployed · no capacity test yet';
+  return { soh: unavailable(why), rul, basis: 'NONE', test: null, eol, model, errors: model.card?.errors ?? NO_ERRORS };
 }
 
 export function useHealthSummary(): HealthSummary {

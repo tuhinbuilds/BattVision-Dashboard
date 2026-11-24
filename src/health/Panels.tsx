@@ -60,7 +60,7 @@ export function WearPanel({ wear }: { wear: WearData }) {
     ? measurement(sum.medianPackMOhm, derived, `Median of the last ${Math.min(10, sum.count)} load step(s): R = −ΔV/ΔI`, sum.latestAt)
     : unavailable(why);
   const sag = isValidNumber(sum.sagV)
-    ? measurement(sum.sagV, derived, `Latest load-on step at ${fmt(sum.sagAtA, 'A', 1)}`, sum.latestAt)
+    ? measurement(sum.sagV, derived, `Latest load-on step at ${fmt(sum.sagAtA, 'A', 2)}`, sum.latestAt)
     : unavailable(sum.count ? 'No load-on step yet' : why);
   const lastStep = wear.steps[wear.steps.length - 1];
 
@@ -73,7 +73,7 @@ export function WearPanel({ wear }: { wear: WearData }) {
 
   const efc = wear.cycles?.equivalentFullCycles ?? null;
   const efcM = isValidNumber(efc)
-    ? measurement(efc, 'ESTIMATED', `Lifetime discharge ${fmt(wear.cycles?.lifetimeDischargeAh ?? null, 'Ah', 1)} ÷ ${hw.pack.capacityAh} Ah`, Date.now())
+    ? measurement(efc, 'ESTIMATED', `Lifetime discharge ${fmt(wear.cycles?.lifetimeDischargeAh ?? null, 'Ah', 2)} ÷ ${hw.pack.capacityAh}\u00a0Ah`, Date.now())
     : unavailable(wear.source === 'session' ? 'Kept by the Pi backend; DEMO has only this session' : wear.reason ?? 'Backend did not report cycles');
 
   return (
@@ -91,10 +91,10 @@ export function WearPanel({ wear }: { wear: WearData }) {
           isValidNumber(sum.medianPackMOhm) ? (
             <>
               Whole pack, ≈ {fmt(sum.medianPackMOhm / S, 'mΩ', 1)} per series group. {sum.count} step{sum.count === 1 ? '' : 's'}
-              {lastStep ? `, latest ${formatTimeShort(lastStep.t)}: ΔV ${Math.abs(lastStep.deltaV).toFixed(3)} V over ΔI ${Math.abs(lastStep.deltaI).toFixed(2)} A` : ''}. A 1-sample step, so it includes the first second of polarisation.
+              {lastStep ? `, latest ${formatTimeShort(lastStep.t)}: ΔV ${Math.abs(lastStep.deltaV).toFixed(3)}\u00a0V over ΔI ${Math.abs(lastStep.deltaI).toFixed(2)}\u00a0A` : ''}. A 1-sample step, so it includes the first second of polarisation.
             </>
           ) : (
-            <>R = −ΔV/ΔI when the load bank switches on or off (|ΔI| ≥ 2 A between two samples). {why}</>
+            <>R = −ΔV/ΔI when the load bank switches on or off (|ΔI| ≥ 2 A between two samples). {why}</>
           )
         }
       >
@@ -118,7 +118,7 @@ export function WearPanel({ wear }: { wear: WearData }) {
         m={imbM}
         unit="mV"
         decimals={0}
-        detail={<>Max − min of the {S} group voltages{wear.source === 'backend' ? ', per 6 h over 30 days' : wear.source === 'session' ? ', per 30 s this session' : ''}. Warning above 50 mV, critical above 100 mV.</>}
+        detail={<>Max − min of the {S} group voltages{wear.source === 'backend' ? ', per 6 h over 30 days' : wear.source === 'session' ? ', per 30 s this session' : ''}. Warning above 50 mV, critical above 100 mV.</>}
       >
         {imb && imb.buckets.length > 1 ? (
           <Scope
@@ -185,6 +185,8 @@ export const ModelCardPanel = memo(function ModelCardPanel({ model }: { model: M
     ['MAE', metric(h?.mae, 2, h?.unit ? ` ${h.unit}` : '')],
     ['RMSE', metric(h?.rmse, 2, h?.unit ? ` ${h.unit}` : '')],
     ['R²', metric(h?.r2, 3)],
+    ['SoH error', card?.errors.soh ? `held-out MAE ${card.errors.soh.heldOutMae.toFixed(2)} pp${card.errors.soh.cvMae !== null ? ` · cross-validated ${card.errors.soh.cvMae.toFixed(2)} pp` : ''}` : '—'],
+    ['RUL error', card?.errors.rul ? `indicative · held-out MAE ${Math.round(card.errors.rul.heldOutMae)} cycles${card.errors.rul.cvMae !== null ? ` · cross-validated ${Math.round(card.errors.rul.cvMae)}\u00a0cycles` : ''}` : '—'],
     ['Deployed', card?.deployedAt ? new Date(card.deployedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '—'],
   ];
   return (
@@ -241,7 +243,7 @@ export const TestList = memo(function TestList({ tests, running }: { tests: Capa
               </span>
               <span>{new Date(t.startedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} {formatTimeShort(t.startedAt)}</span>
               <span className="o-tests__num">{t.ahIntegrated.toFixed(2)}</span>
-              <span className="o-tests__num">{isValidNumber(t.sohPct) ? `${t.sohPct.toFixed(1)} %` : '—'}</span>
+              <span className="o-tests__num">{isValidNumber(t.sohPct) ? `${t.sohPct.toFixed(1)}\u00a0%` : '—'}</span>
               <span>{duration(t.durationS)}{t.provenance === 'SIMULATED' && (t.timeAcceleration ?? 1) > 1 ? <small> sim</small> : null}</span>
               <span className="o-tests__reason">{t.status === 'RUNNING' ? 'running…' : t.stopReason ?? '—'}</span>
             </button>
