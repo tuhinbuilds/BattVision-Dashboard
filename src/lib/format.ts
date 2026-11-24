@@ -12,26 +12,37 @@ export function isValidNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+/** A no-break space: a number and its unit never wrap onto separate lines. */
+export const NBSP = '\u00a0';
+
+/**
+ * Decimals per unit, so the same quantity reads the same everywhere. Configured limits,
+ * threshold labels and chart ticks keep their configured precision instead.
+ */
+export const UNIT_DECIMALS: Readonly<Record<string, number>> = {
+  V: 2, A: 2, W: 1, '°C': 1, '%': 1, Ah: 2, Wh: 1, 'mΩ': 1, mV: 0, cycles: 0,
+};
+
 /**
  * fmt(13.214, 'V', 2) -> "13.21 V"; fmt(null, 'V') -> "—"; fmt(NaN) -> "—"; fmt(-Infinity) -> "—".
- * "%" attaches without a space; every other unit gets one.
+ * The unit follows a no-break space ("93.2 %" included). Without `decimals`, the unit's
+ * standard precision from UNIT_DECIMALS applies (1 for unknown units).
  */
-export function fmt(value: Numeric, unit = '', decimals = 1): string {
+export function fmt(value: Numeric, unit = '', decimals: number = UNIT_DECIMALS[unit] ?? 1): string {
   if (!isValidNumber(value)) return DASH;
   const text = value.toFixed(decimals);
-  if (!unit) return text;
-  return unit === '%' ? `${text}%` : `${text} ${unit}`;
+  return unit ? `${text}${NBSP}${unit}` : text;
 }
 
 /** Like fmt(), with an explicit sign on positive numbers: "+12 mV". */
-export function fmtSigned(value: Numeric, unit = '', decimals = 1): string {
+export function fmtSigned(value: Numeric, unit = '', decimals: number = UNIT_DECIMALS[unit] ?? 1): string {
   if (!isValidNumber(value)) return DASH;
   const text = fmt(value, unit, decimals);
   return value > 0 ? `+${text}` : text;
 }
 
 /** Formats a Measurement's value. */
-export function fmtM(m: Measurement | null | undefined, unit = '', decimals = 1): string {
+export function fmtM(m: Measurement | null | undefined, unit = '', decimals: number = UNIT_DECIMALS[unit] ?? 1): string {
   return fmt(m ? m.value : null, unit, decimals);
 }
 

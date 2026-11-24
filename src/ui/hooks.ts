@@ -23,6 +23,20 @@ export function useReducedMotion(): boolean {
   return pref === 'reduce' || (pref === 'system' && os);
 }
 
+/** True while a CSS media query matches (false where matchMedia is missing, e.g. tests). */
+export function useMediaQuery(query: string): boolean {
+  return useSyncExternalStore(
+    (cb) => {
+      if (typeof window === 'undefined' || !window.matchMedia) return () => {};
+      const mq = window.matchMedia(query);
+      mq.addEventListener('change', cb);
+      return () => mq.removeEventListener('change', cb);
+    },
+    () => typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia(query).matches,
+    () => false
+  );
+}
+
 /** Non-React read of the same decision (canvas loops, boot). */
 export function isReducedMotion(): boolean {
   const pref = usePrefsStore.getState().prefs.motion;
@@ -99,6 +113,32 @@ export function useWidth<T extends Element>(ref: React.RefObject<T>, fallback = 
     return () => ro.disconnect();
   }, [ref, fallback]);
   return width;
+}
+
+/**
+ * How many viewBox units make one CSS pixel where an svg of viewBox w x h is drawn (at least
+ * 1). Labels use it (as --u) to stay readable when the drawing shrinks onto a phone, and not
+ * to balloon on a wide screen: font-size calc(12px * var(--u)) renders at 12 px either way.
+ */
+export function useUnitsPerPixel(ref: React.RefObject<SVGSVGElement>, w: number, h: number, { allowBelowOne = false } = {}): number {
+  const [u, setU] = useState(1);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      const scale = Math.min(r.width / w, r.height / h); // preserveAspectRatio "meet"
+      if (!(scale > 0)) return;
+      const next = Math.round((1 / scale) * 1000) / 1000;
+      setU(allowBelowOne ? next : Math.max(1, next));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref, w, h, allowBelowOne]);
+  return u;
 }
 
 /** The clock rounded up to `stepMs`: re-renders only when that rounded value changes. */

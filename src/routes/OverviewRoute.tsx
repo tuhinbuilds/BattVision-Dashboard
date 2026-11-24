@@ -12,6 +12,7 @@ import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { ProvenanceGlyph } from '../ui/ProvenanceGlyph';
 import { HeroReadouts } from './HeroReadouts';
+import { rulErrorText, sohErrorText } from '../health/model';
 import { useHealthSummary } from '../health/summary';
 import type { Measurement } from '../types/measurement';
 
@@ -56,7 +57,7 @@ function HottestCell() {
     <div className="o-support__cell" data-tone={tone}>
       <span className="o-support__k">{h && <ProvenanceGlyph provenance={h.provenance} source={h.source} />}Hottest cell probe</span>
       <b className="o-support__v">{fmt(h?.value ?? null, '°C', 1)}</b>
-      <span className="o-support__n">{h ? `${h.id} · ${h.label} · limit ${limit.warning} °C` : 'No cell probe reading'}</span>
+      <span className="o-support__n">{h ? `${h.id} · ${h.label} · limit ${limit.warning}\u00a0°C` : 'No cell probe reading'}</span>
     </div>
   );
 }
@@ -84,7 +85,7 @@ function LinksCell() {
 export default function OverviewRoute() {
   const hw = useHardwareConfig();
   // Same decision as the Health page: a capacity test, else a model, else empty placeholder.
-  const { soh, rul, basis } = useHealthSummary();
+  const { soh, rul, basis, errors } = useHealthSummary();
   const p = hw.pack;
   return (
     <div className="o-overview">
@@ -99,8 +100,8 @@ export default function OverviewRoute() {
         <HeroReadouts />
       </div>
       <section className="o-support" aria-label="Health, alerts and links">
-        <HealthCell label="State of health" valueText={fmt(soh.value, '%', 1)} note={isValidNumber(soh.value) ? `${basis === 'TEST' ? (soh.provenance === 'SIMULATED' ? 'Simulated capacity test' : 'Measured by capacity test') : 'Model estimate'}` : 'Model not deployed · no capacity test yet'} m={soh} />
-        <HealthCell label="Remaining life" valueText={fmt(rul.value, 'cycles', 0)} note={isValidNumber(rul.value) ? `to 80 % SoH · ${rul.source}` : `${rul.source} · cycles to 80 % SoH`} m={rul} />
+        <HealthCell label="State of health" valueText={fmt(soh.value, '%', 1)} note={isValidNumber(soh.value) ? `${basis === 'TEST' ? (soh.provenance === 'SIMULATED' ? 'Simulated capacity test' : 'Measured by capacity test') : `Model estimate${sohErrorText(errors.soh) ? ` · ${sohErrorText(errors.soh)}` : ''}`}` : soh.source} m={soh} />
+        <HealthCell label="Remaining life" valueText={fmt(rul.value, 'cycles', 0)} note={isValidNumber(rul.value) ? `to 80\u00a0% SoH · ${rulErrorText(errors.rul)} · ${rul.source}` : `${rul.source} · cycles to 80\u00a0% SoH`} m={rul} />
         <AlertsCell />
         <HottestCell />
         <LinksCell />

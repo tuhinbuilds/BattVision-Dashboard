@@ -124,8 +124,8 @@ export function CurrentSourcesPanel({ snapshot }: P) {
         {diff === null
           ? 'Needs both readings.'
           : disagree
-          ? `Sources disagree by ${Math.abs(diff).toFixed(2)} A (tolerance ${CURRENT_CROSSCHECK_TOLERANCE_A} A): check the ACS758 zero offset and wiring.`
-          : `Within ${CURRENT_CROSSCHECK_TOLERANCE_A} A of each other.`}
+          ? `Sources disagree by ${Math.abs(diff).toFixed(2)}\u00a0A (tolerance ${CURRENT_CROSSCHECK_TOLERANCE_A}\u00a0A): check the ACS758 zero offset and wiring.`
+          : `Within ${CURRENT_CROSSCHECK_TOLERANCE_A}\u00a0A of each other.`}
       </p>
     </Faceplate>
   );

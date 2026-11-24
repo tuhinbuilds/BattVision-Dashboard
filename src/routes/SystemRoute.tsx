@@ -70,10 +70,10 @@ function PiPanel({ info, demo, reachable }: { info: PiSystemInfo | null; demo: b
   const backendUp = info?.backendUptimeS ?? null;
   const dbMb = info?.dbSizeMb ?? null;
   const rows: [string, string, string?][] = [
-    ['CPU', fmt(info?.cpuPct ?? null, '%', 0), isValidNumber(cores) ? `${cores} cores` : undefined],
-    ['RAM', fmt(info?.memUsedPct ?? null, '%', 0), isValidNumber(memMb) ? `of ${(memMb / 1024).toFixed(1)} GB` : undefined],
+    ['CPU', fmt(info?.cpuPct ?? null, '%', 1), isValidNumber(cores) ? `${cores} cores` : undefined],
+    ['RAM', fmt(info?.memUsedPct ?? null, '%', 1), isValidNumber(memMb) ? `of ${(memMb / 1024).toFixed(1)} GB` : undefined],
     ['SoC temperature', fmt(info?.socTempC ?? null, '°C', 1)],
-    ['Disk', fmt(info?.diskUsedPct ?? null, '% used', 0), isValidNumber(freeGb) ? `${freeGb.toFixed(1)} GB free` : undefined],
+    ['Disk', fmt(info?.diskUsedPct ?? null, '% used', 1), isValidNumber(freeGb) ? `${freeGb.toFixed(1)} GB free` : undefined],
     ['Uptime', duration(info?.uptimeS ?? null), isValidNumber(backendUp) ? `backend ${duration(backendUp)}` : undefined],
     ['Database', isValidNumber(dbMb) ? `${dbMb.toFixed(1)} MB` : '—'],
   ];
@@ -87,7 +87,7 @@ function PiPanel({ info, demo, reachable }: { info: PiSystemInfo | null; demo: b
     ? 'Checked against this device: already within the threshold, not changed.'
     : 'Not synced from this device yet.';
   const note = demo
-    ? 'DEMO has no Pi in the path: nothing here is simulated, so everything shows --.'
+    ? 'DEMO has no Pi in the path: nothing here is simulated, so everything shows —.'
     : !reachable
     ? 'Backend not connected: these come from /api/v1/system on the Pi.'
     : info && !info.isLinux

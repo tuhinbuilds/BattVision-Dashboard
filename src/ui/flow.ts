@@ -1,5 +1,5 @@
 /** Flow direction of the pack current, used for colour (olivine / ion cyan) and motion. */
-import { isValidNumber } from '../lib/format';
+import { fmt, isValidNumber } from '../lib/format';
 import type { Measurement } from '../types/measurement';
 
 export type Flow = 'discharge' | 'charge' | 'rest' | 'none';
@@ -19,9 +19,9 @@ export function flowWords(current: Measurement | null | undefined, loadOn: boole
   const v = current?.value;
   switch (flowOf(current)) {
     case 'discharge':
-      return loadOn === false ? `Discharging · ${Math.abs(v as number).toFixed(1)} A` : `Discharging into load bank · ${(v as number).toFixed(1)} A`;
+      return loadOn === false ? `Discharging · ${fmt(Math.abs(v as number), 'A')}` : `Discharging into load bank · ${fmt(v, 'A')}`;
     case 'charge':
-      return `Charging · ${Math.abs(v as number).toFixed(1)} A`;
+      return `Charging · ${fmt(Math.abs(v as number), 'A')}`;
     case 'rest':
       return 'Resting';
     default:
@@ -30,8 +30,8 @@ export function flowWords(current: Measurement | null | undefined, loadOn: boole
 }
 
 /**
- * Words for the current, e.g. "Discharging into load bank · 5.1 A", "Charging · CC 5.0 A",
- * "Charging · CV taper 1.2 A", "Resting". CC/CV comes from the simulator phase in DEMO, or
+ * Words for the current, e.g. "Discharging into load bank · 5.12 A", "Charging · CC 5.00 A",
+ * "Charging · CV taper 1.20 A", "Resting". CC/CV comes from the simulator phase in DEMO, or
  * from the pack voltage against the charger setpoint with real data.
  */
 export function currentWords(
@@ -45,7 +45,7 @@ export function currentWords(
       opts.simPhase != null
         ? opts.simPhase === 'CHARGE_CV'
         : isValidNumber(opts.packVoltage) && opts.packVoltage >= opts.chargerVoltage - 0.05;
-    return `Charging · ${cv ? 'CV taper' : 'CC'} ${Math.abs(v).toFixed(1)} A`;
+    return `Charging · ${cv ? 'CV taper' : 'CC'} ${fmt(Math.abs(v), 'A')}`;
   }
   if (flow === 'rest' && opts.simPhase === 'CHARGE_COMPLETE') return 'Resting · charge complete';
   if (flow === 'rest' && opts.simPhase === 'DISCHARGE_CUTOFF') return 'Resting · discharge cut-off reached';

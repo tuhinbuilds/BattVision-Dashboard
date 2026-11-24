@@ -50,15 +50,15 @@ export function limitsFor(ruleId: string, hw: HardwareConfig): RuleLimits | null
 export function adviceFor(ruleId: string, hw: HardwareConfig): string {
   switch (ruleId) {
     case 'CELL_OVER_VOLTAGE':
-      return `Check the charger ends at ${hw.charger.voltageV} V (CV) and that the DALY is balancing. Above the critical level stop charging; the DALY trips at its own limit.`;
+      return `Check the charger ends at ${hw.charger.voltageV}\u00a0V (CV) and that the DALY is balancing. Above the critical level stop charging; the DALY trips at its own limit.`;
     case 'CELL_UNDER_VOLTAGE':
       return 'Switch the load off and recharge. Compare the tap and DALY readings for that group, and check the DALY under-voltage trip setting.';
     case 'CELL_IMBALANCE':
       return 'Compare the ADS1115 tap and the DALY reading of the low group; check its tap wire and busbar screws. Let the DALY balance at the top of charge.';
     case 'DISCHARGE_OVER_CURRENT':
-      return `The load bank draws about ${hw.loadBank.nominalCurrentA} A. Check for an extra load or a short, and that the INA226 shunt value matches the firmware.`;
+      return `The load bank draws about ${hw.loadBank.nominalCurrentA}\u00a0A. Check for an extra load or a short, and that the INA226 shunt value matches the firmware.`;
     case 'CHARGE_OVER_CURRENT':
-      return `The charger gives ${hw.charger.currentA} A. Check the charger, and the INA226 shunt value and current sign.`;
+      return `The charger gives ${hw.charger.currentA}\u00a0A. Check the charger, and the INA226 shunt value and current sign.`;
     case 'PI_LINK':
       return 'Check the USB cable between the ESP32 and the Pi and that the backend bridge is running. The ESP32 buffers frames meanwhile.';
     case 'BMS_LINK':
