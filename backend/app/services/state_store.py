@@ -1,12 +1,13 @@
 """Backend runtime state: services, adapters and the WebSocket hub (one instance per app)."""
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 from sqlalchemy.orm import Session
 
 from app.communication.ws_manager import WebSocketHub
 from app.config import settings
+from app.utils.logging_config import emit_log
 from app.diagnostics.alert_rules import AlertRuleEngine, AlertRuleTracker
 from app.hardware.bms_adapter import DalySmartBMSAdapter
 from app.hardware.edge_metrics import PortableEdgeMetricsAdapter
@@ -61,6 +62,17 @@ class BackendStateStore:
             bridge_connected=self.bridge_connected,
         )
         self.pipeline = TelemetryPipeline(self)
+        # Latest firmware status line ({"type": "status", ...}: I2C scan, DS18B20 ROMs and roles,
+        # INA226 calibration, ACS758 zero, DALY counters), with the time it arrived.
+        self.device_status: Optional[Dict[str, Any]] = None
+
+    def on_device_message(self, message: Dict[str, Any]) -> None:
+        """Firmware lines with a "type": status lines are kept, the rest go to the capacity test."""
+        if message.get("type") == "status":
+            self.device_status = {**message, "received_at": self.clock.now().isoformat()}
+            emit_log("SERIAL", f"Firmware status ({message.get('event', '?')}): {message.get('firmware', '?')}")
+            return
+        self.capacity.on_device_message(message)
 
     def send_command(self, command: str) -> bool:
         return bool(self.bridge is not None and self.bridge.send_command(command))

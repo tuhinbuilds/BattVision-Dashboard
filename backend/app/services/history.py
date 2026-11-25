@@ -335,14 +335,14 @@ LOAD_STEP_MAX_GAP_S = 2.5
 LOAD_STEP_R_RANGE_OHM = (0.005, 1.0)
 
 
-def detect_load_steps(db: Session, from_ms: int, to_ms: int, limit: int = 200) -> Dict[str, Any]:
+def detect_load_steps(db: Session, from_ms: int, to_ms: int, limit: int = 200, *, source_filter: Optional[str] = None) -> Dict[str, Any]:
     """Consecutive samples whose current changes by >= 2 A within 2.5 s. R = -dV/dI."""
     rows = db.execute(
         text(
             "SELECT ts_ms, pack_voltage, pack_current, source FROM telemetry_records "
-            "WHERE ts_ms >= :f AND ts_ms <= :t ORDER BY ts_ms"
+            "WHERE ts_ms >= :f AND ts_ms <= :t AND (:source IS NULL OR source = :source) ORDER BY ts_ms"
         ),
-        {"f": from_ms, "t": to_ms},
+        {"f": from_ms, "t": to_ms, "source": source_filter},
     )
     steps: List[Dict[str, Any]] = []
     prev = None
