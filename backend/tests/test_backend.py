@@ -102,17 +102,17 @@ def test_config_endpoint_returns_shared_hardware_json_unchanged(client: TestClie
     assert list(res.json().keys()) == list(on_disk.keys())
 
 
-def test_derived_pack_values_are_4s2p():
+def test_derived_pack_values_are_4s3p():
     b = settings.battery
-    assert b.pack_id == "BV-PACK-4S2P"
-    assert b.topology == "4S2P"
-    assert b.cell_count == 8
-    assert b.series_groups == 4 and b.parallel_cells_per_group == 2
+    assert b.pack_id == "BV-PACK-4S3P"
+    assert b.topology == "4S3P"
+    assert b.cell_count == 12
+    assert b.series_groups == 4 and b.parallel_cells_per_group == 3
     assert b.pack_nominal_voltage_v == 12.8
     assert b.pack_full_charge_voltage_v == 14.6
     assert b.pack_cutoff_voltage_v == 10.0
-    assert b.pack_nominal_capacity_ah == 12.0
-    assert b.pack_nominal_energy_wh == 153.6
+    assert b.pack_nominal_capacity_ah == 18.0
+    assert b.pack_nominal_energy_wh == 230.4
     # Thresholds, timeouts and bounds come from the same document
     doc = json.loads(HARDWARE_CONFIG_PATH.read_text(encoding="utf-8"))
     assert settings.thresholds.cell_over_voltage_v.warning == doc["thresholds"]["cell_over_voltage_v"]["warning"]
@@ -123,10 +123,10 @@ def test_derived_pack_values_are_4s2p():
 
 def test_status_reports_shared_pack_spec_and_daly_placeholder(client: TestClient):
     body = client.get("/api/v1/status").json()
-    assert body["battery_spec"]["topology"] == "4S2P"
-    assert body["battery_spec"]["pack_nominal_capacity_ah"] == 12.0
+    assert body["battery_spec"]["topology"] == "4S3P"
+    assert body["battery_spec"]["pack_nominal_capacity_ah"] == 18.0
     assert body["hardware_config"]["edge_computer_model"] == "Raspberry Pi 4 Model B"
-    assert body["soh"]["reference_capacity_ah"] == 12.0
+    assert body["soh"]["reference_capacity_ah"] == 18.0
     assert body["bms"]["status"] == "NOT_CONFIGURED"
     assert body["bms"]["connected"] is False
     assert "DALY" in body["bms"]["model"]
@@ -234,20 +234,20 @@ def test_hysteresis_on_the_wire_a_value_hovering_at_the_limit_fires_once(client:
 
 def test_coulomb_counting_soc_service():
     soc = CoulombCountingSoCService()
-    assert soc.reference_capacity_ah == 12.0
+    assert soc.reference_capacity_ah == 18.0
     t0 = datetime(2026, 11, 18, 10, 0, 0, tzinfo=timezone.utc)
     soc.calibrate(80.0, t0.isoformat())
-    # Discharge 6 A for 180 seconds (0.05 h) => 0.3 Ah => 2.5% of 12 Ah => 77.5%
+    # Discharge 6 A for 180 seconds (0.05 h) => 0.3 Ah => 1.666…% of 18 Ah
     t1 = t0 + timedelta(seconds=180)
     res = soc.update(t1.isoformat(), pack_current_a=6.0, pack_voltage_v=12.8)
-    assert res.soc_pct == pytest.approx(77.5, abs=0.05)
+    assert res.soc_pct == pytest.approx(80 - 0.3 / 18 * 100, abs=0.05)
     assert res.calibrated is True
 
     # Missing current holds SoC without fabricating movement
     t2 = t1 + timedelta(seconds=60)
     held = soc.update(t2.isoformat(), pack_current_a=None)
     assert held.status == "MISSING_CURRENT_HELD"
-    assert held.soc_pct == pytest.approx(77.5, abs=0.05)
+    assert held.soc_pct == pytest.approx(80 - 0.3 / 18 * 100, abs=0.05)
 
     # Full-charge anchor: 14.6 V with the charge current tapered below the stop current
     fresh = CoulombCountingSoCService(initial_soc_pct=90.0)
@@ -265,10 +265,10 @@ def test_soh_rul_ml_no_fabrication():
     assert out.soh_pct is None and out.rul_cycles is None
 
     soh = StateOfHealthService()
-    no_cap = soh.evaluate_from_capacity_test(None, 12.0)
+    no_cap = soh.evaluate_from_capacity_test(None, 18.0)
     assert no_cap["status"] == "SOH_MODEL_NOT_AVAILABLE"
-    assert "12 Ah" in no_cap["note"]
-    has_cap = soh.evaluate_from_capacity_test(11.4, 12.0, validated=False)
+    assert "18 Ah" in no_cap["note"]
+    has_cap = soh.evaluate_from_capacity_test(17.1, 18.0, validated=False)
     assert has_cap["soh_pct"] == 95.0
 
     rul = RemainingUsefulLifeService()

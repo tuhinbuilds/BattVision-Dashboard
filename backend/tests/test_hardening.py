@@ -12,6 +12,7 @@ import pytest
 
 from app.communication.ws_manager import WebSocketHub
 from app.config import settings
+from app.schemas.telemetry import TelemetryPacketV1
 from app.database.models import TelemetryRecordORM
 from app.services import history
 from app.services.state_store import state_store
@@ -135,7 +136,7 @@ def test_soc_does_not_advance_when_the_insert_fails(client, monkeypatch):
     # the next packet integrates from the last COMMITTED sample, not the failed one
     assert ingest(client, packet(2, T0 + timedelta(seconds=60), i=6.0)).status_code == 200
     after = client.get("/api/v1/status").json()["soc"]["soc_pct"]
-    assert after == pytest.approx(before - 6.0 * (60 / 3600) / 12.0 * 100, abs=0.01)
+    assert after == pytest.approx(before - 6.0 * (60 / 3600) / 18.0 * 100, abs=0.01)
 
 
 def test_ingestion_error_type_is_raised_on_storage_failure():
@@ -322,7 +323,7 @@ def test_aggregate_and_cycles_for_a_synthetic_session(client, test_engine):
     assert chg["mean_current_a"] == pytest.approx(-5.0)
     assert chg["max_cell_temp_c"] == 34.0
     assert cycles["lifetime"]["discharge_ah"] == pytest.approx(dis["ah"], rel=0.01)
-    assert cycles["lifetime"]["equivalent_full_cycles"] == pytest.approx(dis["ah"] / 12.0, rel=0.01)
+    assert cycles["lifetime"]["equivalent_full_cycles"] == pytest.approx(dis["ah"] / 18.0, rel=0.01)
 
     # Roll up into minutes and drop the raw rows: long-range history must survive.
     from sqlalchemy.orm import sessionmaker
@@ -535,9 +536,9 @@ def test_capacity_test_auto_stops_at_cut_off_and_integrates_ah(client):
     seconds = s - 1  # integrated intervals at 5 A (the first sample after start has no predecessor)
     assert test["ah_integrated"] == pytest.approx(5.0 * seconds / 3600, rel=0.02)
     assert test["end_voltage"] <= 10.0
-    assert test["soh_pct"] == pytest.approx(test["ah_integrated"] / 12.0 * 100, rel=0.01)
+    assert test["soh_pct"] == pytest.approx(test["ah_integrated"] / 18.0 * 100, rel=0.01)
     assert test["mean_temp_c"] == pytest.approx(30.5)
-    assert test["reference_capacity_ah"] == 12.0
+    assert test["reference_capacity_ah"] == 18.0
 
 
 def test_capacity_test_that_did_not_start_full_gives_no_soh(client):
@@ -613,6 +614,19 @@ def test_capacity_test_over_the_bridge_sends_load_on_and_off(make_client, pty_pa
     assert "LOAD OFF" in _read_commands(master, timeout=1.0)
 
 
+def test_bridge_asks_for_the_firmware_status_and_keeps_it(make_client, pty_pair):
+    master, path = pty_pair
+    client = make_client(serial_port=path)
+    assert _wait(lambda: state_store.bridge is not None and state_store.bridge.is_open)
+    commands = _read_commands(master, timeout=1.0)
+    assert "HB" in commands and "STATUS" in commands  # the BOOT line may predate the open port
+    os.write(master, (json.dumps({"type": "status", "event": "REQUEST", "firmware": "1.2.0",
+                                  "ds18b20": {"count": 4}}) + "\n").encode())
+    assert _wait(lambda: (client.get("/api/v1/status").json()["device_status"] or {}).get("event") == "REQUEST")
+    assert client.get("/api/v1/status").json()["link"]["bad_frames"] == 0  # not counted as telemetry
+    state_store.device_status = None
+
+
 def test_interrupted_runs_are_marked_aborted_on_restart(make_client):
     first = make_client()
     ingest(first, packet(1, datetime.now(timezone.utc)))
@@ -637,6 +651,79 @@ def test_fake_serial_esp32_obeys_load_commands():
     assert json.loads(dev.outbox[-1]) == {"type": "ack", "cmd": "LOAD_ON", "id": "CAP-1", "ok": True}
     dev.last_heartbeat -= 11
     assert dev.packet(1.0)["load_on"] is False  # heartbeat timeout
+    event = json.loads(dev.outbox[-1])
+    assert event == {"type": "event", "event": "LOAD_FORCED_OFF", "id": "CAP-1", "reason": "HEARTBEAT_TIMEOUT",
+                     "cutoff": False}
+
+
+def test_fake_serial_esp32_mirrors_firmware_failsafes_bms_fields_and_status():
+    from tools.fake_serial_esp32 import FakeEsp32
+
+    dev = FakeEsp32(soc_pct=90.0)
+    pkt = dev.packet(1.0)
+    bms = pkt["bms"]
+    for key in ("pack_voltage", "current", "remaining_capacity_ah", "state", "balancing", "temp_max",
+                "temp_min", "fault_code"):
+        assert key in bms
+    assert bms["state"] == "IDLE" and len(bms["balancing"]) == settings.battery.series_groups
+    TelemetryPacketV1.model_validate(pkt)  # the backend accepts firmware 1.2 fields
+
+    dev.handle_command("STATUS")
+    status = json.loads(dev.outbox[-1])
+    assert status["type"] == "status" and status["event"] == "REQUEST" and "sequence" not in status
+    for key in ("i2c", "ds18b20", "ina226", "acs758_zero", "daly"):
+        assert key in status
+
+    empty = FakeEsp32(soc_pct=0.0)  # pack below the 10.0 V cut-off
+    empty.packet(1.0)
+    empty.handle_command("LOAD ON CAP-2")
+    refused = json.loads(empty.outbox[-1])
+    assert refused["ok"] is False and refused["reason"] in ("PACK_CUTOFF", "GROUP_CUTOFF")
+
+    low = FakeEsp32(soc_pct=0.5)  # ~2.54 V per group at rest, ~2.48 V under load
+    low.packet(1.0)
+    low.handle_command("LOAD ON CAP-3")
+    assert json.loads(low.outbox[-1])["ok"] is True
+    low.packet(1.0)
+    forced = json.loads(low.outbox[-1])
+    assert forced["event"] == "LOAD_FORCED_OFF" and forced["cutoff"] is True
+    assert forced["reason"] in ("PACK_CUTOFF", "GROUP_CUTOFF") and low.load_on is False
+
+
+def test_firmware_cutoff_completes_the_test_other_reasons_abort(client):
+    ingest(client, packet(1, datetime.now(timezone.utc)))
+    test_id = client.post("/api/v1/capacity-tests/start", json={}).json()["test_id"]
+    ended = state_store.capacity.on_device_message(
+        {"type": "event", "event": "LOAD_FORCED_OFF", "id": test_id, "reason": "PACK_CUTOFF", "cutoff": True}
+    )
+    assert ended["status"] == "COMPLETED" and "PACK_CUTOFF" in ended["stop_reason"]
+
+    ingest(client, packet(2, datetime.now(timezone.utc)))
+    test_id = client.post("/api/v1/capacity-tests/start", json={}).json()["test_id"]
+    ended = state_store.capacity.on_device_message(  # a fault never counts as a cut-off
+        {"type": "event", "event": "LOAD_FORCED_OFF", "id": test_id, "reason": "HEATSINK_CRITICAL", "cutoff": True}
+    )
+    assert ended["status"] == "ABORTED"
+
+
+def test_firmware_status_line_is_kept_and_reported(client):
+    assert client.get("/api/v1/status").json()["device_status"] is None
+    state_store.on_device_message({"type": "status", "event": "BOOT", "firmware": "1.2.0",
+                                   "i2c": {"found": ["0x40", "0x48"], "count": 2}})
+    status = client.get("/api/v1/status").json()["device_status"]
+    assert status["event"] == "BOOT" and status["i2c"]["count"] == 2 and "received_at" in status
+    assert client.get("/api/v1/communication").json()["device_status"]["firmware"] == "1.2.0"
+    state_store.device_status = None
+
+
+def test_firmware_12_bms_fields_are_validated_and_stored(client):
+    bms = {"cell_voltages": [3.3, 3.31, 3.3, 3.29], "soc": 81.0, "pack_voltage": 13.2, "current": 5.1,
+           "remaining_capacity_ah": 14.6, "state": "DISCHARGE", "balancing": [False, True, False, None],
+           "temp_max": 31.0, "temp_min": 25.0, "fault_code": 0}
+    assert ingest(client, packet(1, None, version="1.1", bms=bms)).status_code == 200
+    latest = client.get("/api/v1/telemetry/latest").json()["data"]
+    assert latest["bms"]["state"] == "DISCHARGE" and latest["bms"]["balancing"][1] is True
+    assert ingest(client, packet(2, None, version="1.1", bms={**bms, "state": "SLEEP"})).status_code == 422
 
 
 def test_firmware_load_forced_off_aborts_the_test(client):
