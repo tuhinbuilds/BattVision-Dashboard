@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Simulated ESP32-S3 Telemetry Sender for BattVision (PRD v4.0, 4S2P LiFePO4 pack).
+Simulated ESP32-S3 Telemetry Sender for BattVision (PRD v4.0, 4S3P LiFePO4 pack).
 Streams versioned v1.0 telemetry packets (explicitly tagged source="SIMULATION")
 into the local Python Edge Backend to test the complete offline pipeline:
 
