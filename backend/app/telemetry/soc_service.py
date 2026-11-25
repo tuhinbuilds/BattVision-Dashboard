@@ -4,7 +4,7 @@ Modular State of Charge (SoC) Estimation Service using Coulomb Counting.
 - Explicitly tracks calibration state, current offset, and missing-data gaps.
 - Does NOT assume pack voltage alone provides reliable LiFePO4 SoC.
 - Reference capacity, full-charge voltage and charger taper current come from
-  shared/hardware.json (12 Ah and 14.6 V for the 4S2P pack).
+  shared/hardware.json (18 Ah and 14.6 V for the 4S3P pack).
 """
 from __future__ import annotations
 
