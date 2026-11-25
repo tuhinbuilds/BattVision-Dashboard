@@ -103,6 +103,9 @@ class SerialBridge:
         emit_log("SERIAL", f"Opened {self.port}")
         # Heartbeat at once: the firmware refuses LOAD ON until it has seen a recent HB.
         self.send_command("HB")
+        # Ask for the firmware status line (I2C scan, DS18B20 roles, calibrations): its BOOT line
+        # was probably sent before this port was opened. Older firmware acks UNKNOWN_COMMAND.
+        self.send_command("STATUS")
         return True
 
     def _close(self) -> None:
