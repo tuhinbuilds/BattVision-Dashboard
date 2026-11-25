@@ -7,7 +7,7 @@ timestamps are normalised to UTC-aware ISO-8601 strings.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -44,6 +44,15 @@ class BmsBlockSchema(StrictModel):
     protection_flags: List[str] = Field(default_factory=list)
     cycles: Optional[int] = Field(default=None, ge=0, le=1_000_000)
     ntc: Optional[List[Optional[float]]] = None
+    # Firmware 1.2 (all optional; scaling unverified, see firmware lib/bv_core/daly_protocol.cpp)
+    pack_voltage: Optional[float] = Field(default=None, ge=0, le=100)
+    current: Optional[float] = None  # A, + = discharge
+    remaining_capacity_ah: Optional[float] = Field(default=None, ge=0)
+    state: Optional[Literal["IDLE", "CHARGE", "DISCHARGE"]] = None
+    balancing: Optional[List[Optional[bool]]] = None
+    temp_max: Optional[float] = None
+    temp_min: Optional[float] = None
+    fault_code: Optional[int] = Field(default=None, ge=0, le=255)
 
     def has_frame(self) -> bool:
         return bool(self.cell_voltages) and any(v is not None for v in self.cell_voltages or [])
