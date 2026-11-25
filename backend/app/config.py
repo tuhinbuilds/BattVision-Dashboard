@@ -64,7 +64,7 @@ def get_hardware_document() -> Dict[str, Any]:
 
 
 def _derived(value: float) -> float:
-    """Removes binary floating-point noise from derived pack figures (e.g. 153.60000000000002)."""
+    """Removes binary floating-point noise from derived pack figures (e.g. 230.40000000000003)."""
     return round(float(value), 6)
 
 
@@ -407,6 +407,9 @@ class Settings:
         os.getenv("BV_DATABASE_PATH", str(DATA_DIR / "telemetry" / "battvision.db"))
     )
     models_dir: Path = Path(os.getenv("BV_MODELS_DIR", str(DATA_DIR / "models")))
+    # Shared feature / prediction code (predict.py, battvision_ml/). Same layout in the repo,
+    # the Pi bundle and the Docker image; see app/ml/runtime.py.
+    ml_dir: Path = Path(os.getenv("BV_ML_DIR", str(PROJECT_ROOT / "ml")))
     exports_dir: Path = Path(os.getenv("BV_EXPORTS_DIR", str(DATA_DIR / "exports")))
     frontend_dist_dir: Path = PROJECT_ROOT / "dist"
     hardware_config_path: Path = HARDWARE_CONFIG_PATH
