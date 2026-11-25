@@ -4,9 +4,16 @@ Fake ESP32-S3 on a pseudo-terminal, for testing the serial bridge without hardwa
 It opens a pty pair, prints the device path to use as BV_SERIAL_PORT, and writes one
 newline-delimited JSON telemetry packet (schema 1.1, no timestamp, uptime_ms instead) per
 interval. It also reads the bridge's commands like the firmware does:
-  "LOAD ON <id>" -> load bank on (I = V / 2.5 ohm + 0.3 A), acked
+  "LOAD ON <id>" -> load bank on (I = V / 2.5 ohm + 0.3 A), acked; refused like the firmware
+                    when a failsafe would cut it at once (NO_HEARTBEAT, PACK_CUTOFF, ...)
   "LOAD OFF"     -> load bank off, acked
-  "HB"           -> heartbeat; with no heartbeat for 10 s the load switches off
+  "HB"           -> heartbeat
+  "STATUS"       -> status line ({"type":"status",...}), also sent once at start
+
+Load failsafes as in the firmware (lib/bv_core/load_safety), checked after each packet and
+announced with {"type":"event","event":"LOAD_FORCED_OFF","reason":...,"cutoff":...}:
+HEARTBEAT_TIMEOUT (no HB for 10 s), GROUP_CUTOFF (a DALY group < 2.5 V), PACK_CUTOFF (pack < 10 V).
+The bms block carries the same fields as firmware 1.2 (pack_voltage, current, state, ...).
 
 Packets are labelled source "SIMULATION" by default so the dashboard shows them as simulated.
 Use --source SERIAL_HARDWARE only to mimic the real firmware byte for byte in a test.
@@ -34,6 +41,11 @@ if str(BACKEND_DIR) not in sys.path:
 from app.config import settings  # noqa: E402
 
 HEARTBEAT_TIMEOUT_S = 10.0
+FIRMWARE_VERSION = "fake-1.2.0"
+# Same limits as firmware/esp32/include/board_config.h (firmware.load_failsafe).
+PACK_CUTOFF_V = settings.battery.pack_cutoff_voltage_v
+GROUP_CUTOFF_V = settings.battery.cell_cutoff_voltage_v
+HEATSINK_CUT_C = 85.0
 
 
 def cell_ocv(soc_pct: float) -> float:
@@ -59,25 +71,76 @@ class FakeEsp32:
     with_bms: bool = True
     outbox: List[str] = field(default_factory=list)
 
+    last_pack_v: Optional[float] = None
+    last_groups: List[float] = field(default_factory=list)
+
+    def status_line(self, event: str) -> str:
+        """Same shape as the firmware status line (packet.cpp serializeStatus), fake values."""
+        roms = ["28FA4E00000000F1", "28FA4E00000000F2", "28FA4E00000000F3", "28FA4E00000000F4"]
+        return json.dumps({
+            "type": "status", "event": event, "device_id": self.device_id, "firmware": FIRMWARE_VERSION,
+            "uptime_ms": int((time.monotonic() - self.started) * 1000),
+            "i2c": {"found": ["0x40", "0x48", "0x68"], "count": 3,
+                    "INA226_0x40": True, "ADS1115_0x48": True, "MPU6050_0x68": True},
+            "ds18b20": {"count": 4, "found": roms, "allow_discovery_order": True,
+                        "roles": {f"T{k + 1}": {"key": f"TEMP-0{k + 1}", "rom": rom, "source": "DISCOVERY_ORDER",
+                                                "present": True} for k, rom in enumerate(roms)}},
+            "ina226": {"shunt_ohm": 0.002, "full_scale_a": 40.96, "range_a": 20.0, "current_lsb_a": 0.0006104,
+                       "cal_register": 4194, "warning": None},
+            "acs758_zero": {"status": "CALIBRATED", "zero_v": 2.5, "mean_v": 2.5, "spread_v": 0.004,
+                            "samples": 32, "ina226_current_a": 0.0},
+            "daly": {"baud": 9600, "valid_frames": self.sequence * 9, "checksum_errors": 0, "header_errors": 0,
+                     "dropped_partials": 0, "timeouts": 0, "unexpected": 0, "scaling_verified": False},
+            "gpio_provisional": True, "fake": True,
+        })
+
+    def heartbeat_lost(self) -> bool:
+        return time.monotonic() - self.last_heartbeat >= HEARTBEAT_TIMEOUT_S
+
+    def cut_reason(self) -> Optional[str]:
+        """First failsafe that requires the load off (firmware order), or None."""
+        if self.heartbeat_lost():
+            return "HEARTBEAT_TIMEOUT"
+        if self.with_bms and any(g - 0.001 < GROUP_CUTOFF_V for g in self.last_groups):
+            return "GROUP_CUTOFF"
+        if self.last_pack_v is not None and self.last_pack_v < PACK_CUTOFF_V:
+            return "PACK_CUTOFF"
+        return None
+
     def handle_command(self, line: str) -> None:
         parts = line.strip().split()
         if not parts:
             return
         if parts[0] == "HB":
             self.last_heartbeat = time.monotonic()
+        elif parts[0] == "STATUS":
+            self.outbox.append(self.status_line("REQUEST"))
         elif parts[:2] == ["LOAD", "ON"]:
+            load_id = parts[2] if len(parts) > 2 else None
+            refusal = "NO_HEARTBEAT" if self.heartbeat_lost() else self.cut_reason()
+            if refusal is not None:
+                self.outbox.append(json.dumps({"type": "ack", "cmd": "LOAD_ON", "id": load_id, "ok": False,
+                                               "reason": refusal}))
+                return
             self.load_on = True
-            self.load_id = parts[2] if len(parts) > 2 else None
-            self.last_heartbeat = time.monotonic()
+            self.load_id = load_id
             self.outbox.append(json.dumps({"type": "ack", "cmd": "LOAD_ON", "id": self.load_id, "ok": True}))
         elif parts[:2] == ["LOAD", "OFF"]:
             self.load_on = False
             self.outbox.append(json.dumps({"type": "ack", "cmd": "LOAD_OFF", "id": self.load_id, "ok": True}))
             self.load_id = None
 
+    def force_off(self, reason: str) -> None:
+        self.load_on = False
+        self.outbox.append(json.dumps({"type": "event", "event": "LOAD_FORCED_OFF", "id": self.load_id,
+                                       "reason": reason, "cutoff": reason in ("GROUP_CUTOFF", "PACK_CUTOFF")}))
+        self.load_id = None
+
     def packet(self, dt_s: float) -> dict:
-        if self.load_on and time.monotonic() - self.last_heartbeat > HEARTBEAT_TIMEOUT_S:
-            self.load_on = False  # firmware behaviour: no Pi heartbeat -> load off
+        # The firmware checks its failsafes every loop: a lost heartbeat has cut the load before
+        # the next packet. Reading-based cut-offs are checked after the packet (they need it).
+        if self.load_on and self.heartbeat_lost():
+            self.force_off("HEARTBEAT_TIMEOUT")
         series = settings.battery.series_groups
         r_group = 0.014
         idle = 0.3
@@ -94,6 +157,7 @@ class FakeEsp32:
         self.soc_pct = max(0.0, self.soc_pct - current * dt_s * self.accel / 3600.0 / settings.battery.pack_nominal_capacity_ah * 100.0)
         self.sequence += 1
         heatsink = 26.0 + (35.0 if self.load_on else 0.0)
+        self.last_pack_v, self.last_groups = pack_v, groups
         pkt = {
             "schema_version": "1.1",
             "device_id": self.device_id,
@@ -119,13 +183,27 @@ class FakeEsp32:
                 "protection_flags": [],
                 "cycles": 12 if self.with_bms else None,
                 "ntc": [27.0, 27.4] if self.with_bms else None,
+                "pack_voltage": round(pack_v, 1) if self.with_bms else None,
+                "current": round(current, 1) if self.with_bms else None,
+                "remaining_capacity_ah": round(self.soc_pct / 100.0 * settings.battery.pack_nominal_capacity_ah, 3)
+                if self.with_bms else None,
+                "state": ("DISCHARGE" if self.load_on else "IDLE") if self.with_bms else None,
+                "balancing": [False] * series if self.with_bms else [None] * series,
+                "temp_max": 27.0 if self.with_bms else None,
+                "temp_min": 27.0 if self.with_bms else None,
+                "fault_code": 0 if self.with_bms else None,
             },
             "error_flags": [],
         }
+        # Firmware order: the packet goes out, then the failsafes run (event after the packet).
+        reason = self.cut_reason() if self.load_on else None
+        if reason is not None:
+            self.force_off(reason)
         return pkt
 
 
 def run(master_fd: int, device: FakeEsp32, interval: float, count: int = 0) -> None:
+    device.outbox.append(device.status_line("BOOT"))
     buffer = b""
     sent = 0
     last = time.monotonic()
