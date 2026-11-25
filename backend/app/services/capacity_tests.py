@@ -52,6 +52,9 @@ class CapacityTestError(RuntimeError):
         self.status_code = status_code
 
 
+# Firmware failsafes that mark the normal end of a discharge (firmware/esp32 lib/bv_core/load_safety).
+FIRMWARE_CUTOFF_REASONS = frozenset({"GROUP_CUTOFF", "PACK_CUTOFF"})
+
 # A test measures the full capacity only if it starts full; otherwise no SoH is taken. Same
 # value as FULL_SOC_PCT in src/services/capacityTest.ts (the DEMO runner and the test bay).
 FULL_START_SOC_PCT = 98.0
@@ -194,6 +197,12 @@ class CapacityTestService:
                 setattr(row, key, summary[key])
             if curve is not None:
                 row.curve_json = json.dumps(downsample_curve(curve))
+            if summary["status"] == STATUS_COMPLETED:
+                from app.ml.pack_history import measure_cycle
+
+                observation = measure_cycle(db, row)
+                if observation is not None:
+                    db.merge(observation)
             db.commit()
         finally:
             db.close()
@@ -360,8 +369,9 @@ class CapacityTestService:
         return None
 
     def on_device_message(self, message: Dict[str, object]) -> Optional[Dict[str, object]]:
-        """Firmware messages that end a test: LOAD ON refused, or the load forced off locally
-        (critical local alarm or missing Pi heartbeat)."""
+        """Firmware messages that end a test: LOAD ON refused, or the load forced off by a firmware
+        failsafe. A failsafe flagged "cutoff" (GROUP_CUTOFF / PACK_CUTOFF) is the normal end of a
+        full discharge, so the test is COMPLETED; every other reason ABORTS it."""
         running = self.running_id
         if running is None:
             return None
@@ -371,7 +381,10 @@ class CapacityTestService:
         if kind == "ack" and message.get("cmd") == "LOAD_ON" and message.get("ok") is False:
             return self._finish(STATUS_ABORTED, f"ESP32 refused LOAD ON: {message.get('reason', 'no reason given')}")
         if kind == "event" and message.get("event") == "LOAD_FORCED_OFF":
-            return self._finish(STATUS_ABORTED, f"ESP32 switched the load off: {message.get('reason', 'no reason given')}")
+            reason = message.get("reason", "no reason given")
+            if message.get("cutoff") is True and reason in FIRMWARE_CUTOFF_REASONS:
+                return self._finish(STATUS_COMPLETED, f"Cut-off reached (ESP32 failsafe {reason})")
+            return self._finish(STATUS_ABORTED, f"ESP32 switched the load off: {reason}")
         return None
 
     # ---------------------------------------------------------------- read
