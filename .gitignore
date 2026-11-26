@@ -30,6 +30,9 @@ htmlcov/
 data/telemetry/*.db
 data/telemetry/*.db-shm
 data/telemetry/*.db-wal
+backend/data/telemetry/*.db
+backend/data/telemetry/*.db-shm
+backend/data/telemetry/*.db-wal
 data/exports/*.csv
 data/exports/*.json
 data/models/*.pt
@@ -67,3 +70,7 @@ lerna-debug.log*
 # Local project audit report & screenshots (not for GitHub)
 audit/
 .claude/
+
+
+ml/data/
+
