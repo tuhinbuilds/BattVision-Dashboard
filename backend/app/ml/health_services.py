@@ -27,7 +27,7 @@ class StateOfHealthService:
                 "reference_capacity_ah": reference_capacity_ah,
                 "validated": False,
                 "note": (
-                    "No measured discharge capacity test available. Nominal "
+                    "UNAVAILABLE: no eligible measured discharge capacity test. Nominal "
                     f"{settings.battery.pack_nominal_capacity_ah:g} Ah is not a measured capacity result."
                 ),
             }
