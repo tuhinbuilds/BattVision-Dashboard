@@ -82,7 +82,7 @@ def _start_bridge(loop: asyncio.AbstractEventLoop, port: str) -> SerialBridge:
         on_packet=on_packet,
         on_bad_line=on_bad_line,
         on_port_state=state_store.link_monitor.set_port_open,
-        on_device_message=lambda message: state_store.capacity.on_device_message(message),
+        on_device_message=state_store.on_device_message,
         reconnect_s=settings.runtime.serial_reconnect_seconds,
         heartbeat_s=settings.runtime.serial_heartbeat_seconds,
     )
