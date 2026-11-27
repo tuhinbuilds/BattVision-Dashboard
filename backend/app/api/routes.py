@@ -22,6 +22,8 @@ from app.database.models import (
     TelemetryMinuteORM,
     TelemetryRecordORM,
 )
+from app.ml.dataset_replay import dataset_replay_status
+from app.ml.pack_history import completed_pack_tests, cycle_history
 from app.schemas.telemetry import (
     CapacityTestStartSchema,
     DataSourceType,
@@ -149,12 +151,16 @@ def get_hardware_config() -> Dict[str, Any]:
 def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
     total_records = db.query(func.count(TelemetryRecordORM.id)).scalar() or 0
     minute_rows = db.query(func.count(TelemetryMinuteORM.minute_ms)).scalar() or 0
-    latest_completed = (
-        db.query(CapacityTestRunORM)
-        .filter(CapacityTestRunORM.status == STATUS_COMPLETED)
-        .order_by(desc(CapacityTestRunORM.started_at))
-        .first()
+    pack_tests = completed_pack_tests(db)
+    latest_completed = pack_tests[-1] if pack_tests else None
+    ml = _pack_ml_status(db, pack_tests)
+    rul = state_store.rul_service.evaluate(
+        validated_ageing_records=len(pack_tests), model_deployed=bool(ml["deployed"]),
     )
+    if ml["rul_cycles"] is not None:
+        rul.update(available=True, status="ESTIMATED", remaining_cycles=ml["rul_cycles"], note=ml["note"])
+    else:
+        rul["note"] = ml["note"]
     completed_count = (
         db.query(func.count(CapacityTestRunORM.test_id))
         .filter(CapacityTestRunORM.status == STATUS_COMPLETED)
@@ -178,6 +184,7 @@ def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
         },
         "link": state_store.link_monitor.status(),
         "serial_bridge": state_store.bridge.health() if state_store.bridge else None,
+        "device_status": state_store.device_status,
         "time_sync": _time_sync_status(),
         "database": {
             "engine": "SQLite",
@@ -193,18 +200,11 @@ def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
         "soc": asdict(state_store.soc_service.snapshot()),
         "soh": state_store.soh_service.evaluate_from_capacity_test(
             measured_usable_capacity_ah=latest_completed.ah_integrated if latest_completed else None,
-            reference_capacity_ah=(
-                latest_completed.reference_capacity_ah
-                if latest_completed
-                else settings.battery.pack_nominal_capacity_ah
-            ),
+            reference_capacity_ah=settings.battery.pack_nominal_capacity_ah,
             validated=False,
         ),
-        "rul": state_store.rul_service.evaluate(
-            validated_ageing_records=completed_count,
-            model_deployed=False,
-        ),
-        "ml": state_store.ml_engine.get_status(),
+        "rul": rul,
+        "ml": ml,
         "capacity_test_running": state_store.capacity.running_id,
     }
 
@@ -486,6 +486,7 @@ def get_communication_status() -> Dict[str, Any]:
         "serial_bridge": state_store.bridge.health() if state_store.bridge else None,
         "link": state_store.link_monitor.status(),
         "bms": state_store.bms_adapter.get_status(),
+        "device_status": state_store.device_status,
         "websocket_clients": state_store.ws_hub.client_count,
         "freshness": state_store.ingestion.freshness_state(),
         "last_received_at": state_store.ingestion.last_received_iso,
@@ -645,9 +646,29 @@ async def stop_capacity_test(test_id: str) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------------- misc
+@router.get("/api/v1/ml/replay")
+def get_ml_replay() -> Dict[str, Any]:
+    return dataset_replay_status()
+
+
+@router.get("/api/v1/ml/replay/timeline")
+def get_ml_replay_timeline() -> Dict[str, Any]:
+    return dataset_replay_status(timeline=True)
+
+
 @router.get("/api/v1/ml/status")
-def get_ml_status() -> Dict[str, Any]:
-    return state_store.ml_engine.get_status()
+def get_ml_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
+    return _pack_ml_status(db)
+
+
+def _pack_ml_status(db: Session, pack_tests=None) -> Dict[str, Any]:
+    engine = state_store.ml_engine
+    if not engine.has_pack_models:
+        return engine.get_status()
+    if pack_tests is None:
+        pack_tests = completed_pack_tests(db)
+    rows = cycle_history(db, pack_tests) if len(pack_tests) >= 20 else []
+    return engine.get_status(rows)
 
 
 @router.get("/api/v1/logs")
