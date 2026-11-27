@@ -209,6 +209,16 @@ class CapacityTestRunORM(Base):
     curve_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # [[ah, v], ...] downsampled
 
 
+class CycleMeasurementORM(Base):
+    """Internal ML inputs retained after the raw telemetry expires."""
+    __tablename__ = "ml_cycle_measurements"
+
+    test_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ir: Mapped[float] = mapped_column(Float, nullable=False)
+    tavg: Mapped[float] = mapped_column(Float, nullable=False)
+    tmax: Mapped[float] = mapped_column(Float, nullable=False)
+
+
 class DatasetMetadataORM(Base):
     __tablename__ = "dataset_metadata"
 
