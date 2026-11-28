@@ -20,6 +20,8 @@ char gLoadId[kLoadIdMaxLen + 1] = "";
 
 bool gHeartbeatSeen = false;
 uint32_t gLastHeartbeatMs = 0;
+uint32_t gLoadOnSinceMs = 0;
+bool gStatusRequested = false;
 
 void driveLoadGate(bool on) {
   digitalWrite(kLoadMosfetPin, (on == kLoadGateActiveHigh) ? HIGH : LOW);
@@ -46,12 +48,12 @@ void printAck(const char* cmd, const char* id, bool ok, const char* reason) {
   }
 }
 
-void printForcedOff(const char* id, const char* reason) {
-  char buf[64 + kLoadIdMaxLen + 32];
+void printForcedOff(const char* id, const char* reason, bool cutoff) {
+  char buf[80 + kLoadIdMaxLen + 32];
   const int n = snprintf(buf, sizeof(buf),
                          "{\"type\":\"event\",\"event\":\"LOAD_FORCED_OFF\",\"id\":\"%s\","
-                         "\"reason\":\"%s\"}",
-                         id, reason);
+                         "\"reason\":\"%s\",\"cutoff\":%s}",
+                         id, reason, cutoff ? "true" : "false");
   if (n > 0 && n < (int)sizeof(buf)) Serial.println(buf);
 }
 
@@ -61,13 +63,20 @@ void switchOff() {
   driveLoadGate(false);
 }
 
-void forceOff(const char* reason) {
+void forceOff(safety::CutReason reason) {
   if (!gLoadOn) return;
   char id[kLoadIdMaxLen + 1];
   strncpy(id, gLoadId, sizeof(id));
   id[kLoadIdMaxLen] = '\0';
   switchOff();
-  printForcedOff(id, reason);
+  printForcedOff(id, safety::reasonName(reason), safety::isCutoff(reason));
+}
+
+// Would a failsafe cut the load right after switching it on? (T3 missing counts at once.)
+safety::CutReason refusalReason(uint32_t nowMs, safety::Inputs in) {
+  in.heartbeatLost = heartbeatLost(nowMs);
+  in.heatsinkMissingMs = in.heatsinkC.valid ? 0 : kLoadCutHeatsinkMissingMs;
+  return safety::evaluate(in);
 }
 
 bool isValidId(const char* id) {
@@ -89,7 +98,7 @@ char* trim(char* s) {
   return s;
 }
 
-void handleLine(char* raw, uint32_t nowMs, bool criticalActive) {
+void handleLine(char* raw, uint32_t nowMs, const safety::Inputs& in) {
   char* line = trim(raw);
   if (*line == '\0') return;
 
@@ -97,6 +106,11 @@ void handleLine(char* raw, uint32_t nowMs, bool criticalActive) {
     gHeartbeatSeen = true;
     gLastHeartbeatMs = nowMs;
     return;  // no ack: keeps the link quiet (every 2 s)
+  }
+
+  if (strcmp(line, "STATUS") == 0) {
+    gStatusRequested = true;  // main.cpp sends the status line
+    return;
   }
 
   if (strcmp(line, "LOAD OFF") == 0) {
@@ -111,14 +125,15 @@ void handleLine(char* raw, uint32_t nowMs, bool criticalActive) {
       printAck("LOAD_ON", nullptr, false, "MISSING_ID");
     } else if (!isValidId(id)) {
       printAck("LOAD_ON", nullptr, false, "INVALID_ID");  // never echo an unvalidated id
-    } else if (criticalActive) {
-      printAck("LOAD_ON", id, false, "CRITICAL_ALARM");
     } else if (heartbeatLost(nowMs)) {
       printAck("LOAD_ON", id, false, "NO_HEARTBEAT");
+    } else if (refusalReason(nowMs, in) != safety::CutReason::kNone) {
+      printAck("LOAD_ON", id, false, safety::reasonName(refusalReason(nowMs, in)));
     } else {
       strncpy(gLoadId, id, sizeof(gLoadId));
       gLoadId[kLoadIdMaxLen] = '\0';
       gLoadOn = true;
+      gLoadOnSinceMs = nowMs;
       driveLoadGate(true);
       printAck("LOAD_ON", gLoadId, true, nullptr);
     }
@@ -137,7 +152,7 @@ void begin() {
   switchOff();
 }
 
-void pollSerial(uint32_t nowMs, bool criticalActive) {
+void pollSerial(uint32_t nowMs, const safety::Inputs& in) {
   int budget = 128;  // bound the time spent per loop
   while (budget-- > 0 && Serial.available() > 0) {
     const int c = Serial.read();
@@ -147,7 +162,7 @@ void pollSerial(uint32_t nowMs, bool criticalActive) {
         printAck("UNKNOWN", nullptr, false, "LINE_TOO_LONG");
       } else if (gLineLen > 0) {
         gLine[gLineLen] = '\0';
-        handleLine(gLine, nowMs, criticalActive);
+        handleLine(gLine, nowMs, in);
       }
       gLineLen = 0;
       gLineOverflow = false;
@@ -161,16 +176,23 @@ void pollSerial(uint32_t nowMs, bool criticalActive) {
   }
 }
 
-void enforceSafety(uint32_t nowMs, bool criticalActive) {
+void enforceSafety(uint32_t nowMs, const safety::Inputs& in) {
   if (!gLoadOn) return;
-  if (criticalActive) {
-    forceOff("CRITICAL_ALARM");
-  } else if (heartbeatLost(nowMs)) {
-    forceOff("HEARTBEAT_TIMEOUT");
-  }
+  safety::Inputs now = in;
+  now.heartbeatLost = heartbeatLost(nowMs);
+  const safety::CutReason why = safety::evaluate(now);
+  if (why != safety::CutReason::kNone) forceOff(why);
 }
 
 bool loadOn() { return gLoadOn; }
+
+uint32_t loadOnSinceMs() { return gLoadOnSinceMs; }
+
+bool takeStatusRequest() {
+  const bool requested = gStatusRequested;
+  gStatusRequested = false;
+  return requested;
+}
 
 bool heartbeatLost(uint32_t nowMs) {
   return !gHeartbeatSeen || (uint32_t)(nowMs - gLastHeartbeatMs) >= kPiHeartbeatTimeoutMs;
