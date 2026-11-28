@@ -4,10 +4,15 @@
  *
  * Modules:
  *   sensors.cpp   INA226, ADS1115 (B1..B3 taps, ACS758), MPU6050, 4 x DS18B20, G1..G4
- *   daly_bms.cpp  DALY Smart BMS UART client (STUB, see TODOs)
+ *   daly_bms.cpp  DALY Smart BMS UART driver (protocol in lib/bv_core/daly_protocol)
  *   alarms.cpp    local informational alarms + WS2812B / buzzer
- *   commands.cpp  Pi commands (HB, LOAD ON <id>, LOAD OFF) and load MOSFET control
- *   packet.cpp    v1.1 JSON line serializer
+ *   commands.cpp  Pi commands (HB, LOAD ON <id>, LOAD OFF, STATUS) and the load MOSFET
+ *   packet.cpp    v1.1 JSON line serializer + status line
+ *   lib/bv_core   hardware-free logic, host-tested: DALY protocol, load failsafes
+ *                 (load_safety), sensor bring-up (bringup)
+ *
+ * Load failsafes (independent of the Pi, every loop): heartbeat lost, pack / DALY group below the
+ * cut-off, T3 >= limit or missing, critical alarm except under-voltage. See load_safety.h.
  *
  * Cycle rule (honest source): a telemetry frame is sent with source "SERIAL_HARDWARE" only when
  * at least one sensor value passed validation this cycle, or the DALY sent a valid frame since
@@ -20,6 +25,7 @@
  * (see include/board_config.h).
  */
 #include <Arduino.h>
+#include <driver/gpio.h>
 #include <esp_task_wdt.h>
 #include <esp_timer.h>
 #if __has_include(<esp_arduino_version.h>)
@@ -33,11 +39,23 @@
 #include "packet.h"
 #include "sensors.h"
 
+// The load MOSFET gate is driven OFF before anything else runs: this constructor runs before the
+// C++ static constructors (NeoPixel, OneWire, ...) and before setup(). Between reset and here the
+// gate is held OFF only by the external 10 kOhm pull-down (board_config.h), which must be fitted.
+static void __attribute__((constructor(101))) loadGateOffEarly() {
+  const gpio_num_t pin = static_cast<gpio_num_t>(bv_config::kLoadMosfetPin);
+  gpio_set_level(pin, bv_config::kLoadGateActiveHigh ? 0 : 1);
+  gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+}
+
 namespace {
 
 using namespace bv_config;
 
 uint32_t gSequence = 0;
+uint32_t gLastStatusMs = 0;
+uint32_t gLastHeatsinkValidMs = 0;
+sensor_io::Readings gLastReadings;
 uint32_t gLastCycleMs = 0;
 uint32_t gSkippedSinceLastFrame = 0;
 uint32_t gDroppedSinceLastFrame = 0;
@@ -75,6 +93,8 @@ void runTelemetryCycle(uint32_t nowMs) {
   gLastBmsFrameCount = bmsFrames;
 
   gAlarm = alarms::evaluate(readings);
+  gLastReadings = readings;
+  if (readings.temps[2].valid) gLastHeatsinkValidMs = nowMs;  // T3 = load heatsink
   gNoSensorData = readings.successfulReads == 0 && !bmsAnswered;
 
   if (gNoSensorData) {
@@ -105,16 +125,46 @@ void runTelemetryCycle(uint32_t nowMs) {
   gDroppedSinceLastFrame = 0;
 }
 
+void sendStatus(const char* event, uint32_t nowMs) {
+  gLastStatusMs = nowMs;
+  const size_t len = packet::serializeStatus(event, static_cast<uint64_t>(esp_timer_get_time() / 1000),
+                                             gFrameBuffer, sizeof(gFrameBuffer));
+  if (len == 0) return;  // never a truncated line
+  Serial.write(reinterpret_cast<const uint8_t*>(gFrameBuffer), len);
+  Serial.write('\n');
+}
+
+// Failsafe inputs from the latest 1 Hz readings and the live DALY snapshot (fresh fields only).
+safety::Inputs failsafeInputs(uint32_t nowMs) {
+  safety::Inputs in;
+  in.inaPackVoltage = gLastReadings.packVoltage;
+  daly::Snapshot bms;
+  daly::snapshot(bms, nowMs);
+  in.dalyPackVoltage = bms.packVoltage;
+  for (int g = 0; g < kSeriesCount; ++g) in.dalyGroups[g] = bms.cellVoltages[g];
+  in.heatsinkC = gLastReadings.temps[2];
+  if (control::loadOn() && !in.heatsinkC.valid) {
+    const uint32_t since = control::loadOnSinceMs();
+    const uint32_t ref = (int32_t)(gLastHeatsinkValidMs - since) > 0 ? gLastHeatsinkValidMs : since;
+    in.heatsinkMissingMs = nowMs - ref;
+  }
+  in.criticalAlarmExceptUnderVoltage = alarms::criticalExceptUnderVoltage(gAlarm);
+  return in;
+}
+
 }  // namespace
 
 void setup() {
-  control::begin();  // load MOSFET OFF before anything else
+  control::begin();  // load MOSFET OFF first (the early constructor already drove it low)
   alarms::begin();
   Serial.begin(kPiSerialBaud);
   watchdogBegin();
-  sensor_io::begin();
+  sensor_io::begin();  // I2C scan, INA226 calibration, DS18B20 roles
+  esp_task_wdt_reset();
+  sensor_io::calibrateAcs758Zero(millis());  // load is OFF here
   esp_task_wdt_reset();
   daly::begin();
+  sendStatus("BOOT", millis());
   gLastCycleMs = millis();
 }
 
@@ -122,8 +172,14 @@ void loop() {
   esp_task_wdt_reset();
   const uint32_t now = millis();
 
-  control::pollSerial(now, gAlarm.level == alarms::Level::kCritical);
+  const safety::Inputs failsafe = failsafeInputs(now);
+  control::pollSerial(now, failsafe);
   daly::poll(now);
+  if (control::takeStatusRequest()) {
+    sendStatus("REQUEST", now);
+  } else if ((uint32_t)(now - gLastStatusMs) >= kStatusIntervalMs) {
+    sendStatus("PERIODIC", now);
+  }
 
   // Wrap-safe 1 Hz scheduler (unsigned subtraction survives the millis() rollover).
   if ((uint32_t)(now - gLastCycleMs) >= kTelemetryIntervalMs) {
@@ -131,7 +187,8 @@ void loop() {
     runTelemetryCycle(now);
   }
 
-  control::enforceSafety(millis(), gAlarm.level == alarms::Level::kCritical);
+  const uint32_t later = millis();
+  control::enforceSafety(later, failsafeInputs(later));
   alarms::updateIndicators(gAlarm.level, gNoSensorData, millis());
   delay(1);  // yield
 }
