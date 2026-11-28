@@ -3,8 +3,8 @@
  * BattVision ESP32-S3 board and hardware configuration (PRD v4.0, Part D).
  *
  * Controller: PCBCupid Glyph ESP32-S3
- * Pack:       BV-PACK-4S2P, 4S2P LiFePO4, 8 x HX IFR32700 (3.2 V, 6 Ah)
- *             12.8 V nominal, 14.6 V full, 10.0 V cut-off, 12 Ah
+ * Pack:       BV-PACK-4S3P, 4S3P LiFePO4, 12 x HX IFR32700 (3.2 V, 6 Ah)
+ *             12.8 V nominal, 14.6 V full, 10.0 V cut-off, 18 Ah
  *
  * SINGLE SOURCE OF TRUTH: shared/hardware.json.
  * Every pin, address, ratio, threshold and timeout below MUST stay equal to the value in
@@ -22,6 +22,7 @@ namespace bv_config {
 // Identity / packet
 // ---------------------------------------------------------------------------------------------
 constexpr const char* kDeviceId = "BV-ESP32-01";
+constexpr const char* kFirmwareVersion = "1.2.0";
 constexpr const char* kSchemaVersion = "1.1";
 constexpr const char* kSourceHardware = "SERIAL_HARDWARE";
 
@@ -29,11 +30,12 @@ constexpr const char* kSourceHardware = "SERIAL_HARDWARE";
 // Pack (shared/hardware.json "pack")
 // ---------------------------------------------------------------------------------------------
 constexpr int kSeriesCount = 4;
-constexpr int kParallelCount = 2;
+constexpr int kParallelCount = 3;
 constexpr float kPackNominalVoltageV = 12.8f;
 constexpr float kPackFullVoltageV = 14.6f;
 constexpr float kPackCutoffVoltageV = 10.0f;
-constexpr float kPackCapacityAh = 12.0f;
+constexpr float kPackCapacityAh = kParallelCount * 6.0f;
+constexpr float kCellCutoffVoltageV = 2.5f;  // pack.cell.cutoff_voltage_v
 
 // =============================================================================================
 // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -78,9 +80,13 @@ constexpr uint16_t kI2cTimeoutMs = 50;
 // TODO(hardware): confirm the shunt actually fitted on the module (many breakout boards ship
 // with R100) and measure its real resistance; update this constant and shared/hardware.json.
 // ---------------------------------------------------------------------------------------------
-constexpr float kIna226ShuntOhms = 0.002f;           // TODO(calibration): confirm fitted shunt
+// ONE place for the shunt: lib/bv_core/ina226_calibration computes the range, the current LSB and
+// the calibration register from it (firmware.ina226 in shared/hardware.json).
+constexpr float kIna226ShuntOhms = 0.002f;           // HARDWARE: confirm fitted shunt (unverified)
 constexpr float kIna226ShuntFullScaleV = 0.08192f;   // INA226 datasheet
 constexpr float kIna226MaxExpectedCurrentA = 20.0f;  // calibration range; capped by shunt FS
+// Boot warns when the shunt cannot measure this much (the 8 A discharge warning threshold).
+constexpr float kIna226MinRequiredRangeA = 8.0f;
 // Sign convention: positive = discharge. TODO(hardware): confirm shunt orientation (IN+ must be
 // on the side current flows FROM during discharge); flip to -1.0f if charge reads positive.
 constexpr float kIna226CurrentSign = 1.0f;
@@ -106,6 +112,13 @@ constexpr float kAcs758SupplyV = 5.0f;              // TODO(hardware): confirm
 constexpr float kAcs758ZeroOffsetV = 2.5f;          // TODO(calibration): measure at 0 A
 constexpr float kAcs758SensitivityVPerA = 0.040f;   // TODO(calibration): measure
 constexpr float kAcs758CurrentSign = 1.0f;          // TODO(hardware): +1 if discharge reads +
+// Zero-current calibration at boot (load OFF). Accepted only when the INA226 sees less than
+// kAcs758ZeroCalMaxInaCurrentA, the mean is within kAcs758ZeroToleranceV of the nominal zero and
+// the samples spread less than kAcs758ZeroMaxSpreadV; otherwise the nominal zero is kept.
+constexpr int kAcs758ZeroCalSamples = 32;
+constexpr float kAcs758ZeroCalMaxInaCurrentA = 0.5f;
+constexpr float kAcs758ZeroToleranceV = 0.25f;
+constexpr float kAcs758ZeroMaxSpreadV = 0.05f;
 
 // ---------------------------------------------------------------------------------------------
 // DS18B20 probes on the 1-Wire bus. Packet keys TEMP-01..TEMP-04:
@@ -120,31 +133,41 @@ constexpr int kTempProbeCount = 4;
 constexpr const char* const kTempPacketKeys[kTempProbeCount] = {"TEMP-01", "TEMP-02", "TEMP-03",
                                                                  "TEMP-04"};
 constexpr bool kTempIsHeatsink[kTempProbeCount] = {false, false, true, false};
+// Mirrors firmware.ds18b20_roms (null there = all-zero here). The boot status line prints every
+// ROM found on the bus, so copy them from there.
 constexpr uint8_t kTempProbeRom[kTempProbeCount][8] = {
-    {0, 0, 0, 0, 0, 0, 0, 0},  // T1 TODO(hardware): pin ROM code
-    {0, 0, 0, 0, 0, 0, 0, 0},  // T2 TODO(hardware): pin ROM code
-    {0, 0, 0, 0, 0, 0, 0, 0},  // T3 TODO(hardware): pin ROM code
-    {0, 0, 0, 0, 0, 0, 0, 0},  // T4 TODO(hardware): pin ROM code
+    {0, 0, 0, 0, 0, 0, 0, 0},  // T1 HARDWARE: pin ROM code
+    {0, 0, 0, 0, 0, 0, 0, 0},  // T2 HARDWARE: pin ROM code
+    {0, 0, 0, 0, 0, 0, 0, 0},  // T3 HARDWARE: pin ROM code
+    {0, 0, 0, 0, 0, 0, 0, 0},  // T4 HARDWARE: pin ROM code
 };
+// Bring-up only: fill unpinned roles in 1-Wire discovery order. Set false once all four ROMs are
+// pinned, so a swapped or replaced probe shows as missing instead of taking another role.
+constexpr bool kTempAllowDiscoveryOrder = true;
 constexpr uint8_t kDs18b20ResolutionBits = 12;
 constexpr uint32_t kDs18b20ConversionMs = 750;   // 12-bit conversion time
 constexpr uint32_t kTempRediscoveryMs = 30000;   // only while no probe at all is assigned
 
 // ---------------------------------------------------------------------------------------------
-// DALY Smart BMS 4S (UART, Serial1). TODO(hardware): confirm baud (9600 typical) and the UART
-// logic level of the DALY port (use a level shifter if it is not 3.3 V).
+// DALY Smart BMS 4S (UART, Serial1), firmware.daly_uart. HARDWARE: confirm the baud (9600 is
+// the documented default) and the UART logic level of the DALY port (level shifter if not 3.3 V).
+// Field layouts and scaling: lib/bv_core/daly_protocol.cpp, table kFieldSpecs (unverified).
 // ---------------------------------------------------------------------------------------------
-constexpr uint32_t kDalyBaud = 9600;
-constexpr int kBmsNtcCount = 2;
-constexpr uint32_t kDalyRequestSlotMs = 150;  // one request per slot, 6 requests per round
-constexpr uint32_t kBmsStaleMs = 5000;        // timeouts.bms_link_lost_seconds
+constexpr uint32_t kDalyBaud = 9600;             // HARDWARE (unverified)
+constexpr uint8_t kDalyHostAddress = 0x40;       // request address (UART/RS485)
+constexpr uint8_t kDalyReplyAddress = 0x01;      // reply address
+constexpr int kBmsNtcCount = 2;                  // HARDWARE: NTCs the 4S unit reports (0x94)
+constexpr uint32_t kDalyRequestGapMs = 100;      // idle time between a reply and the next request
+constexpr uint32_t kDalyReplyTimeoutMs = 250;    // give up on a request after this (13 B = ~14 ms)
+constexpr uint32_t kDalyInterByteTimeoutMs = 20; // a gap inside a frame drops the partial frame
+constexpr uint32_t kBmsStaleMs = 5000;           // timeouts.bms_link_lost_seconds
 
 // ---------------------------------------------------------------------------------------------
 // Raspberry Pi link: USB-C serial (USB CDC), newline-delimited JSON. Baud is ignored by USB CDC
 // but kept for the alternative UART link.
 // ---------------------------------------------------------------------------------------------
 constexpr uint32_t kPiSerialBaud = 115200;
-constexpr uint32_t kPiHeartbeatTimeoutMs = 10000;  // timeouts.pi_link_lost_seconds
+constexpr uint32_t kPiHeartbeatTimeoutMs = 10000;  // firmware.load_failsafe.pi_link_lost_s
 constexpr int kCommandLineMax = 64;
 constexpr int kLoadIdMaxLen = 32;
 
@@ -156,6 +179,18 @@ constexpr float kChargerVoltageV = 14.6f; // CC-CV
 constexpr float kChargerCurrentA = 5.0f;
 constexpr bool kLoadGateActiveHigh = true;  // IRLZ44N low-side switch: HIGH = load ON
 constexpr bool kBuzzerActiveHigh = true;    // TODO(hardware): active (DC) buzzer assumed
+
+// ---------------------------------------------------------------------------------------------
+// Load failsafes (firmware.load_failsafe), enforced by the firmware alone, every loop:
+//   Pi heartbeat lost > kPiHeartbeatTimeoutMs, pack < kLoadCutPackVoltageV (INA226, else DALY),
+//   any DALY group < kLoadCutGroupVoltageV, T3 >= kLoadCutHeatsinkC, T3 missing for
+//   kLoadCutHeatsinkMissingMs while the load is on. See lib/bv_core/load_safety.
+// ---------------------------------------------------------------------------------------------
+constexpr float kLoadCutPackVoltageV = kSeriesCount * kCellCutoffVoltageV;  // 10.0 V
+constexpr float kLoadCutGroupVoltageV = kCellCutoffVoltageV;                // 2.5 V
+constexpr float kLoadCutHeatsinkC = 85.0f;               // = heatsink critical (inclusive)
+constexpr uint32_t kLoadCutHeatsinkMissingMs = 5000;
+constexpr bool kLoadCutOnHeatsinkProbeMissing = true;
 
 // ---------------------------------------------------------------------------------------------
 // Local alarm thresholds (shared/hardware.json "thresholds"). All comparisons are STRICT.
@@ -201,6 +236,8 @@ constexpr uint32_t kWatchdogTimeoutMs = 5000;
 // Stuck detection is applied only where a frozen raw value is implausible (see sensors.cpp).
 constexpr bool kStuckCheckAdsEnabled = true;
 constexpr bool kStuckCheckMpuEnabled = true;
+
+constexpr uint32_t kStatusIntervalMs = 60000;      // firmware.status_interval_s
 
 constexpr int kFrameBufferSize = 2048;
 
