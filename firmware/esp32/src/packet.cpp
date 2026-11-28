@@ -4,6 +4,7 @@
 #include <stdio.h>
 
 #include "board_config.h"
+#include "bringup.h"
 
 namespace packet {
 namespace {
@@ -102,11 +103,41 @@ void writeVector(Writer& w, const OptionalFloat* v, int decimals) {
   w.raw("}");
 }
 
+void optBoolArray(Writer& w, const OptionalBool* values, int count) {
+  w.raw("[");
+  for (int i = 0; i < count; ++i) {
+    if (i > 0) w.raw(",");
+    w.optBool(values[i]);
+  }
+  w.raw("]");
+}
+
 void writeBms(Writer& w, const daly::Snapshot& b) {
   w.raw("{\"cell_voltages\":");
   w.floatArray(b.cellVoltages, kSeriesCount, 3);
   w.raw(",\"soc\":");
   w.optFloat(b.soc, 1);
+  // Scaling of every DALY field: lib/bv_core/daly_protocol.cpp kFieldSpecs (unverified).
+  w.raw(",\"pack_voltage\":");
+  w.optFloat(b.packVoltage, 1);
+  w.raw(",\"current\":");
+  w.optFloat(b.current, 1);
+  w.raw(",\"remaining_capacity_ah\":");
+  w.optFloat(b.remainingAh, 3);
+  w.raw(",\"state\":");
+  if (b.chargeState.valid && daly::chargeStateName(b.chargeState.value) != nullptr) {
+    w.fmt("\"%s\"", daly::chargeStateName(b.chargeState.value));
+  } else {
+    w.raw("null");
+  }
+  w.raw(",\"balancing\":");
+  optBoolArray(w, b.balancing, kSeriesCount);
+  w.raw(",\"temp_max\":");
+  w.optFloat(b.maxTemp, 0);
+  w.raw(",\"temp_min\":");
+  w.optFloat(b.minTemp, 0);
+  w.raw(",\"fault_code\":");
+  w.optInt(b.faultCode);
   w.raw(",\"chg_mos\":");
   w.optBool(b.chargeMos);
   w.raw(",\"dsg_mos\":");
@@ -160,7 +191,85 @@ void writeErrorFlags(Writer& w, const Inputs& in) {
   flags.close();
 }
 
+void writeRom(Writer& w, const uint8_t rom[8]) {
+  char text[17];
+  bringup::formatRom(rom, text);
+  w.fmt("\"%s\"", text);
+}
+
 }  // namespace
+
+size_t serializeStatus(const char* event, uint64_t uptimeMs, char* buf, size_t capacity) {
+  const sensor_io::BootInfo& boot = sensor_io::bootInfo();
+  const daly::Stats bms = daly::stats();
+  Writer w(buf, capacity);
+  w.fmt("{\"type\":\"status\",\"event\":\"%s\",\"device_id\":\"%s\",\"firmware\":\"%s\","
+        "\"uptime_ms\":%llu",
+        event, kDeviceId, kFirmwareVersion, (unsigned long long)uptimeMs);
+
+  // I2C scan at boot
+  w.raw(",\"i2c\":{\"found\":");
+  StringList found(w);
+  for (int i = 0; i < boot.i2cCount && i < sensor_io::kMaxReportedI2c; ++i) {
+    found.addf("0x%02X", (unsigned)boot.i2cFound[i]);
+  }
+  found.close();
+  w.fmt(",\"count\":%d,\"INA226_0x%02X\":%s,\"ADS1115_0x%02X\":%s,\"MPU6050_0x%02X\":%s}",
+        boot.i2cCount, (unsigned)kIna226Address, boot.inaPresent ? "true" : "false",
+        (unsigned)kAds1115Address, boot.adsPresent ? "true" : "false", (unsigned)kMpu6050Address,
+        boot.mpuPresent ? "true" : "false");
+
+  // DS18B20: every ROM on the bus, and the role each one got
+  w.fmt(",\"ds18b20\":{\"count\":%d,\"found\":[", boot.probeCount);
+  for (int i = 0; i < boot.probeCount && i < sensor_io::kMaxReportedProbes; ++i) {
+    if (i > 0) w.raw(",");
+    writeRom(w, boot.probeFound[i]);
+  }
+  w.fmt("],\"allow_discovery_order\":%s,\"roles\":{", kTempAllowDiscoveryOrder ? "true" : "false");
+  for (int role = 0; role < kTempProbeCount; ++role) {
+    w.fmt("%s\"T%d\":{\"key\":\"%s\",\"rom\":", role == 0 ? "" : ",", role + 1, kTempPacketKeys[role]);
+    if (boot.roles.source[role] == bringup::RoleSource::kMissing) {
+      w.raw("null");
+    } else {
+      writeRom(w, boot.roles.rom[role]);
+    }
+    w.fmt(",\"source\":\"%s\",\"present\":%s}", bringup::roleSourceName(boot.roles.source[role]),
+          boot.roles.present[role] ? "true" : "false");
+  }
+  w.raw("}}");
+
+  // INA226 calibration from the one shunt value
+  const bringup::Ina226Calibration& ina = boot.ina;
+  w.fmt(",\"ina226\":{\"shunt_ohm\":%.4f,\"full_scale_a\":%.3f,\"range_a\":%.3f,"
+        "\"current_lsb_a\":%.7f,\"cal_register\":%u,\"warning\":",
+        (double)ina.shuntOhms, (double)ina.fullScaleA, (double)ina.rangeA, (double)ina.currentLsbA,
+        (unsigned)ina.calRegister);
+  if (!ina.valid) {
+    w.raw("\"INVALID_SHUNT\"}");
+  } else if (ina.belowRequired) {
+    w.fmt("\"SHUNT_RANGE_BELOW_%.0fA\"}", (double)kIna226MinRequiredRangeA);
+  } else {
+    w.raw("null}");
+  }
+
+  // ACS758 zero calibration (load off at boot)
+  const bringup::AcsZeroResult& acs = boot.acsZero;
+  w.fmt(",\"acs758_zero\":{\"status\":\"%s\",\"zero_v\":%.4f,\"mean_v\":%.4f,\"spread_v\":%.4f,"
+        "\"samples\":%d,\"ina226_current_a\":",
+        bringup::zeroStatusName(acs.status), (double)acs.zeroV, (double)acs.meanV, (double)acs.spreadV,
+        acs.samples);
+  w.optFloat(acs.inaCurrentA, 3);
+  w.raw("}");
+
+  // DALY link counters
+  w.fmt(",\"daly\":{\"baud\":%lu,\"valid_frames\":%lu,\"checksum_errors\":%lu,\"header_errors\":%lu,"
+        "\"dropped_partials\":%lu,\"timeouts\":%lu,\"unexpected\":%lu,\"scaling_verified\":false}",
+        (unsigned long)kDalyBaud, (unsigned long)bms.validFrames, (unsigned long)bms.checksumErrors,
+        (unsigned long)bms.headerErrors, (unsigned long)bms.droppedPartials, (unsigned long)bms.timeouts,
+        (unsigned long)bms.unexpected);
+  w.raw(",\"gpio_provisional\":true}");
+  return w.ok() ? w.len() : 0;
+}
 
 size_t serialize(const Inputs& in, char* buf, size_t capacity) {
   if (in.sensors == nullptr || in.bms == nullptr || in.alarm == nullptr) return 0;
@@ -180,7 +289,7 @@ size_t serialize(const Inputs& in, char* buf, size_t capacity) {
   if (s.packVoltage.valid && s.packCurrent.valid) power.set(s.packVoltage.value * s.packCurrent.value);
   w.raw(",\"power\":");
   w.optFloat(power, 2);
-  w.raw(",\"state_of_charge\":null");  // the Pi computes SoC (coulomb counting + OCV)
+  w.raw(",\"state_of_charge\":null");  // the Pi computes SoC (coulomb counting)
 
   w.raw(",\"temperatures\":{");
   for (int t = 0; t < kTempProbeCount; ++t) {
