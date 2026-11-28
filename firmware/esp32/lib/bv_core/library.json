@@ -1,0 +1,10 @@
+{
+  "name": "bv_core",
+  "version": "1.2.0",
+  "description": "BattVision firmware logic without Arduino dependencies: DALY UART protocol, load failsafes, sensor bring-up. Host-tested with `pio test -e native`.",
+  "frameworks": "*",
+  "platforms": "*",
+  "build": {
+    "flags": ["-Wall", "-Wextra", "-I../../include"]
+  }
+}
