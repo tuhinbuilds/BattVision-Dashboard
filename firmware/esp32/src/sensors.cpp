@@ -84,6 +84,9 @@ DeviceState gMpuState;
 StuckDetector gAdsStuck[4];
 StuckDetector gMpuStuck;
 
+BootInfo gBoot;
+float gAcsZeroV = kAcs758ZeroOffsetV;  // replaced by the boot calibration when it is accepted
+
 DeviceAddress gProbeAddr[kTempProbeCount];
 bool gProbeAssigned[kTempProbeCount] = {false, false, false, false};
 bool gAnyProbeAssigned = false;
@@ -119,11 +122,12 @@ bool ensureReady(DeviceState& s, uint8_t address, uint32_t nowMs, bool (*init)()
 // ------------------------------------------------------------------------------ INA226
 bool initIna() {
   if (!gIna.begin()) return false;
-  // Calibration range is capped by the shunt full scale (see board_config.h warning).
-  float maxCurrentA = kIna226MaxExpectedCurrentA;
-  const float shuntLimitA = 0.98f * kIna226ShuntFullScaleV / kIna226ShuntOhms;
-  if (maxCurrentA > shuntLimitA) maxCurrentA = shuntLimitA;
-  if (gIna.setMaxCurrentShunt(maxCurrentA, kIna226ShuntOhms) != 0) return false;
+  // ONE place for the shunt: bringup::ina226Calibration derives the range from kIna226ShuntOhms
+  // (capped by the shunt full scale; see the board_config.h warning).
+  const bringup::Ina226Calibration cal = bringup::ina226Calibration();
+  gBoot.ina = cal;
+  if (!cal.valid) return false;
+  if (gIna.setMaxCurrentShunt(cal.rangeA, kIna226ShuntOhms) != 0) return false;
   gIna.setAverage(INA226_16_SAMPLES);
   return true;
 }
@@ -217,7 +221,7 @@ void readAds(Readings& r, uint32_t nowMs) {
   // A3: ACS758-50B output through the x2/3 divider.
   if (ok[3]) {
     const float sensorV = adcV[3] * kAcs758DividerRatio;
-    const float i = kAcs758CurrentSign * (sensorV - kAcs758ZeroOffsetV) / kAcs758SensitivityVPerA;
+    const float i = kAcs758CurrentSign * (sensorV - gAcsZeroV) / kAcs758SensitivityVPerA;
     if (inRange(i, kPackCurrentMinA, kPackCurrentMaxA)) {
       r.currentAcs758.set(i);
       ++r.successfulReads;
@@ -295,54 +299,33 @@ void readMpu(Readings& r, uint32_t nowMs) {
 }
 
 // ------------------------------------------------------------------------------ DS18B20
-bool romIsZero(const uint8_t* rom) {
-  for (int i = 0; i < 8; ++i) {
-    if (rom[i] != 0) return false;
-  }
-  return true;
-}
-
-bool romIsPinned(const uint8_t* rom) {
-  for (int role = 0; role < kTempProbeCount; ++role) {
-    if (!romIsZero(kTempProbeRom[role]) && memcmp(rom, kTempProbeRom[role], 8) == 0) return true;
-  }
-  return false;
-}
-
-// Pinned ROMs (board_config.h) take their role; the remaining roles are filled in 1-Wire
-// discovery order. TODO(hardware): pin all four ROM codes so roles cannot swap.
+// Roles by ROM id (board_config.h kTempProbeRom, all-zero = unpinned); unpinned roles take the
+// remaining probes in 1-Wire discovery order only while kTempAllowDiscoveryOrder (bring-up).
+// The mapping logic is bringup::assignRoles (host-tested).
 void discoverProbes(uint32_t nowMs) {
   gLastDiscoveryMs = nowMs;
   gDallas.begin();
   gDallas.setResolution(kDs18b20ResolutionBits);
   gDallas.setWaitForConversion(false);  // non-blocking: read the result on the next cycle
 
-  for (int role = 0; role < kTempProbeCount; ++role) {
-    gProbeAssigned[role] = false;
-    if (!romIsZero(kTempProbeRom[role])) {
-      memcpy(gProbeAddr[role], kTempProbeRom[role], 8);
-      gProbeAssigned[role] = true;
-    }
-  }
-
   const uint8_t count = gDallas.getDeviceCount();
-  uint8_t index = 0;
-  for (int role = 0; role < kTempProbeCount; ++role) {
-    if (gProbeAssigned[role]) continue;
-    while (index < count) {
-      DeviceAddress addr;
-      const bool found = gDallas.getAddress(addr, index++);
-      if (found && !romIsPinned(addr)) {
-        memcpy(gProbeAddr[role], addr, 8);
-        gProbeAssigned[role] = true;
-        break;
-      }
-    }
+  uint8_t found[kMaxReportedProbes][8] = {};
+  int n = 0;
+  for (uint8_t i = 0; i < count && n < kMaxReportedProbes; ++i) {
+    DeviceAddress addr;
+    if (gDallas.getAddress(addr, i)) memcpy(found[n++], addr, 8);
   }
+  gBoot.probeCount = count;
+  memcpy(gBoot.probeFound, found, sizeof(found));
 
+  gBoot.roles = bringup::assignRoles(kTempProbeRom, found, n, kTempAllowDiscoveryOrder);
   gAnyProbeAssigned = false;
   for (int role = 0; role < kTempProbeCount; ++role) {
-    if (gProbeAssigned[role]) gAnyProbeAssigned = true;
+    gProbeAssigned[role] = gBoot.roles.source[role] != bringup::RoleSource::kMissing;
+    if (gProbeAssigned[role]) {
+      memcpy(gProbeAddr[role], gBoot.roles.rom[role], 8);
+      gAnyProbeAssigned = true;
+    }
   }
   gConversionPending = false;
 }
@@ -394,18 +377,52 @@ void readTemps(Readings& r, uint32_t nowMs) {
 
 }  // namespace
 
+// Every 7-bit address that ACKs (0x08..0x77), for the boot status line.
+void scanI2c() {
+  gBoot.i2cCount = 0;
+  for (uint8_t address = 0x08; address <= 0x77; ++address) {
+    if (!i2cPresent(address)) continue;
+    if (gBoot.i2cCount < kMaxReportedI2c) gBoot.i2cFound[gBoot.i2cCount] = address;
+    ++gBoot.i2cCount;
+  }
+  gBoot.inaPresent = i2cPresent(kIna226Address);
+  gBoot.adsPresent = i2cPresent(kAds1115Address);
+  gBoot.mpuPresent = i2cPresent(kMpu6050Address);
+}
+
 void begin() {
   Wire.begin(kI2cSdaPin, kI2cSclPin);
   Wire.setClock(kI2cClockHz);
   Wire.setTimeOut(kI2cTimeoutMs);
+  scanI2c();
 
   const uint32_t now = millis();
+  gBoot.ina = bringup::ina226Calibration();  // reported even if the INA226 does not answer
   ensureReady(gInaState, kIna226Address, now, initIna);
   ensureReady(gAdsState, kAds1115Address, now, initAds);
   ensureReady(gMpuState, kMpu6050Address, now, initMpu);
 
   discoverProbes(now);
   requestConversion(now);
+}
+
+void calibrateAcs758Zero(uint32_t nowMs) {
+  OptionalFloat inaCurrent;
+  if (ensureReady(gInaState, kIna226Address, nowMs, initIna)) {
+    inaCurrent.set(gIna.getCurrent() * kIna226CurrentSign);
+  }
+  float samples[kAcs758ZeroCalSamples];
+  int n = 0;
+  if (ensureReady(gAdsState, kAds1115Address, nowMs, initAds)) {
+    for (int k = 0; k < kAcs758ZeroCalSamples; ++k) {
+      int16_t raw = 0;
+      if (!adsReadChannel(3, raw)) break;
+      if (raw >= 32767 || raw <= -32768) continue;  // clipped: not a usable sample
+      samples[n++] = gAds.computeVolts(raw) * kAcs758DividerRatio;
+    }
+  }
+  gBoot.acsZero = bringup::acs758Zero(samples, n, inaCurrent);
+  gAcsZeroV = gBoot.acsZero.zeroV;  // nominal unless the calibration was accepted
 }
 
 void read(Readings& out, uint32_t nowMs) {
@@ -418,5 +435,7 @@ void read(Readings& out, uint32_t nowMs) {
 }
 
 const char* faultName(uint8_t bit) { return bit < FAULT_COUNT ? kFaultNames[bit] : nullptr; }
+
+const BootInfo& bootInfo() { return gBoot; }
 
 }  // namespace sensor_io

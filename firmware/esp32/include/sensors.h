@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "board_config.h"
+#include "bringup.h"
 #include "telemetry_packet.h"
 
 namespace sensor_io {
@@ -57,9 +58,26 @@ struct Readings {
   void setFault(FaultBit bit) { faults |= (1UL << bit); }
 };
 
-void begin();
+// What the sensors looked like at boot, for the status line (packet.cpp serializeStatus).
+constexpr int kMaxReportedI2c = 16;
+constexpr int kMaxReportedProbes = 8;
+struct BootInfo {
+  uint8_t i2cFound[kMaxReportedI2c] = {};
+  int i2cCount = 0;                       // devices that answered (may exceed the list)
+  bool inaPresent = false, adsPresent = false, mpuPresent = false;
+  bringup::Ina226Calibration ina;
+  bringup::AcsZeroResult acsZero;
+  uint8_t probeFound[kMaxReportedProbes][8] = {};
+  int probeCount = 0;                     // DS18B20 found on the bus (may exceed the list)
+  bringup::RoleAssignment roles;
+};
+
+void begin();  // I2C scan, sensor init, DS18B20 discovery and role mapping
+// ACS758 zero-current calibration. Call once at boot, with the load OFF (control::begin()).
+void calibrateAcs758Zero(uint32_t nowMs);
 // Reads every sensor once (blocking for ~50 ms of I2C/1-Wire traffic). Call at 1 Hz.
 void read(Readings& out, uint32_t nowMs);
 const char* faultName(uint8_t bit);
+const BootInfo& bootInfo();
 
 }  // namespace sensor_io
