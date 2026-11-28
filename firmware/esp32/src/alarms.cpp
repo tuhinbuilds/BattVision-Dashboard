@@ -113,6 +113,12 @@ Result evaluate(const sensor_io::Readings& r) {
   return out;
 }
 
+bool criticalExceptUnderVoltage(const Result& r) {
+  uint32_t underVoltage = 0;
+  for (int g = 0; g < kSeriesCount; ++g) underVoltage |= (1UL << (ALARM_G1_UNDER_VOLTAGE + g));
+  return (r.criticalMask & ~underVoltage) != 0;
+}
+
 void updateIndicators(Level level, bool noSensorData, uint32_t nowMs) {
   uint32_t color = 0;
   bool buzz = false;
