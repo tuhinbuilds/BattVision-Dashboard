@@ -13,7 +13,7 @@ import { fmt, isValidNumber } from '../lib/format';
 import type { CapacityTestRecord } from '../services/capacityTest';
 import { ProvenanceGlyph } from '../ui/ProvenanceGlyph';
 import { RollingNumber } from '../ui/RollingNumber';
-import { EOL_SOH_PCT } from './model';
+import { EOL_SOH_PCT, rulErrorText, sohErrorText } from './model';
 import type { HealthSummary } from './summary';
 
 const SIZE = 400;
@@ -47,7 +47,8 @@ interface Props {
 
 export const LifeRing = memo(function LifeRing({ summary, tests }: Props) {
   const uid = useId().replace(/:/g, '');
-  const { soh, rul, basis, eol } = summary;
+  const { soh, rul, basis, eol, errors } = summary;
+  const sohError = basis === 'MODEL' || basis === 'REPLAY' ? sohErrorText(errors.soh) : null;
   const v = soh.value;
   const has = isValidNumber(v);
   const fillTo = has ? angleOf(v) : START;
@@ -65,11 +66,23 @@ export const LifeRing = memo(function LifeRing({ summary, tests }: Props) {
         ? 'Simulated capacity test'
         : 'Measured by capacity test'
       : basis === 'MODEL'
-      ? 'Estimated by the model'
+      ? `Estimated by the model${sohError ? ` · ${sohError}` : ''}`
+      : basis === 'REPLAY'
+      ? `Predicted SoH · ${soh.source}${sohError ? ` · ${sohError}` : ''}`
       : soh.source;
+  // Inside the dial only short words fit (its inner circle is ~70 % of the ring's width); the
+  // error figures and reasons go in the notes right under it, so nothing runs over the arc.
+  const centreBasis =
+    basis === 'TEST' ? basisText : basis === 'MODEL' ? 'Estimated by the model' : basis === 'REPLAY' ? 'Predicted SoH · simulated replay' : null;
+  const rulValid = isValidNumber(rul.value);
+  const notes: string[] = [];
+  if (sohError) notes.push(`SoH ${sohError}`);
+  if (!centreBasis) notes.push(`SoH: ${soh.source}`);
+  notes.push(rulValid ? `RUL ${rulErrorText(errors.rul)}` : `RUL: ${rul.source}`);
   const when = summary.test ? new Date(summary.test.endedAt ?? summary.test.startedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : null;
 
   return (
+    <>
     <figure className="o-ring" data-basis={basis} data-p={soh.provenance} data-eol={below || undefined}>
       <svg viewBox={`0 0 ${SIZE} ${SIZE}`} role="img" aria-label={has ? `State of health ${v.toFixed(1)} percent, ${basisText}` : `State of health unavailable: ${basisText}`}>
         <defs>
@@ -154,22 +167,24 @@ export const LifeRing = memo(function LifeRing({ summary, tests }: Props) {
           {has ? <RollingNumber text={v.toFixed(1)} /> : '—'}
           {has && <small>%</small>}
         </span>
-        <span className="o-ring__basis">{basisText}{when ? ` · ${when}` : ''}</span>
+        {centreBasis && <span className="o-ring__basis">{centreBasis}{when ? ` · ${when}` : ''}</span>}
         <span className="o-ring__rule" aria-hidden="true" />
         <span className="o-ring__rul">
           <ProvenanceGlyph provenance={rul.provenance} source={rul.source} />
           <span>RUL</span>
-          <b data-missing={!isValidNumber(rul.value) || undefined}>{isValidNumber(rul.value) ? Math.round(rul.value).toLocaleString() : '—'}</b>
+          <b data-missing={!rulValid || undefined}>{rulValid ? Math.round(rul.value as number).toLocaleString() : '—'}</b>
           <em>
-            {isValidNumber(rul.value)
-              ? eol && isValidNumber(eol.rulLo) && isValidNumber(eol.rulHi)
-                ? `cycles · ${Math.round(eol.rulLo).toLocaleString()}–${Math.round(eol.rulHi).toLocaleString()}`
-                : 'cycles to 80 %'
-              : rul.source}
+            {rulValid && eol && isValidNumber(eol.rulLo) && isValidNumber(eol.rulHi)
+              ? `cycles · ${Math.round(eol.rulLo).toLocaleString()}–${Math.round(eol.rulHi).toLocaleString()}`
+              : basis === 'REPLAY' ? 'predicted cycles' : 'cycles to 80\u00a0%'}
           </em>
         </span>
-        {below && <span className="o-ring__warn">Below the 80 % end-of-life line ({fmt(v, '%', 1)})</span>}
       </figcaption>
     </figure>
+    <ul className="o-ring__notes">
+      {below && <li className="o-ring__warn">Below the 80&nbsp;% end-of-life line ({fmt(v, '%', 1)})</li>}
+      {notes.map((n) => <li key={n}>{n}</li>)}
+    </ul>
+    </>
   );
 });

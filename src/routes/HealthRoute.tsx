@@ -6,6 +6,8 @@
 import { AnimatePresence } from 'motion/react';
 import { useMemo } from 'react';
 import referenceRaw from '../data/reference_ageing.json';
+import { useDatasetReplay } from '../health/DatasetReplay';
+import { DatasetReplayHealth } from '../health/DatasetReplayHealth';
 import { LifeLine } from '../health/LifeLine';
 import { LifeRing } from '../health/LifeRing';
 import { parseReference } from '../health/model';
@@ -23,6 +25,13 @@ import { PrintHeader, printReport } from '../ui/PrintHeader';
 const REFERENCE = parseReference(referenceRaw);
 
 export default function HealthRoute() {
+  const replay = useDatasetReplay();
+  return replay
+    ? <DatasetReplayHealth key={`${replay.source}-${replay.card?.version}`} replay={replay} />
+    : <LiveHealthRoute />;
+}
+
+function LiveHealthRoute() {
   const mode = useMetaStore((s) => s.mode);
   const reachable = useMetaStore((s) => !!s.backendHealth?.reachable);
   const summary = useHealthSummary();
