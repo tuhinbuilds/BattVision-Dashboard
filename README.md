@@ -1,17 +1,17 @@
 # BattVision
 
-Offline monitoring, health tracking and capacity testing for the **BV-PACK-4S2P** LiFePO4 bench pack (PRD v4.0):
-- the pack is 8 × HX IFR32700 cells in 4S2P: 12.8 V nominal, 14.6 V full, 10.0 V cut-off, 12 Ah, 153.6 Wh;
+Offline monitoring, health tracking and capacity testing for the **BV-PACK-4S3P** LiFePO4 bench pack (PRD v4.0):
+- the pack is 12 × HX IFR32700 cells in 4S3P: 12.8 V nominal, 14.6 V full, 10.0 V cut-off, 18 Ah, 230.4 Wh;
 - an ESP32-S3 reads the sensors and the DALY BMS and streams JSON over USB to a Raspberry Pi 4;
 - the Pi stores everything in SQLite and serves this dashboard over its own Wi-Fi hotspot, with no internet.
 
-Every value on screen says where it came from: **measured**, **estimated** (SoC), **simulated** (DEMO mode, hatched) or **unavailable** ("--"). HARDWARE mode never falls back to simulated data.
+Every value on screen says where it came from: **measured**, **estimated** (SoC and model outputs), **simulated** (DEMO mode, hatched) or **unavailable** ("--"). HARDWARE mode never falls back to simulated data.
 
 ## The hardware
 
 | Subsystem | Specification |
 |---|---|
-| Pack | `BV-PACK-4S2P`, 4S2P LiFePO4, 3.2 V / 6 Ah cells |
+| Pack | `BV-PACK-4S3P`, 4S3P LiFePO4, 3.2 V / 6 Ah cells |
 | BMS | DALY Smart BMS LiFePO4 4S 12 V 60 A over UART to the ESP32. It is the **only protection authority**; the dashboard monitors and alerts |
 | Controller | PCBCupid Glyph ESP32-S3 (`firmware/esp32/`, PlatformIO) |
 | Sensors | INA226 `0x40` (pack V and I, primary) · ADS1115 `0x48` (series taps B1–B3, ACS758-50B cross-check) · 4 × DS18B20 (T1, T2 cells · T3 load heatsink · T4 ambient) · MPU6050 `0x68` (vibration) |
@@ -34,7 +34,7 @@ Both pass the same `shared/alert_rule_cases.json`.
 |---|---|
 | **Overview** `/` | The pack in 3D (or 2D on weak devices), the four headline values, health and alert summary |
 | **Live** `/live` | Synchronised scope lanes (V, I, P, SoC) plus four group voltages with imbalance, T1–T4 with their own limits, INA226 vs ACS758, vibration and sensor status |
-| **Health** `/health` | State of health ring and the SoH-vs-cycles line with an end-of-life projection. Run a capacity test, see its V–Ah curve, wear indicators (load-step resistance, sag, imbalance trend) and the model card |
+| **Health** `/health` | State of health ring and the SoH-vs-cycles line with a dataset reference curve and RUL estimates when measured cycle history is available. Run a capacity test, see its V–Ah curve, wear indicators (load-step resistance, sag, imbalance trend) and the model card |
 | **History** `/history` | 1 h / 24 h / 7 d / 30 d / custom range. Stacked lanes with min–max bands, brush to zoom, charge and discharge sessions, CSV export with provenance, printable report |
 | **Alerts** `/alerts` | What is wrong now, then the alert timeline (acknowledge, cleared history), then the 12 rules with their live state |
 | **System** `/system` | The signal path ESP32 → USB → Pi → dashboard with every hop's health, Pi metrics, demo controls (scenarios, profiles, time acceleration) and settings |
@@ -44,7 +44,7 @@ Ways to move around:
 - `K` toggles kiosk mode, which can cycle the pages every 20 s.
 - It works from a 390 px phone to a 2560 px screen, with keyboard and screen reader, and in reduced-motion mode.
 
-**DEMO** mode runs a seeded 4S2P simulator in the browser, with seven fault scenarios: overheating cell, disconnected probe, imbalance, hot heatsink, BMS link lost, Pi link lost.
+**DEMO** mode runs a seeded 4S3P simulator in the browser, with seven fault scenarios: overheating cell, disconnected probe, imbalance, hot heatsink, BMS link lost, Pi link lost.
 
 **HARDWARE** mode shows only what the backend sends.
 
@@ -96,7 +96,7 @@ npm run typecheck && npm test && npm run build
 cd backend && .venv/bin/python -m pytest -q
 ```
 
-`npm test` runs 169 Vitest tests. pytest runs 79 tests, each on a temporary SQLite file.
+`npm test` runs 174 Vitest tests. pytest runs 90 tests, each on a temporary SQLite file; the ML tests fail (not skip) when the pinned ML runtime or the models are missing.
 
 ## Deploy
 
@@ -106,18 +106,67 @@ cd backend && .venv/bin/python -m pytest -q
 | **Vercel** (online demo link) | Static build via `vercel.json`, DEMO mode only | §2 |
 | **Docker** (x86 or cloud demo host) | Non-root image with a HEALTHCHECK; mount a volume on `/app/data` | §4 |
 
+## Machine learning (SoH / RUL)
+
+`ml/` trains two Random Forest models on the Severson 2019 LFP dataset: 124 lab cells, of which 25 are held out.
+
+| Target | Held-out MAE | Cross-validated MAE | Shown as |
+|---|---|---|---|
+| SoH | ≈1.2 pp | ≈1.2 pp | ESTIMATED, with its MAE |
+| RUL | ≈156 cycles | ≈104 cycles | **indicative**, with both errors |
+
+The full evaluation and its limits are in `ml/REPORT.md`.
+
+The backend loads the models and the shared code (`ml/predict.py`, `ml/battvision_ml/`) through two settings:
+- `BV_MODELS_DIR`, the model files;
+- `BV_ML_DIR`, the code (default `ml/`).
+
+The pinned runtime is in `backend/requirements.txt`. On the real pack the models need **20 completed full-start capacity tests** before they predict; until then pack SoH and RUL read "unavailable".
+
+**Train** (laptop; needs the raw `.mat` files in `ml/data/raw/`). Retraining also rewrites `src/data/reference_ageing.json`:
+
+```bash
+python3.11 -m venv ml/venv
+```
+
+```bash
+ml/venv/bin/python -m pip install -r ml/requirements-lock.txt
+```
+
+```bash
+ml/venv/bin/python ml/train.py
+```
+
+**Check the models load:**
+
+```bash
+cd backend && BV_MODELS_DIR=../ml/models .venv/bin/python -m tools.ml_smoke_test
+```
+
+**Deploy to the Pi:** `deploy/build_bundle.sh` ships the code, models and wheels. `setup_pi.sh` installs them, runs the smoke test and checks the service reports `DEPLOYED`.
+
+**Replay demo:** shows a held-out lab cell through the models, labelled SIMULATED. It is off by default.
+
+| Where | On | Off |
+|---|---|---|
+| Laptop | From the repository root, start the backend with `BV_DEMO_REPLAY=1 BV_MODELS_DIR="$PWD/ml/models"` (an absolute path: a relative one is resolved from the backend's directory) | Start it without `BV_DEMO_REPLAY` |
+| Pi | `sudo ./battvision/setup_pi.sh --demo-replay` | `sudo ./battvision/setup_pi.sh --no-demo-replay` |
+
+Steps: `docs/deployment/DEPLOYMENT_GUIDE.md` (Severson dataset replay).
+
 ## Documentation
 
 - `docs/architecture/SYSTEM_ARCHITECTURE.md`: data flow, dashboard layers, status, safety boundaries.
 - `docs/api/API_AND_TELEMETRY_SPEC.md`: packets v1.0 / v1.1, REST and WebSocket, alert rules, SQLite schema v5, security.
 - `docs/integration/HARDWARE_AND_DEPLOYMENT_GUIDE.md`: fake and real ESP32, serial bridge, command protocol, clock, environment variables, the bench checklist.
 - `docs/deployment/DEPLOYMENT_GUIDE.md`: Pi (offline bundle, service, hotspot), Vercel, laptop, Docker.
+- `docs/VIVA_DEMO.md`: start commands, the 10-minute demo order, the ML numbers, fallback plan and morning checklist.
 
 ## Not verified on real hardware yet
 
-The firmware has not been compiled or flashed. These items are still provisional or open:
-- the GPIO map is provisional (`gpio_provisional` in `shared/hardware.json`);
-- the DALY UART client is a stub;
-- the INA226 shunt value, the thresholds and the T3 heatsink limits need the real datasheets.
+The firmware compiles cleanly (`cd firmware/esp32 && pio run`) and its hardware-free logic passes host tests (`pio test -e native`): DALY UART protocol, load failsafes and sensor bring-up. It has not run on the real board yet. Still provisional or open:
+- the GPIO map (`gpio_provisional` in `shared/hardware.json`);
+- the DALY field layouts and scaling, all marked unverified against the official DALY document;
+- the INA226 shunt value, the DS18B20 ROM ids, the ACS758 parameters, the thresholds and the T3 heatsink limits.
 
-The bench checklist is in `docs/integration/HARDWARE_AND_DEPLOYMENT_GUIDE.md` §7.
+Every hardware-dependent value is listed in `shared/hardware.json` (`firmware` block). `python3 firmware/esp32/tools/check_config.py` checks that `board_config.h` matches it. First power-on, step by step: `docs/integration/BENCH_BRINGUP.md`.
