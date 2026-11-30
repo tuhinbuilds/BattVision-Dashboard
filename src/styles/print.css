@@ -45,5 +45,7 @@
   /* canvas charts and inline-coloured swatches were drawn for a dark page: invert, keep hues */
   .o-scope canvas, .o-legend i, .o-btn--trace i { filter: invert(1) hue-rotate(180deg); }
   .o-sess__row, .o-tests__row { break-inside: avoid; }
+  /* the dimmed "not yet" legend entry falls below AA on white: keep it at full ink, muted colour */
+  .o-life__legend li[data-off] { opacity: 1; color: var(--fg-2); }
   a[href]::after { content: none; }
 }
