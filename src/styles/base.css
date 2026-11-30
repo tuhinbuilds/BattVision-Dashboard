@@ -89,4 +89,24 @@ svg { display: block; }
   .o-chip, .o-tl__row, .o-tests__row, .o-sess__row, .o-demo__item, .o-check__box, .o-bay__close, .o-toast__close, .o-kiosk-exit { min-height: 44px; }
   .o-bay__close, .o-toast__close { min-width: 44px; }
   .o-pill { min-height: 44px; }
+  .o-rail__cmd, .o-life__running { min-height: 44px; }
+  .o-replay-seek input { min-height: 44px; }
+  /* Small glyphs keep their size and get an invisible 44 px hit area around them. */
+  .o-prov, .o-rail__mark { position: relative; }
+  .o-prov::before, .o-rail__mark::before {
+    content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; transform: translate(-50%, -50%);
+  }
+}
+/* A tap focuses a tooltip host without :focus-visible, so on touch the tip opens on focus. */
+@media (hover: none) {
+  [data-tip]:focus::after {
+    content: attr(data-tip);
+    position: absolute; z-index: 40; top: calc(100% + 8px); left: 50%; transform: translateX(-50%);
+    width: max-content; max-width: min(280px, calc(100vw - 32px)); white-space: normal;
+    padding: 7px 10px; border-radius: var(--r-1);
+    background: var(--ink-2); border: 1px solid var(--line-strong); box-shadow: var(--shadow-float);
+    font-family: var(--font-mono); font-size: var(--text-12); letter-spacing: 0; line-height: 1.4; color: var(--fg-0);
+    pointer-events: none;
+  }
+  .o-prov[data-tip]:focus::after { left: 0; transform: none; }
 }

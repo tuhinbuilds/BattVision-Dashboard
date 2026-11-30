@@ -40,7 +40,7 @@
 .o-lane__value[data-missing] { color: var(--fg-2); }
 .o-lane__value[data-sign="dsg"] { color: var(--olivine); }
 .o-lane__value[data-sign="chg"] { color: var(--ion); }
-.o-lane__meta { font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); min-height: 1.3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.o-lane__meta { font-family: var(--font-mono); font-size: var(--text-12); line-height: 1.35; color: var(--fg-2); min-height: 1.35em; overflow-wrap: anywhere; }
 .o-lane .o-scope { min-width: 0; }
 
 /* ---- panel grid ---- */

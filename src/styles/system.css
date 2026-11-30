@@ -57,7 +57,7 @@
 .o-node[data-state="sim"] .o-node__led { background: var(--fg-1); }
 /* text over the hatch: fg-2 drops below AA on the stripes, so it moves up one step */
 .o-node[data-state="sim"] .o-node__age, .o-node[data-state="sim"] .o-node__status { color: var(--fg-1); }
-.o-node[data-state="off"] { border-style: dashed; border-color: var(--line); background: transparent; box-shadow: none; }
+.o-node[data-state="off"] { border-style: dashed; border-color: var(--line); background: var(--ink-1); box-shadow: none; }
 .o-node[data-state="off"] .o-node__title { color: var(--fg-1); }
 .o-node[data-state="off"] .o-node__status { color: var(--fg-2); }
 .o-node[data-state="off"] .o-node__metric, .o-node[data-state="off"] .o-node__age { display: none; }

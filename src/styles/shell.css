@@ -40,7 +40,7 @@
 
 .o-pill {
   display: inline-flex; align-items: center; gap: 8px;
-  height: 28px; padding: 0 12px;
+  height: 28px; padding: 0 12px; white-space: nowrap;
   border: 1px solid var(--line-strong); border-radius: var(--r-pill);
   font-family: var(--font-mono); font-size: var(--text-12); letter-spacing: var(--track-label);
   color: var(--fg-0); background: var(--ink-1);
@@ -53,6 +53,8 @@
 .o-pill[data-prov="UNAVAILABLE"] i { background: transparent; border: 1.5px dashed var(--fg-2); box-shadow: none; }
 
 .o-rail__leds { display: flex; gap: var(--s-4); margin-left: auto; list-style: none; }
+.o-rail .o-rail__leds--link { align-items: center; justify-content: center; gap: 6px; min-width: 44px; min-height: 44px; padding: 0 6px; border-radius: var(--r-2); }
+.o-rail__leds--link:active { background: var(--ink-2); }
 .o-led {
   position: relative; display: flex; align-items: center; gap: 7px;
   font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2);
@@ -96,7 +98,8 @@
   padding: var(--s-6) var(--gutter) calc(var(--dock-h) + 56px);
   min-height: 100%;
 }
-.o-app[data-kiosk] .o-page { padding-bottom: var(--s-10); max-width: none; }
+/* room to scroll clear of the fixed "Leave kiosk" bar: its 16 px offset + 44 px height + a gap */
+.o-app[data-kiosk] .o-page { padding-bottom: calc(var(--s-4) + 44px + var(--s-6)); max-width: none; }
 .o-page__loading { min-height: 60vh; }
 
 /* ---- dock ---- */
@@ -152,7 +155,11 @@
   width: min(360px, calc(100vw - 32px));
   display: flex; flex-direction: column; gap: var(--s-2);
   pointer-events: none;
+  /* a burst of alerts on a short screen (or at 150 % zoom) scrolls inside the stack
+     instead of running off the bottom edge */
+  max-height: calc(100dvh - var(--rail-h) - 24px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none;
 }
+.o-toasts > * { flex: none; }
 .o-toast {
   pointer-events: auto;
   display: flex; gap: var(--s-3); align-items: flex-start;
@@ -292,8 +299,13 @@
   .o-dock__item { flex-direction: column; gap: 2px; padding: 6px 2px; min-height: 52px; justify-content: center; font-size: 12px; letter-spacing: 0; }
   .o-dock__slab::after { left: 30%; right: 30%; }
   .o-dock__badge { position: absolute !important; top: 3px; right: 6px; min-width: 16px; height: 16px; line-height: 16px; }
-  .o-toasts { top: auto; bottom: calc(var(--dock-h) + 28px); right: 16px; left: 16px; width: auto; }
+  .o-toasts { top: auto; bottom: calc(var(--dock-h) + 28px); right: 16px; left: 16px; width: auto; max-height: calc(100dvh - var(--rail-h) - var(--dock-h) - 52px); }
   .o-palette__scrim { padding-top: 8vh; }
   .o-palette__item { flex-direction: column; gap: 2px; }
   .o-palette__hint { text-align: left; white-space: normal; }
+}
+@media (max-width: 400px) {
+  /* a 360 px phone: the mode pill, the LED link and the palette button only just fit */
+  .o-rail { gap: var(--s-2); }
+  .o-pill { padding: 0 8px; gap: 6px; }
 }
