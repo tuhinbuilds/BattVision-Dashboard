@@ -13,3 +13,9 @@ data/telemetry/*.db
 data/telemetry/*.db-shm
 data/telemetry/*.db-wal
 deploy/out
+# ML: raw dataset (~7.7 GB), its venv and training outputs are not needed in the image
+ml/data
+ml/venv
+ml/figures
+ml/*.ipynb
+audit

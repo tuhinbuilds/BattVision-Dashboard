@@ -30,7 +30,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     BV_HOST=0.0.0.0 \
     BV_PORT=8000 \
-    PORT=8000
+    PORT=8000 \
+    BV_ML_DIR=/app/ml \
+    BV_MODELS_DIR=/app/ml/models
 
 COPY backend/requirements.txt ./backend/
 RUN pip install --no-cache-dir -r backend/requirements.txt
@@ -38,9 +40,17 @@ RUN pip install --no-cache-dir -r backend/requirements.txt
 COPY shared ./shared
 COPY backend/app ./backend/app
 COPY backend/tools ./backend/tools
+# ML: the shared feature / prediction code and the trained models, read-only in the image
+# (BV_MODELS_DIR points here, not into the /app/data volume, so models always match the code).
+COPY ml/predict.py ./ml/predict.py
+COPY ml/battvision_ml ./ml/battvision_ml
+COPY ml/models/battvision_soh.joblib ml/models/battvision_rul.joblib ml/models/model_card.json \
+     ml/models/reference_ageing.json ml/models/dataset_replay.json ./ml/models/
 COPY --from=frontend-builder /build/dist ./dist
+# Fail the build if the runtime cannot load both models and predict once.
+RUN cd backend && python -m tools.ml_smoke_test
 
-# Non-root: only data/ (SQLite, exports, models) is writable. Mount a volume on /app/data,
+# Non-root: only data/ (SQLite, exports) is writable. Mount a volume on /app/data,
 # or every database row is lost with the container.
 RUN useradd --system --uid 10001 --user-group --home-dir /app --shell /usr/sbin/nologin battvision \
  && mkdir -p data/telemetry data/models data/exports data/experiments \
