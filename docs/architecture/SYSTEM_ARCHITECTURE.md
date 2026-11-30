@@ -5,7 +5,7 @@ Hardware baseline: PRD v4.0. All hardware facts and alert thresholds below are d
 ## 1. End-to-End Offline Data Flow
 
 ```text
-BV-PACK-4S2P LiFePO4 (8 x HX IFR32700 · 4S2P · 12.8 V / 12 Ah / 153.6 Wh · 14.6 V full · 10.0 V cut-off)
+BV-PACK-4S3P LiFePO4 (12 x HX IFR32700 · 4S3P · 12.8 V / 18 Ah / 230.4 Wh · 14.6 V full · 10.0 V cut-off)
   │  protected by the DALY Smart BMS LiFePO4 4S 12 V 60 A (only protection authority)
   ↓
 SENSORS
@@ -29,7 +29,7 @@ Raspberry Pi 4 Model B (4 GB) · Python FastAPI Edge Backend (backend/app/, `pyt
   ├─ Link Monitor & DALY BMS adapter (app/services/link_monitor.py, app/hardware/bms_adapter.py)
   ├─ Local SQLite Database (data/telemetry/battvision.db · WAL mode · schema v5)
   │    └─ Retention job: raw 1 Hz rows kept 30 days, per-minute aggregates kept forever (app/services/history.py)
-  ├─ Offline Edge ML Inference Runtime (app/ml/inference_engine.py - MODEL_NOT_DEPLOYED until a model card + artifact are in data/models)
+  ├─ Offline ML inference (app/ml/inference_engine.py + shared ml/predict.py via BV_ML_DIR; models in BV_MODELS_DIR; scikit-learn pinned in backend/requirements.txt)
   ├─ Local REST API + WebSocket Hub (/api/v1/* & /ws/telemetry; rule results pushed every 2 s)
   └─ Static host for the built dashboard (dist/, SPA fallback) on the same port
   ↓  Wi-Fi hotspot of the Pi (10.42.0.1 / battvision.local), no internet
@@ -77,25 +77,29 @@ The Pi bundle is built with `VITE_DEFAULT_MODE=HARDWARE`, so a phone opening the
 
 | Component | Status | Notes |
 |---|---|---|
-| React + TS dashboard, six pages | **Implemented** | Checked at 390, 768, 1024, 1440 and 2560 px; keyboard and screen-reader pass; print stylesheet; 169 Vitest tests |
-| Python FastAPI backend + WebSocket hub | **Implemented** | API 1.1.0; 79 pytest tests, each on a temporary SQLite file |
+| React + TS dashboard, six pages | **Implemented** | Checked at 360–2560 px, 125 % and 150 % zoom and print (`npm run qa:layout` checks 360, 768 and 1440 px); keyboard and screen-reader pass; 174 Vitest tests |
+| Python FastAPI backend + WebSocket hub | **Implemented** | API 1.1.0; 90 pytest tests, each on a temporary SQLite file |
 | Shared hardware configuration and alert rules | **Implemented** | `shared/hardware.json`, `shared/alert_rule_cases.json` (checked by both test suites) |
 | SQLite persistence (schema v5) | **Implemented** | WAL; older databases migrated in place; raw rows 30 days, minute aggregates forever |
 | ESP32 → Pi serial bridge | **Implemented** | `app/hardware/serial_bridge.py`, enabled by `BV_SERIAL_PORT`; heartbeat, load commands, link monitoring |
 | Fake serial ESP32 / simulated HTTP sender | **Implemented** | `backend/tools/` |
 | History aggregation, cycle detection, load-step resistance | **Implemented** | `/api/v1/history/aggregate`, `/api/v1/cycles`, `/api/v1/health/load-steps` |
 | Backend-run capacity tests | **Implemented** | Ah / Wh integrated from measured current; cut-off and abort rules in the backend; V-vs-Ah curve stored |
-| Coulomb-counting SoC | **Implemented (uncalibrated)** | 12 Ah reference; starts from the DALY's SoC (or the packet's), resets to 100 % at 14.6 V with tapered current; labelled ESTIMATED |
+| Coulomb-counting SoC | **Implemented (uncalibrated)** | 18 Ah reference; starts from the DALY's SoC (or the packet's), resets to 100 % at 14.6 V with tapered current; labelled ESTIMATED |
 | Offline Pi install | **Implemented, not run on a Pi yet** | `deploy/build_bundle.sh` (laptop) and `deploy/setup_pi.sh` (Pi): no internet, non-root service, verified start; hotspot via `deploy/setup_hotspot.sh` |
-| ESP32-S3 firmware | **Written, not compiled or bench verified** | Packet v1.1, command protocol, local alarms and load cut, task watchdog; GPIO map provisional |
-| DALY Smart BMS data | **Backend ready, firmware client stub** | Adapter reports `NOT_CONFIGURED` / `CONNECTED` / `LOST` from the packet v1.1 `bms` block |
-| Edge ML SoH / RUL model | **Not deployed** | Health shows the illustrative reference curve, labelled so, until a model card and artifact are installed |
+| ESP32-S3 firmware | **Compiles cleanly (`pio run`), host-tested logic, not bench verified** | Packet v1.1, command protocol, local alarms and load cut, task watchdog; GPIO map provisional |
+| DALY Smart BMS data | **Implemented, scaling unverified** (0x90–0x98 in `lib/bv_core/daly_protocol`, host-tested) | Adapter reports `NOT_CONFIGURED` / `CONNECTED` / `LOST` from the packet v1.1 `bms` block |
+| Edge ML SoH / RUL model | **Implemented, not validated on the pack** | Random Forest models trained on Severson 2019 (`ml/REPORT.md`). Shipped in the Pi bundle and the Docker image, and smoke-tested at install. Pack estimates need 20 full-start hardware capacity tests. SoH is shown with its held-out MAE; RUL is shown as indicative with held-out and cross-validated MAE. The dataset replay demo is off by default. |
 
 ## 5. Safety & Electrical Engineering Boundaries
 
 - The **DALY Smart BMS LiFePO4 4S 12 V 60 A** is the only protection authority. The dashboard thresholds are monitoring alerts and must sit inside the DALY trip settings.
 - BattVision software never issues charge commands, never alters BMS protection settings, and never bypasses hardware interlocks. The only actuator it drives is the load-bank MOSFET (GPIO7), and only for a capacity test: the backend sends `LOAD ON <id>` at the start and `LOAD OFF` on every stop.
-- The load cut does not depend on the Pi: the firmware switches the load off by itself on a local critical alarm or when the Pi's `HB` heartbeat has been missing for 10 s, and reports `LOAD_FORCED_OFF`. The backend aborts the test on any critical alert except under-voltage, on a lost link, or on a backend restart. This is an additional measure, not battery protection.
+- The load cut does not depend on the Pi. The firmware switches the load off by itself and reports `LOAD_FORCED_OFF` (`firmware/esp32/lib/bv_core/load_safety`) when:
+  - the Pi's `HB` heartbeat is missing for 10 s;
+  - the pack is below 10.0 V, or a DALY group is below 2.5 V (cut-off: the test COMPLETES);
+  - T3 ≥ 85 °C, or T3 is missing for 5 s while loaded;
+  - any local critical alarm fires except under-voltage. The backend aborts the test on any critical alert except under-voltage, on a lost link, or on a backend restart. This is an additional measure, not battery protection.
 - 60 A is the BMS rating, not the operating current. Normal load-bank current is about 5.1 A and the charger delivers 5 A; the pack is fused at 15 A.
 - Never connect pack voltage (up to `14.6 V`) or a series tap directly to an ADS1115 or ESP32-S3 input. The taps B1-B3 go through the dividers listed in `ads1115_channels` (÷2, ÷3, ÷4).
 - The ACS758-50B is a cross-check for the INA226; its ±50 A span is the sensor range, not a current the system is meant to carry.
