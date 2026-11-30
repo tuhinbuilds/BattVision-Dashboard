@@ -14,10 +14,15 @@ interface Pos {
   y: number;
 }
 
+/** Narrowest box that still gives each of the seven cards about 150 px in one row. */
+export const SIGNAL_ROW_MIN_WIDTH = 1100;
+
 const ORDER: NodeId[] = ['sensors', 'esp32', 'usb', 'pi', 'db', 'model', 'dashboard'];
 
 function layout(width: number): { vertical: boolean; height: number; card: number; pos: Record<NodeId, Pos>; bypass: (a: Pos, b: Pos) => string } {
-  if (width >= 760) {
+  // One row needs about 150 px per card for the titles and status lines to read in full;
+  // below that the two-column layout is used (at 1024 px the row gave 115 px cards).
+  if (width >= SIGNAL_ROW_MIN_WIDTH) {
     const card = Math.min(150, (width - 24) / 7 - 14);
     const left = card / 2 + 4;
     const step = (width - card - 8) / 6;

@@ -91,8 +91,8 @@ export function useCapacityWatcher(): void {
         title: now.status === 'COMPLETED' ? 'Capacity test complete' : 'Capacity test stopped',
         body:
           now.status === 'COMPLETED' && now.sohPct !== null
-            ? `${now.ahIntegrated.toFixed(2)} Ah · SoH ${now.sohPct.toFixed(1)} %`
-            : `${now.ahIntegrated.toFixed(2)} Ah · ${now.stopReason ?? ''}`,
+            ? `${now.ahIntegrated.toFixed(2)}\u00a0Ah · SoH ${now.sohPct.toFixed(1)}\u00a0%`
+            : `${now.ahIntegrated.toFixed(2)}\u00a0Ah · ${now.stopReason ?? ''}`,
         source: `${now.testId}${sim ? ' · simulated' : ''}`,
         sticky: false,
       });
