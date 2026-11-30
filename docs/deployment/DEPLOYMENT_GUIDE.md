@@ -259,6 +259,73 @@ docker run -p 8000:8000 -v battvision-data:/app/data battvision
 - [ ] On the Pi, `setup_pi.sh` ends with "BattVision is running as 'battvision'".
 - [ ] After a reboot, `systemctl is-active battvision-backend.service` says `active`, and the hotspot is up.
 - [ ] A phone on the hotspot opens `http://10.42.0.1:8000` and sees the Overview with MEASURED values once the ESP32 is connected.
-- [ ] `GET /api/v1/config` returns `shared/hardware.json` (pack `BV-PACK-4S2P`).
+- [ ] `GET /api/v1/config` returns `shared/hardware.json` (pack `BV-PACK-4S3P`).
 - [ ] `GET /api/v1/status` shows `link.esp32_link = CONNECTED` with `frames_per_s` near 1.
 - [ ] System → Signal path shows every hop green. Unplugging the USB cable turns the ESP32 hop red and raises the Pi-link alert within 5 s.
+
+## Severson dataset replay for the viva
+
+Replay is off by default. When it is on:
+- the dashboard shows a **SIMULATED** banner;
+- the Health page compares predicted and actual SoH and RUL for a held-out Severson cell;
+- the replay starts after the first 20 valid observations.
+
+**Playback:**
+- The Health page loops at 20× by default, which takes about 77 s for the bundled cell. At 1×, each cycle takes 2 s.
+- Controls: Pause, 1× / 5× / 20×, the jump slider, Restart. They are local to each browser.
+
+**What the numbers are:**
+- Actual SoH uses the same trailing capacity median as training.
+- Actual RUL is the official cycle life minus the displayed cycle.
+- Every RUL is labelled *indicative* with its held-out MAE (≈156 cycles) and cross-validated MAE (≈104 cycles). SoH shows its held-out MAE (≈1.2 pp). All figures come from `ml/models/model_card.json`.
+- Replay uses a read-only endpoint and leaves live telemetry, capacity tests and model status alone.
+
+### Laptop
+
+From the repository root:
+
+```bash
+python3.11 -m venv backend/.venv
+backend/.venv/bin/python -m pip install -r backend/requirements.txt
+npm run build
+BV_DEMO_REPLAY=1 BV_MODELS_DIR="$PWD/ml/models" backend/.venv/bin/python -m uvicorn --app-dir backend app.main:app --host 127.0.0.1 --port 8000
+```
+
+`backend/requirements.txt` includes the pinned ML runtime (numpy, pandas, scikit-learn, scipy, joblib). Then open [Health on the laptop](http://127.0.0.1:8000/health). Restart without `BV_DEMO_REPLAY=1` to turn replay off.
+
+Check the models load before a demo:
+
+```bash
+cd backend && BV_MODELS_DIR=../ml/models .venv/bin/python -m tools.ml_smoke_test
+```
+
+### Raspberry Pi
+
+`deploy/build_bundle.sh` ships everything the Pi needs:
+- the ML runtime wheels;
+- the shared ML code (`ml/predict.py`, `ml/battvision_ml/`);
+- the five model files from one training run (`battvision_soh.joblib`, `battvision_rul.joblib`, `model_card.json`, `reference_ageing.json`, `dataset_replay.json`).
+
+`setup_pi.sh` then:
+1. installs the models into `/opt/battvision/data/models` (`BV_MODELS_DIR`), owned by `battvision`;
+2. installs the ML code into `/opt/battvision/ml` (`BV_ML_DIR`);
+3. runs `tools/ml_smoke_test` as the service user, and stops if both models cannot be loaded and used for one prediction;
+4. after start-up, checks that the service reports `DEPLOYED`.
+
+**Turn replay on** while installing or upgrading:
+
+```bash
+sudo ./battvision/setup_pi.sh --demo-replay
+```
+
+This writes the drop-in `/etc/systemd/system/battvision-backend.service.d/dataset-replay.conf` (`BV_DEMO_REPLAY=1`).
+
+**Turn it off:**
+
+```bash
+sudo ./battvision/setup_pi.sh --no-demo-replay
+```
+
+Without either flag, the current setting is kept. To turn it off by hand instead, delete the drop-in, then run `sudo systemctl daemon-reload && sudo systemctl restart battvision-backend`.
+
+**New models:** after retraining, rebuild the bundle and re-run `setup_pi.sh`. All five model files are replaced as one set.

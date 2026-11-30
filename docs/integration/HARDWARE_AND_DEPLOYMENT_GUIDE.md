@@ -1,6 +1,6 @@
 # BattVision hardware integration and testing guide
 
-Hardware baseline: PRD v4.0 (`BV-PACK-4S2P`, DALY Smart BMS LiFePO4 4S 12 V 60 A, PCBCupid Glyph ESP32-S3, Raspberry Pi 4 Model B 4 GB). Every value quoted here is defined in `shared/hardware.json`, the single source of truth for the backend and the dashboard; `GET /api/v1/config` returns that file as the running backend loaded it.
+Hardware baseline: PRD v4.0 (`BV-PACK-4S3P`, DALY Smart BMS LiFePO4 4S 12 V 60 A, PCBCupid Glyph ESP32-S3, Raspberry Pi 4 Model B 4 GB). Every value quoted here is defined in `shared/hardware.json`, the single source of truth for the backend and the dashboard; `GET /api/v1/config` returns that file as the running backend loaded it.
 
 Data path on the bench: `ESP32-S3 -> USB serial (newline-delimited JSON, 115200 baud) -> serial bridge in the backend -> ingest pipeline -> SQLite + WebSocket -> dashboard`. `POST /api/v1/telemetry/ingest` exists only for the simulated HTTP sender; packets with source `SERIAL_HARDWARE` are refused there (403) and reach the backend only through the serial bridge.
 
@@ -40,7 +40,7 @@ Terminal 2:
 ```bash
 backend/.venv/bin/python backend/tools/simulated_esp32_sender.py --interval 1.0
 ```
-The sender posts packet v1.0 (source `SIMULATION`) to `POST /api/v1/telemetry/ingest`. It simulates a load-bank discharge of the 4S2P pack: pack voltage about 12.0-14.6 V, about +5.1 A (`I = V / 2.5 Ω + 0.3 A`, positive = discharge), 4 series-group voltages in `cell_voltages` that sum to the pack voltage, cell probes `TEMP-01` / `TEMP-02` near 27-32 °C, heatsink probe `TEMP-03` at 50-60 °C, ambient `TEMP-04` near 26 °C.
+The sender posts packet v1.0 (source `SIMULATION`) to `POST /api/v1/telemetry/ingest`. It simulates a load-bank discharge of the 4S3P pack: pack voltage about 12.0-14.6 V, about +5.1 A (`I = V / 2.5 Ω + 0.3 A`, positive = discharge), 4 series-group voltages in `cell_voltages` that sum to the pack voltage, cell probes `TEMP-01` / `TEMP-02` near 27-32 °C, heatsink probe `TEMP-03` at 50-60 °C, ambient `TEMP-04` near 26 °C.
 To test missing probe handling (`TEMP-03 = null`), add `--drop-temp3`. Ingest is accepted only from `127.0.0.1` / `::1`; to run the sender on another machine, start the backend with `BV_ALLOW_LAN_INGEST=1` and pass `--url http://<pi-ip>:8000/api/v1/telemetry/ingest`.
 
 ### Terminal 3 - Dashboard (or open `http://127.0.0.1:8000` after `npm run build`)
@@ -58,7 +58,7 @@ With the backend stopped, HARDWARE shows "--" everywhere with the reason; it nev
 cd backend
 .venv/bin/python -m pytest -q
 ```
-79 tests (including the 21 shared alert-rule cases in `shared/alert_rule_cases.json`, which the frontend's `npm test` checks too). Each test uses its own temporary SQLite file; the real `data/telemetry/battvision.db` is never opened. The serial bridge tests use a pty, so no hardware is needed.
+90 tests (including the 21 shared alert-rule cases in `shared/alert_rule_cases.json`, which the frontend's `npm test` checks too). Each test uses its own temporary SQLite file; the real `data/telemetry/battvision.db` is never opened. The serial bridge tests use a pty, so no hardware is needed.
 
 ## 3. Connecting the ESP32 to the Raspberry Pi
 
@@ -109,11 +109,25 @@ One ASCII command per line (`firmware/esp32/src/commands.cpp`):
 | Command | Firmware reply |
 |---|---|
 | `HB` | none (heartbeat, sent every 2 s) |
-| `LOAD ON <id>` | `{"type":"ack","cmd":"LOAD_ON","id":"<id>","ok":true}`, or `"ok":false` with `reason` `MISSING_ID`, `INVALID_ID`, `CRITICAL_ALARM` or `NO_HEARTBEAT` |
+| `LOAD ON <id>` | `{"type":"ack","cmd":"LOAD_ON","id":"<id>","ok":true}`, or `"ok":false` with `reason` `MISSING_ID`, `INVALID_ID`, `NO_HEARTBEAT`, or the name of any failsafe that would cut the load at once (`CRITICAL_ALARM`, `HEATSINK_CRITICAL`, `HEATSINK_PROBE_MISSING`, `GROUP_CUTOFF`, `PACK_CUTOFF`) |
 | `LOAD OFF` | `{"type":"ack","cmd":"LOAD_OFF","ok":true}` |
+| `STATUS` | the status line `{"type":"status","event":"REQUEST",...}` (also sent at boot and every 60 s) |
 | anything else | `{"type":"ack","cmd":"UNKNOWN","ok":false,"reason":"UNKNOWN_COMMAND"}` (or `LINE_TOO_LONG` above 64 characters) |
 
-`<id>` is the capacity-test ID: 1-32 characters from `A-Z a-z 0-9 . _ : -`. When the load is on and a local critical alarm fires or the heartbeat is missing for 10 s, the firmware switches the load off and prints `{"type":"event","event":"LOAD_FORCED_OFF","id":"<id>","reason":"CRITICAL_ALARM" | "HEARTBEAT_TIMEOUT"}`; the backend then aborts the running capacity test.
+`<id>` is the capacity-test ID: 1-32 characters from `A-Z a-z 0-9 . _ : -`.
+
+While the load is on, the firmware checks its failsafes every loop, independent of the Pi. Limits are in `firmware.load_failsafe` in `shared/hardware.json`:
+
+| Reason | Trips when | Backend outcome |
+|---|---|---|
+| `HEATSINK_CRITICAL` | T3 ≥ 85 °C | ABORTED |
+| `CRITICAL_ALARM` | a local critical alarm other than under-voltage | ABORTED |
+| `HEARTBEAT_TIMEOUT` | no `HB` for 10 s | ABORTED |
+| `HEATSINK_PROBE_MISSING` | T3 missing for 5 s | ABORTED |
+| `GROUP_CUTOFF` | a DALY group < 2.5 V | **COMPLETED** |
+| `PACK_CUTOFF` | pack < 10.0 V (INA226, else DALY) | **COMPLETED** |
+
+On a trip, the firmware switches the load off and prints `{"type":"event","event":"LOAD_FORCED_OFF","id":"<id>","reason":"…","cutoff":true|false}`. `cutoff` is true for `GROUP_CUTOFF` and `PACK_CUTOFF`.
 
 ### 3.5 Clock (no RTC on the Pi)
 The Raspberry Pi 4 has no real-time clock and, on its own hotspot, no internet time, so after a reboot its clock can be far off. The ESP32 has no clock either: firmware packets carry `uptime_ms` and no `timestamp`.
@@ -138,6 +152,9 @@ The backend reads these from the process environment, then `<repo>/.env`, then `
 | `BV_ALLOW_LAN_INGEST` | `0` | `1` accepts `POST /api/v1/telemetry/ingest` from LAN hosts, not only `127.0.0.1` / `::1` |
 | `BV_RAW_RETENTION_DAYS` | `30` (minimum 1) | Days of raw 1 Hz telemetry kept; per-minute aggregates are kept forever |
 | `BV_MAINTENANCE_INTERVAL_S` | `60` (minimum 5) | Interval of the aggregation / retention job |
+| `BV_ML_DIR` | `<repo>/ml` (Pi: `/opt/battvision/ml`) | Shared ML feature / prediction code (`predict.py`, `battvision_ml/`); a clear `UNAVAILABLE` note names it when missing |
+| `BV_DEMO_REPLAY` | unset (off) | `1` turns on the Severson dataset replay on Health, labelled SIMULATED (Pi: `setup_pi.sh --demo-replay`) |
+| `BV_SKIP_ML` | unset | Tests only: `1` lets the ML tests skip when the ML runtime or models are absent; otherwise they fail |
 | `VITE_API_BASE_URL` | unset: same origin when served by the backend, `http://127.0.0.1:8000` on the Vite ports | Dashboard build-time backend URL; leave unset for the Pi build |
 | `VITE_DEFAULT_MODE` | unset (DEMO) | Mode on a visitor's first open; `deploy/build_bundle.sh` builds the Pi bundle with `HARDWARE`. A mode the visitor picks is remembered and wins |
 
@@ -151,7 +168,7 @@ The backend reads `shared/hardware.json` at start-up from the installation root 
 
 | Item | Value |
 |---|---|
-| Pack | `BV-PACK-4S2P`, 8 × HX IFR32700 LiFePO4 (3.2 V, 6 Ah), 12.8 V nominal, 14.6 V full, 10.0 V cut-off, 12 Ah, 153.6 Wh |
+| Pack | `BV-PACK-4S3P`, 12 × HX IFR32700 LiFePO4 (3.2 V, 6 Ah), 12.8 V nominal, 14.6 V full, 10.0 V cut-off, 18 Ah, 230.4 Wh |
 | BMS | DALY Smart BMS LiFePO4 4S 12 V 60 A, UART to the ESP32 (GPIO15 TX / GPIO16 RX), only protection authority |
 | Controller | PCBCupid Glyph ESP32-S3; I2C SDA GPIO4 / SCL GPIO5, 1-Wire GPIO6, load MOSFET gate GPIO7 (provisional map) |
 | Edge computer | Raspberry Pi 4 Model B (4 GB), ESP32 link over USB-C serial (USB CDC), newline-delimited JSON packet v1.1, 115200 baud, 1 Hz |
@@ -179,13 +196,15 @@ Link and sensor rules: `BMS_LINK` (no DALY data for 5 s), `PI_LINK` (no frame fo
 
 Capacity tests end `COMPLETED` at pack ≤ 10.0 V or lowest group ≤ 2.5 V. The under-voltage critical level (2.60 V) lies above that cut-off, so under-voltage alerts do not abort a test; every other critical alert does.
 
-## 7. Physical Hardware Integration Checklist (Before Connecting BV-PACK-4S2P)
+## 7. Physical Hardware Integration Checklist (Before Connecting BV-PACK-4S3P)
+
+The full first power-on procedure, with the generated pinout and the list of values to confirm, is `docs/integration/BENCH_BRINGUP.md`.
 - [ ] Verify the PCBCupid Glyph ESP32-S3 pinout against the provisional GPIO map in `shared/hardware.json` (`controller.gpio`) and `firmware/esp32/include/board_config.h` (every pin there is marked `PROVISIONAL`); change both together if the board differs.
 - [ ] Run an I2C bus scan on a 3.3 V bench supply and confirm INA226 `0x40`, ADS1115 `0x48` and MPU6050 `0x68`.
 - [ ] Verify the tap dividers (÷2, ÷3, ÷4) and input protection before connecting B1-B3 to the ADS1115; never feed a tap or the pack voltage (up to 14.6 V) directly into an ADC or GPIO input.
 - [ ] Calibrate the INA226 shunt, then measure the ACS758-50B zero-current offset and sensitivity and compare both current readings on the 2.5 Ω load bank (about 5.1 A).
 - [ ] Register the four DS18B20 64-bit ROM addresses and confirm the physical positions: `TEMP-01`, `TEMP-02` on cells, `TEMP-03` on the load-bank heatsink, `TEMP-04` in free air. Use a 4.7 kΩ pull-up on GPIO6.
-- [ ] Confirm the DALY Smart BMS UART wiring, logic level and frame format against the DALY documentation before completing the DALY client (`firmware/esp32/src/daly_bms.cpp` is still a stub, so the `bms` block stays empty and the backend reports the BMS as `NOT_CONFIGURED`).
+- [ ] Confirm the DALY Smart BMS UART wiring, logic level and baud rate, and check every field of the scaling table (`firmware/esp32/lib/bv_core/daly_protocol.cpp`, all unverified) against the DALY app. Step by step: `docs/integration/BENCH_BRINGUP.md` §8.
 - [ ] Read the DALY over-voltage, under-voltage, over-current and over-temperature trip settings and confirm that every dashboard threshold above sits inside them.
 - [ ] Confirm that the DALY BMS protections operate independently of the ESP32-S3 and the Raspberry Pi (disconnect both and repeat a trip test).
 - [ ] Confirm the load heatsink limits (70 / 85 °C) against the load resistor datasheet.
