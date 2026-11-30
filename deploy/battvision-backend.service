@@ -17,6 +17,10 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=BV_DATABASE_PATH=/opt/battvision/data/telemetry/battvision.db
 Environment=BV_MODELS_DIR=/opt/battvision/data/models
 Environment=BV_EXPORTS_DIR=/opt/battvision/data/exports
+# Shared ML feature / prediction code (predict.py, battvision_ml/); the models are in BV_MODELS_DIR.
+Environment=BV_ML_DIR=/opt/battvision/ml
+# Dataset replay demo (BV_DEMO_REPLAY=1) is switched with a drop-in written by
+# setup_pi.sh --demo-replay / --no-demo-replay, never here.
 # Host, port and serial port come from /opt/battvision/.env (BV_HOST, BV_PORT, BV_SERIAL_PORT).
 # `python -m app` binds BV_HOST:BV_PORT (default 0.0.0.0:8000) and serves dist/ on the same port.
 ExecStart=/opt/battvision/backend/.venv/bin/python -m app
