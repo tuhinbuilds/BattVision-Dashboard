@@ -36,7 +36,10 @@ mkdir -p "$BUNDLE"
   cd "$REPO_ROOT"
   npm run typecheck
   # Built straight into the bundle, so the repo's own dist/ (DEMO default) is left alone.
-  VITE_DEFAULT_MODE=HARDWARE npx vite build --outDir "$BUNDLE/dist" --emptyOutDir --logLevel warn
+  # VITE_API_BASE_URL is forced empty: the Pi serves the dashboard itself, so it must call
+  # its own origin. A laptop .env with VITE_API_BASE_URL=http://127.0.0.1:8000 would
+  # otherwise be baked in, and a phone or laptop on the hotspot would call its own localhost.
+  VITE_API_BASE_URL='' VITE_DEFAULT_MODE=HARDWARE npx vite build --outDir "$BUNDLE/dist" --emptyOutDir --logLevel warn
 )
 [ -f "$BUNDLE/dist/index.html" ] || fail "the build produced no dist/index.html"
 
@@ -49,6 +52,17 @@ mkdir -p "$BUNDLE/backend"
 cp -R "$REPO_ROOT/backend/app" "$REPO_ROOT/backend/tools" "$BUNDLE/backend/"
 cp "$REPO_ROOT/backend/requirements.txt" "$BUNDLE/backend/"
 cp -R "$REPO_ROOT/shared" "$BUNDLE/"
+# ML: the one copy of the feature / prediction code (BV_ML_DIR) and the trained models
+# (installed into data/models = BV_MODELS_DIR). Both models, the card and the replay trace
+# come from the same training run; the raw dataset and the training code stay on the laptop.
+ML_MODEL_FILES="battvision_soh.joblib battvision_rul.joblib model_card.json reference_ageing.json dataset_replay.json"
+mkdir -p "$BUNDLE/ml/models"
+cp "$REPO_ROOT/ml/predict.py" "$BUNDLE/ml/"
+cp -R "$REPO_ROOT/ml/battvision_ml" "$BUNDLE/ml/"
+for f in $ML_MODEL_FILES; do
+  [ -f "$REPO_ROOT/ml/models/$f" ] || fail "ml/models/$f is missing (train with ml/train.py)"
+  cp "$REPO_ROOT/ml/models/$f" "$BUNDLE/ml/models/"
+done
 cp "$REPO_ROOT/deploy/setup_pi.sh" "$REPO_ROOT/deploy/setup_hotspot.sh" "$REPO_ROOT/deploy/battvision-backend.service" "$BUNDLE/"
 cp "$REPO_ROOT/.env.example" "$BUNDLE/env.example"
 find "$BUNDLE" \( -name __pycache__ -o -name .DS_Store -o -name '*.pyc' \) -prune -exec rm -rf {} +
@@ -58,6 +72,7 @@ chmod +x "$BUNDLE/setup_pi.sh" "$BUNDLE/setup_hotspot.sh"
   echo "dashboard_version=$(node -p "require('$REPO_ROOT/package.json').version")"
   echo "pi_python=$(cat "$BUNDLE/PI_PYTHON")"
   echo "default_mode=HARDWARE"
+  echo "model_version=$(node -p "require('$REPO_ROOT/ml/models/model_card.json').version")"
 } > "$BUNDLE/BUILD_INFO"
 
 step 4 "Pack $ARCHIVE"

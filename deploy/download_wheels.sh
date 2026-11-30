@@ -43,9 +43,16 @@ else
 fi
 
 mkdir -p "$OUT_DIR"
+# pip does not expand manylinux_2_36 to the older glibc levels the Pi also runs, so list every
+# level from 2_17 (= manylinux2014) up to the Pi's. Without this, wheels tagged only
+# manylinux_2_28 (numpy, pandas, scipy, scikit-learn) are "not found".
+GLIBC_MINOR="${PI_GLIBC#2_}"
+case "$GLIBC_MINOR" in ''|*[!0-9]*) fail "PI_GLIBC must look like 2_36 (got '$PI_GLIBC')" ;; esac
+PLATFORMS=()
+for minor in $(seq 17 "$GLIBC_MINOR"); do PLATFORMS+=(--platform "manylinux_2_${minor}_aarch64"); done
 TARGET=(
   --only-binary=:all:
-  --platform "manylinux_${PI_GLIBC}_aarch64"
+  "${PLATFORMS[@]}"
   --platform manylinux2014_aarch64
   --python-version "$PI_PYTHON"
   --implementation cp
