@@ -1,6 +1,7 @@
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'motion/react';
 import { Suspense, useEffect, useRef } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
+import { DatasetReplayBanner, DatasetReplayProvider } from '../health/DatasetReplay';
 import { usePrefsStore } from '../stores/prefsStore';
 import { useUiStore } from '../stores/uiStore';
 import { useReducedMotion, useRootAttributes } from '../ui/hooks';
@@ -106,12 +107,14 @@ export function Shell() {
   return (
     // Reduced motion (OS or in-app): motion's transform and layout animations are skipped too.
     <MotionConfig reducedMotion={reduced ? 'always' : 'never'}>
+    <DatasetReplayProvider>
     <div className="o-app" data-kiosk={kiosk || undefined}>
       <a className="o-skip" href="#main">Skip to content</a>
       <Lattice />
       <Flare on={alerts.critical} acknowledged={!alerts.unacknowledgedCritical} />
       {!kiosk && <StatusRail critical={alerts.critical} />}
       <div className="o-stage" ref={stageRef}>
+        <DatasetReplayBanner />
         <LayoutGroup>
           <AnimatePresence mode="wait" initial={false}>
             <motion.main
@@ -145,6 +148,7 @@ export function Shell() {
       <CommandPalette />
       <BootSequence />
     </div>
+    </DatasetReplayProvider>
     </MotionConfig>
   );
 }

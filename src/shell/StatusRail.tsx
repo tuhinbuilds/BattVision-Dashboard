@@ -4,7 +4,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { useMetaStore } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { useUiStore } from '../stores/uiStore';
-import { useNow } from '../ui/hooks';
+import { useMediaQuery, useNow } from '../ui/hooks';
 import { Mark } from './glyphs';
 import { linkLeds } from './linkStates';
 
@@ -71,6 +71,21 @@ function Leds() {
   // Only the link fields matter here; select them so a 1 Hz tick does not re-render.
   const links = useTelemetryStore(useShallow((s) => s.snapshot.links));
   const leds = linkLeds({ links }, meta);
+  // On touch the four 7 px LEDs are too small and too close to tap one by one (and hover
+  // tooltips do not exist): the cluster becomes one 44 px link to the System page, which
+  // shows each link in full.
+  const touch = useMediaQuery('(hover: none)');
+  if (touch) {
+    return (
+      <Link to="/system" className="o-rail__leds o-rail__leds--link" aria-label={`Links: ${leds.map((l) => `${l.label} ${l.detail}`).join('; ')}. Open System`}>
+        {leds.map((l) => (
+          <span key={l.id} className="o-led" data-state={l.state} aria-hidden="true">
+            <i />
+          </span>
+        ))}
+      </Link>
+    );
+  }
   return (
     <ul className="o-rail__leds" aria-label="Links">
       {leds.map((l) => (

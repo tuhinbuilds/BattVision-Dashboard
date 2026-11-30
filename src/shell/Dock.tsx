@@ -15,7 +15,7 @@ function ChargeBar() {
   const prov = useTelemetryStore((s) => s.snapshot.soc.provenance);
   if (soc === null) return null;
   return (
-    <div className="o-dock__charge" data-prov={prov} aria-hidden="true" title={`State of charge ${fmt(soc, '%', 0)} (${prov.toLowerCase()})`}>
+    <div className="o-dock__charge" data-prov={prov} aria-hidden="true" title={`State of charge ${fmt(soc, '%', 1)} (${prov.toLowerCase()})`}>
       <b style={{ transform: `scaleX(${Math.max(0, Math.min(100, soc)) / 100})` }} />
     </div>
   );
