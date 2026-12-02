@@ -1,8 +1,9 @@
 """
 DALY Smart BMS (LiFePO4 4S 12 V 60 A) adapter.
 
-The DALY is wired over UART to the ESP32-S3. The firmware forwards what it reads in the
-optional ``bms`` block of telemetry packet v1.1. This adapter only reports what arrived:
+The ESP32-S3 reads the DALY (over CAN in the hardware as built; the bus is named in
+``bms.interface`` of shared/hardware.json) and forwards what it reads in the optional ``bms``
+block of telemetry packet v1.1. This adapter only reports what arrived:
 it is NOT_CONFIGURED until the first frame with real cell voltages, CONNECTED while frames
 keep arriving, and LOST once none has arrived for ``bms_link_lost_seconds``. It never
 fabricates BMS values and never sends commands to the BMS: the DALY is the only protection
@@ -14,9 +15,17 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional
 
-from app.config import settings
+from app.config import HARDWARE_DOCUMENT, settings
 from app.hardware.base import BMSAdapter
 
+
+
+def _daly_bus() -> str:
+    """Bus the ESP32 reads the DALY on ("CAN" as built), from the sensor list in shared/hardware.json."""
+    for sensor in HARDWARE_DOCUMENT.get("sensors", []):
+        if sensor.get("id") == "DALY":
+            return str(sensor.get("bus", "UART"))
+    return "UART"
 
 class DalySmartBMSAdapter(BMSAdapter):
     def __init__(self, monotonic: Callable[[], float] = time.monotonic) -> None:
@@ -61,7 +70,7 @@ class DalySmartBMSAdapter(BMSAdapter):
         return {
             "model": settings.hardware.bms_model,
             "interface": settings.hardware.bms_interface,
-            "protocol": "DALY UART, read by the ESP32-S3 and forwarded in packet v1.1 'bms'",
+            "protocol": f"DALY {_daly_bus()}, read by the ESP32-S3 and forwarded in packet v1.1 'bms'",
             "connected": state == "CONNECTED",
             "status": state,
             "last_frame_at": self._last_frame_iso,
