@@ -10,6 +10,9 @@ Flow
             under-voltage, on a lost link, on an operator stop, or if the backend restarts.
             Every stop sends "LOAD OFF".
 
+A build without load switching (``load_bank.fitted`` false in shared/hardware.json) cannot
+run a test: start is refused with that reason, and nothing is sent to the ESP32.
+
 Under-voltage rules are excluded from the abort list on purpose: the critical under-voltage
 level (2.60 V per cell) lies above the 2.5 V cut-off, so a full discharge always crosses it
 before the end point. The DALY BMS still protects the pack on its own.
@@ -51,6 +54,9 @@ class CapacityTestError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
 
+
+# Start is refused with this reason when shared/hardware.json has load_bank.fitted = false.
+LOAD_BANK_NOT_FITTED = "Load bank not fitted in this build - capacity tests need a controlled discharge"
 
 # Firmware failsafes that mark the normal end of a discharge (firmware/esp32 lib/bv_core/load_safety).
 FIRMWARE_CUTOFF_REASONS = frozenset({"GROUP_CUTOFF", "PACK_CUTOFF"})
@@ -130,11 +136,14 @@ class CapacityTestService:
         clock: BackendClock,
         send_command: Callable[[str], bool],
         bridge_connected: Callable[[], bool],
+        load_bank_fitted: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._session_factory = session_factory
         self._clock = clock
         self._send_command = send_command
         self._bridge_connected = bridge_connected
+        # Read at every start, so the answer follows shared/hardware.json (and tests can switch it).
+        self._load_bank_fitted = load_bank_fitted or (lambda: settings.hardware.load_bank_fitted)
         self._lock = threading.RLock()
         self._run: Optional[_Run] = None
         # Listeners get a summary dict whenever a test starts, progresses or ends.
@@ -223,6 +232,8 @@ class CapacityTestService:
         with self._lock:
             if self._run is not None:
                 raise CapacityTestError(f"Capacity test {self._run.test_id} is already running.")
+            if not self._load_bank_fitted():
+                raise CapacityTestError(LOAD_BANK_NOT_FITTED)
             if not link_connected:
                 raise CapacityTestError("No live telemetry from the ESP32: the test needs a working link.")
             blocking = [r for r in active_critical_rule_ids if r not in NON_ABORTING_CRITICAL_RULES]
