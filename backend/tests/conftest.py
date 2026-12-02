@@ -2,6 +2,8 @@
 data/telemetry/battvision.db is never opened."""
 from __future__ import annotations
 
+import dataclasses
+import os
 import sys
 from pathlib import Path
 
@@ -12,11 +14,33 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.config import HARDWARE_DOCUMENT, settings  # noqa: E402
 from app.database.connection import build_engine  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.utils.clock import backend_clock  # noqa: E402
 
 LOCAL_CLIENT = ("127.0.0.1", 50000)
+
+
+@pytest.fixture()
+def as_designed_hardware():
+    """The original design for one test: every sensor fitted and the load bank switchable.
+
+    The hardware as built (shared/hardware.json) has no INA226 / ADS1115 / ACS758 / DS18B20 and
+    no load switching, so the backend refuses capacity tests. That code stays in place for a
+    build that fits them (a JSON-only change), and its tests run under this fixture.
+    """
+    built = settings.hardware
+    designed = dataclasses.replace(
+        built,
+        load_bank_fitted=True,
+        fitted_sensors=tuple(str(s["id"]) for s in HARDWARE_DOCUMENT["sensors"]),
+    )
+    object.__setattr__(settings, "hardware", designed)  # settings is a frozen dataclass
+    try:
+        yield designed
+    finally:
+        object.__setattr__(settings, "hardware", built)
 
 
 @pytest.fixture()
@@ -48,3 +72,16 @@ def make_client(test_engine):
 @pytest.fixture()
 def client(make_client):
     return make_client()
+
+
+@pytest.fixture()
+def pty_pair():
+    """A pseudo-terminal standing in for the ESP32's USB serial port: (master fd, device path)."""
+    master, slave = os.openpty()
+    path = os.ttyname(slave)
+    yield master, path
+    for fd in (master, slave):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
