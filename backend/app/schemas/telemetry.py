@@ -67,8 +67,12 @@ class TelemetryPacketV1(StrictModel):
           ``group_voltages``, ``current_acs758``, ``load_on``, ``uptime_ms`` and ``bms``.
     ``group_voltages`` and ``cell_voltages`` are kept equal so both readers work.
 
-    pack_voltage / pack_current come from the INA226 (positive current = discharge,
-    negative = charge). Missing measurements MUST be null - never 0.
+    pack_voltage / pack_current come from the INA226 when it is fitted, otherwise from the DALY
+    (the hardware as built: firmware bv-can-imu-1.2 reads the DALY over CAN and has no INA226,
+    ADS1115, ACS758 or DS18B20; TEMP-01..TEMP-04 are then the DALY NTC probes, group_voltages
+    the DALY cell voltages, and vibration RMS / peak arrive in adc_channels as VIB_RMS_G /
+    VIB_PEAK_G). Positive current = discharge, negative = charge. Missing measurements MUST be
+    null - never 0.
     """
     schema_version: str = Field(default="1.0")
     device_id: str = Field(..., min_length=2, max_length=64)
