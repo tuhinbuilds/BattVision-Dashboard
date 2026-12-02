@@ -48,9 +48,9 @@ class TelemetryPipeline:
         for rule in result.new_alerts:
             outcome.messages.append({"event": "diagnostic_alert", "data": alert_message(rule, packet.source.value)})
 
-        cell_keys = [k for k, role in settings.thresholds.probe_roles.items() if role == "CELL"]
+        # Pack temperature probes: cell probes, or the DALY's NTC probes in a build without them.
         cell_temps = [
-            float(v) for k in cell_keys if (v := packet.temperatures.get(k)) is not None
+            float(v) for k in settings.thresholds.pack_probe_keys if (v := packet.temperatures.get(k)) is not None
         ]
         # Capacity-test progress and results reach the dashboard through the service's
         # listeners (registered in the app lifespan), whichever thread ends the test.
