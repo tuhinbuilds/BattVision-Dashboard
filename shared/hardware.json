@@ -1,6 +1,10 @@
 {
-  "config_version": "4.0.0",
+  "config_version": "5.0.0",
   "prd_version": "4.0",
+  "build": {
+    "name": "As built: DALY over CAN + MPU6050",
+    "note": "This file describes the hardware that was actually built. Parts of the original design that are not fitted keep their entries with \"fitted\": false, so fitting one later is a change to this file only."
+  },
   "pack": {
     "id": "BV-PACK-4S3P",
     "chemistry": "LiFePO4",
@@ -14,95 +18,138 @@
       "nominal_voltage_v": 3.2,
       "full_voltage_v": 3.65,
       "cutoff_voltage_v": 2.5,
-      "capacity_ah": 6.0
+      "capacity_ah": 6.0,
+      "diameter_mm": 32.0,
+      "height_mm": 70.0
     }
   },
   "bms": {
     "model": "DALY Smart BMS LiFePO4 4S 12 V 60 A",
     "port": "common",
-    "interface": "UART-1 to ESP32",
+    "interface": "CAN to ESP32-S3 (250 kbit/s, extended IDs)",
+    "bluetooth": "The Bluetooth module stays on the BMS UART-1 port (phone app).",
     "rated_current_a": 60,
     "rated_current_note": "60 A is the BMS rating, not the operating current.",
     "provides": [
-      "cell_voltages",
+      "pack_voltage",
+      "pack_current",
       "soc",
+      "cell_voltages",
+      "ntc_temperatures",
       "mosfet_states",
-      "protection_flags",
       "cycle_count",
-      "ntc_temperatures"
+      "remaining_capacity",
+      "balancing",
+      "protection_flags"
     ],
+    "current_sign": {
+      "convention": "pack_current + = discharge, - = charge",
+      "decode": "DALY 0x90: (raw - 30000) * 0.1 A",
+      "verified": false,
+      "note": "Sign unverified on this pack: confirm with a known charge and a known discharge before trusting the direction, the SoC integration or the over-current rules."
+    },
     "protection_authority": true
   },
   "controller": {
     "model": "PCBCupid Glyph ESP32-S3",
-    "gpio_provisional": true,
+    "gpio_provisional": false,
     "gpio": {
-      "i2c_sda": 4,
-      "i2c_scl": 5,
-      "onewire": 6,
-      "load_mosfet_gate": 7,
-      "buzzer": 8,
-      "ws2812b": 9,
-      "daly_uart_tx": 15,
-      "daly_uart_rx": 16,
-      "pi_uart_tx": 17,
-      "pi_uart_rx": 18
+      "can_tx": 17,
+      "can_rx": 18,
+      "i2c_sda": 8,
+      "i2c_scl": 9
+    },
+    "gpio_unused": {
+      "onewire": "Not used: DS18B20 probes are not fitted.",
+      "load_mosfet_gate": "Not used: no load switching is built.",
+      "buzzer": "Not used: buzzer not fitted.",
+      "ws2812b": "Not used: WS2812B not fitted.",
+      "daly_uart_tx": "Not used: the DALY is read over CAN (its UART-1 port carries the Bluetooth module).",
+      "daly_uart_rx": "Not used: the DALY is read over CAN (its UART-1 port carries the Bluetooth module).",
+      "pi_uart_tx": "Not used: the Pi link is USB serial; GPIO17 carries CAN TX.",
+      "pi_uart_rx": "Not used: the Pi link is USB serial; GPIO18 carries CAN RX."
     }
   },
   "edge_computer": {
     "model": "Raspberry Pi 4 Model B",
     "ram_gb": 4,
     "storage": "32 GB microSD",
-    "network": "Own Wi-Fi hotspot (offline)"
+    "os": "Raspberry Pi OS (Debian 13)",
+    "python": "3.13",
+    "hostname": "sirapay",
+    "dashboard_port": 8090,
+    "shared": true,
+    "shared_note": "The Pi is shared with another team: the dashboard uses port 8090 and the hostname stays \"sirapay\".",
+    "network": "The Pi's existing network. The Wi-Fi hotspot is a demo-only, on-demand option: it must not rename the Pi or start by itself."
   },
   "esp32_pi_link": {
     "primary": "USB-C serial (data + power)",
     "framing": "newline-delimited JSON",
     "baud": 115200,
-    "alternative": "UART1 GPIO17 TX / GPIO18 RX"
+    "packet_schema": "1.1",
+    "packet_rate_hz": 1,
+    "alternative": "None in this build: GPIO17 / GPIO18 carry CAN."
   },
   "sensors": [
     {
-      "id": "INA226",
-      "role": "Pack voltage and current (primary current source)",
-      "bus": "I2C",
-      "address": "0x40",
-      "sample_rate_hz": 1
-    },
-    {
-      "id": "ADS1115",
-      "role": "16-bit ADC: series tap voltages B1-B3 and ACS758 output",
-      "bus": "I2C",
-      "address": "0x48",
-      "sample_rate_hz": 1
-    },
-    {
-      "id": "ACS758-50B",
-      "role": "Hall-effect current, cross-check for the INA226",
-      "bus": "Analog via ADS1115 A3",
-      "address": "A3",
-      "sample_rate_hz": 1
+      "id": "DALY",
+      "fitted": true,
+      "role": "BMS: pack voltage, current, SoC, 4 cell voltages, 4 NTC temperatures T1-T4, MOS states, cycles, remaining Ah, balancing, faults",
+      "bus": "CAN",
+      "address": "GPIO17 TX / GPIO18 RX via TJA1050",
+      "sample_rate_hz": 1,
+      "status_key": "BMS_CAN"
     },
     {
       "id": "MPU6050",
-      "role": "3-axis accelerometer and gyroscope (vibration)",
+      "fitted": true,
+      "role": "3-axis accelerometer (vibration)",
       "bus": "I2C",
       "address": "0x68",
-      "sample_rate_hz": 1
+      "sample_rate_hz": 1,
+      "status_key": "MPU6050",
+      "reads": ["accelerometer"],
+      "note": "Accelerometer only: the gyroscope is not read, so gyroscope values are null in the packet."
+    },
+    {
+      "id": "INA226",
+      "fitted": false,
+      "role": "Pack voltage and current (primary current source)",
+      "bus": "I2C",
+      "address": "0x40",
+      "sample_rate_hz": 1,
+      "status_key": "INA226",
+      "note": "Not fitted in this build: pack voltage and current come from the DALY."
+    },
+    {
+      "id": "ADS1115",
+      "fitted": false,
+      "role": "16-bit ADC: series tap voltages B1-B3 and ACS758 output",
+      "bus": "I2C",
+      "address": "0x48",
+      "sample_rate_hz": 1,
+      "status_key": "ADS1115",
+      "note": "Not fitted in this build: the series-group voltages are the DALY cell voltages."
+    },
+    {
+      "id": "ACS758-50B",
+      "fitted": false,
+      "role": "Hall-effect current, cross-check for the INA226",
+      "bus": "Analog via ADS1115 A3",
+      "address": "A3",
+      "sample_rate_hz": 1,
+      "status_key": "ACS758",
+      "note": "Not fitted in this build: there is no second current source."
     },
     {
       "id": "DS18B20",
+      "fitted": false,
       "role": "4 temperature probes T1-T4",
       "bus": "1-Wire",
-      "address": "GPIO6, 4.7 kOhm pull-up",
-      "sample_rate_hz": 1
-    },
-    {
-      "id": "DALY",
-      "role": "BMS cell voltages, SoC, MOSFET states, protection flags, cycle count",
-      "bus": "UART",
-      "address": "GPIO15 TX / GPIO16 RX",
-      "sample_rate_hz": 1
+      "address": "4.7 kOhm pull-up",
+      "sample_rate_hz": 1,
+      "status_key": "DS18B20",
+      "note": "Not fitted in this build: TEMP-01..TEMP-04 are the DALY NTC probes."
     }
   ],
   "ads1115_channels": [
@@ -118,15 +165,47 @@
     { "group": "G4", "formula": "pack - B3" }
   ],
   "temperature_probes": [
-    { "id": "T1", "packet_key": "TEMP-01", "role": "CELL", "label": "Cell, S1 side", "nearest_groups": [1, 2], "threshold": "cell_over_temperature_c" },
-    { "id": "T2", "packet_key": "TEMP-02", "role": "CELL", "label": "Cell, S4 side", "nearest_groups": [3, 4], "threshold": "cell_over_temperature_c" },
-    { "id": "T3", "packet_key": "TEMP-03", "role": "LOAD_HEATSINK", "label": "Load heatsink", "nearest_groups": [], "threshold": "heatsink_over_temperature_c" },
-    { "id": "T4", "packet_key": "TEMP-04", "role": "AMBIENT", "label": "Ambient", "nearest_groups": [], "threshold": "cell_over_temperature_c" }
+    { "id": "T1", "packet_key": "TEMP-01", "role": "BMS_NTC", "label": "BMS probe T1 (location not mapped)", "nearest_groups": [], "threshold": "cell_over_temperature_c" },
+    { "id": "T2", "packet_key": "TEMP-02", "role": "BMS_NTC", "label": "BMS probe T2 (location not mapped)", "nearest_groups": [], "threshold": "cell_over_temperature_c" },
+    { "id": "T3", "packet_key": "TEMP-03", "role": "BMS_NTC", "label": "BMS probe T3 (location not mapped)", "nearest_groups": [], "threshold": "cell_over_temperature_c" },
+    { "id": "T4", "packet_key": "TEMP-04", "role": "BMS_NTC", "label": "BMS probe T4 (location not mapped)", "nearest_groups": [], "threshold": "cell_over_temperature_c" }
   ],
+  "pack_layout": {
+    "view": "From the top plate, with the BMS along the front side.",
+    "rows": 2,
+    "cells_per_row": 6,
+    "row_order": [
+      { "id": "back", "position": "away from the BMS" },
+      { "id": "front", "position": "next to the BMS" }
+    ],
+    "columns": "Counted from the left in this view: 1 (left) to 6 (right).",
+    "groups": [
+      { "id": "S1", "row": "back", "side": "right", "columns": [4, 5, 6], "terminal": "B-" },
+      { "id": "S2", "row": "back", "side": "left", "columns": [1, 2, 3], "terminal": null },
+      { "id": "S3", "row": "front", "side": "left", "columns": [1, 2, 3], "terminal": null },
+      { "id": "S4", "row": "front", "side": "right", "columns": [4, 5, 6], "terminal": "B+" }
+    ],
+    "links": [
+      { "from": "S1", "to": "S2", "plate": "bottom", "shape": "Full-length strip along the back row", "balance_lead": "B1" },
+      { "from": "S2", "to": "S3", "plate": "top", "shape": "3 diagonal straps on the left half", "balance_lead": "B2" },
+      { "from": "S3", "to": "S4", "plate": "bottom", "shape": "Full-length strip along the front row", "balance_lead": "B3" }
+    ],
+    "terminals": [
+      { "id": "B-", "group": "S1", "plate": "top", "position": "right end", "end": "right", "on": "S1's strip" },
+      { "id": "B+", "group": "S4", "plate": "top", "position": "right end", "end": "right", "on": "S4's strip" }
+    ],
+    "bms_side": "front",
+    "leads": "Both terminal leads leave the pack at the right end and run to the BMS along the front side.",
+    "series_path": ["B-", "S1", "S2", "S3", "S4", "B+"],
+    "path_shape": "U",
+    "path_note": "B- -> S1 -> S2 along the back row, across to S3 on the left, S3 -> S4 along the front row -> B+."
+  },
   "load_bank": {
+    "fitted": false,
+    "fitted_note": "The 4 x RX24 resistors exist, but no MOSFET or GPIO switching is built. The firmware answers LOAD ON with NO_LOAD_HARDWARE, so the backend refuses to start a capacity test.",
     "description": "4 x RX24 100 W 10 Ohm in parallel",
     "resistance_ohm": 2.5,
-    "switch": "2 x IRLZ44N on GPIO7",
+    "switch": "Not built (design: 2 x IRLZ44N; no GPIO assigned)",
     "electronics_idle_current_a": 0.3
   },
   "charger": {
@@ -140,15 +219,15 @@
     "connectors": "XT60 load and charge ports",
     "authority": "DALY BMS is the only protection authority; the dashboard only monitors."
   },
-  "soc_method": "Coulomb counting on INA226 current, started from the DALY SoC; reset to 100% at 14.6 V with taper current. No OCV correction yet.",
+  "soc_method": "Coulomb counting on the pack current, started from the DALY SoC; reset to 100% at 14.6 V with taper current. In this build the pack current is the DALY's own reading (0.1 A steps, sign unverified); the DALY's own SoC is shown beside it. No OCV correction.",
   "thresholds": {
     "cell_over_voltage_v": { "warning": 3.65, "critical": 3.70, "direction": "above", "unit": "V", "note": "Charger CV ends at 3.65 V per cell, so the warning is strictly above 3.65 V. Both must sit below the DALY trip setting." },
     "cell_under_voltage_v": { "warning": 2.80, "critical": 2.60, "direction": "below", "unit": "V", "note": "Check against the DALY under-voltage trip." },
-    "cell_imbalance_mv": { "warning": 50, "critical": 100, "direction": "above", "unit": "mV", "note": "Max - min of the 4 group (or DALY cell) voltages." },
-    "discharge_over_current_a": { "warning": 8.0, "critical": 10.0, "direction": "above", "unit": "A", "note": "Normal load bank current is about 5.1 A." },
+    "cell_imbalance_mv": { "warning": 50, "critical": 100, "direction": "above", "unit": "mV", "note": "Max - min of the 4 series-group voltages (the DALY cell voltages in this build)." },
+    "discharge_over_current_a": { "warning": 8.0, "critical": 10.0, "direction": "above", "unit": "A", "note": "The load bank (not switched in this build) would draw about 5.1 A." },
     "charge_over_current_a": { "warning": 6.0, "critical": 7.0, "direction": "above", "unit": "A", "note": "Charger is 5 A." },
-    "cell_over_temperature_c": { "warning": 45.0, "critical": 55.0, "direction": "above", "unit": "C", "note": "Applies to T1, T2 (cells) and T4 (ambient)." },
-    "heatsink_over_temperature_c": { "warning": 70.0, "critical": 85.0, "direction": "above", "unit": "C", "note": "Applies to T3 only. Confirm with the RX24 datasheet." }
+    "cell_over_temperature_c": { "warning": 45.0, "critical": 55.0, "direction": "above", "unit": "C", "note": "Applies to every fitted probe: the DALY NTC probes T1-T4 (location not mapped)." },
+    "heatsink_over_temperature_c": { "warning": 70.0, "critical": 85.0, "direction": "above", "unit": "C", "note": "Not used in this build: no probe sits on the load heatsink. Kept for a heatsink probe fitted later; confirm with the RX24 datasheet." }
   },
   "timeouts": {
     "stream_stale_seconds": 3,
@@ -170,9 +249,59 @@
     "gyro_dps": [-500.0, 500.0]
   },
   "firmware": {
-    "note": "ESP32-S3 values that depend on the real hardware. firmware/esp32/include/board_config.h mirrors them; firmware/esp32/tools/check_config.py checks both agree. Every value with verified=false must be confirmed on the bench (docs/integration/BENCH_BRINGUP.md).",
+    "id": "bv-can-imu-1.2",
+    "name": "bv-can-imu",
+    "version": "1.2",
+    "in_repository": false,
+    "note": "The ESP32-S3 runs bv-can-imu-1.2, which is kept outside this repository. firmware/esp32 here is the earlier UART / INA226 design: it does not match this build, and its board_config.h check (firmware/esp32/tools/check_config.py) no longer agrees with this file. Blocks below marked \"fitted\": false describe that earlier design and are not used by the running firmware.",
     "verified": false,
+    "packet": {
+      "schema_version": "1.1",
+      "rate_hz": 1,
+      "transport": "USB serial, newline-delimited JSON",
+      "device_id": "bv-esp32s3-can-01",
+      "source": "SERIAL_HARDWARE"
+    },
+    "daly_can": {
+      "bitrate_kbps": 250,
+      "id_format": "extended (29-bit)",
+      "request_id": "0x18<cmd>0140",
+      "reply_id": "0x18<cmd>4001",
+      "commands": ["0x90", "0x91", "0x92", "0x93", "0x94", "0x95", "0x96", "0x97", "0x98"],
+      "transceiver": "TJA1050",
+      "transceiver_note": "5 V transceiver; 10k/20k divider on its RXD output to the ESP32",
+      "sensor_status_key": "BMS_CAN",
+      "pins": "controller.gpio can_tx / can_rx"
+    },
+    "temperatures": {
+      "source": "DALY NTC probes T1-T4",
+      "packet_keys": ["TEMP-01", "TEMP-02", "TEMP-03", "TEMP-04"],
+      "note": "Physical location of the probes is not mapped."
+    },
+    "mpu6050": {
+      "pins": "controller.gpio i2c_sda / i2c_scl",
+      "address": "0x68",
+      "reads": "accelerometer only",
+      "gyroscope": "not read: null in the packet"
+    },
+    "vibration": {
+      "rms_key": "adc_channels.VIB_RMS_G",
+      "peak_key": "adc_channels.VIB_PEAK_G",
+      "unit": "g",
+      "window_s": 1,
+      "note": "RMS and peak over each 1 s window, with gravity and the sensor offset removed."
+    },
+    "load_command": {
+      "supported": false,
+      "reply": {
+        "type": "ack",
+        "cmd": "LOAD_ON",
+        "ok": false,
+        "reason": "NO_LOAD_HARDWARE"
+      }
+    },
     "daly_uart": {
+      "fitted": false,
       "baud": 9600,
       "format": "8N1",
       "host_address": "0x40",
@@ -181,9 +310,11 @@
       "reply_timeout_ms": 250,
       "inter_byte_timeout_ms": 20,
       "logic_level_note": "Confirm the DALY UART port is 3.3 V logic before wiring it to the ESP32 (level shifter otherwise).",
-      "verified": false
+      "verified": false,
+      "note": "Earlier design (DALY over UART). Not used: the DALY is read over CAN."
     },
     "ina226": {
+      "fitted": false,
       "shunt_ohm": 0.002,
       "min_required_range_a": 8.0,
       "current_sign": 1,
@@ -191,6 +322,7 @@
       "verified": false
     },
     "acs758": {
+      "fitted": false,
       "supply_v": 5.0,
       "nominal_zero_v": 2.5,
       "sensitivity_v_per_a": 0.04,
@@ -202,6 +334,7 @@
       "verified": false
     },
     "ds18b20_roms": {
+      "fitted": false,
       "T1": null,
       "T2": null,
       "T3": null,
@@ -211,6 +344,7 @@
       "verified": false
     },
     "load_failsafe": {
+      "fitted": false,
       "pi_link_lost_s": 10,
       "pack_cutoff_v": 10.0,
       "group_cutoff_v": 2.5,
