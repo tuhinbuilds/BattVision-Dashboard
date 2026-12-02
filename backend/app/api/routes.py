@@ -214,6 +214,8 @@ def get_edge_system() -> Dict[str, Any]:
     """Real host metrics (Raspberry Pi: /proc and sysfs). Unreadable values are null."""
     return {
         **state_store.edge_metrics.read_system(),
+        # The ESP32's last status line ({"type": "status", "firmware": ...}), or null if none arrived.
+        "device_status": state_store.device_status,
         "database": _database_size(),
         "time_sync": _time_sync_status(),
         "timestamp": state_store.clock.now().isoformat(),
@@ -304,6 +306,7 @@ def _record_dict(r: TelemetryRecordORM) -> Dict[str, Any]:
         },
         "accelerometer": {"x": r.accel_x, "y": r.accel_y, "z": r.accel_z},
         "gyroscope": {"x": r.gyro_x, "y": r.gyro_y, "z": r.gyro_z},
+        "vibration": {"rms_g": r.vib_rms_g, "peak_g": r.vib_peak_g},
         "cell_voltages": groups,
         "group_voltages": groups,
         "imbalance_mv": r.imbalance_mv,
@@ -400,6 +403,7 @@ def get_sensor_statuses() -> Dict[str, Any]:
     document = get_hardware_document()
     catalog = {entry["id"]: entry for entry in document["sensors"]}
     probe_labels = {p["packet_key"]: p for p in document["temperature_probes"]}
+    hw = settings.hardware
 
     def interface_of(sensor_id: str) -> str:
         entry = catalog[sensor_id]
@@ -407,47 +411,60 @@ def get_sensor_statuses() -> Dict[str, Any]:
         return bus if address in bus else f"{bus} ({address})"
 
     def status_of(sensor_id: str, value_present: bool = True) -> str:
+        """NOT_FITTED comes from shared/hardware.json and wins over anything in the packet."""
+        if sensor_id in catalog and not hw.sensor_fitted(sensor_id):
+            return "NOT_FITTED"
         if pkt is None:
             return "NOT_CONNECTED"
         if not value_present:
             return "UNAVAILABLE"
-        return pkt.sensor_status.get(sensor_id, default_state)
+        reported = pkt.sensor_status.get(hw.sensor_status_keys.get(sensor_id, sensor_id))
+        return reported or pkt.sensor_status.get(sensor_id, default_state)
+
+    def entry(sensor_id: str, value_present: bool, last_value: Any, unit: str, **extra: Any) -> Dict[str, Any]:
+        fitted = hw.sensor_fitted(sensor_id)
+        return {
+            "sensor_id": sensor_id,
+            "fitted": fitted,
+            "interface": interface_of(sensor_id),
+            "role": catalog[sensor_id]["role"],
+            "status": status_of(sensor_id, value_present),
+            # A sensor that is not fitted has no reading, whatever the packet carries.
+            "last_value": last_value if fitted else None,
+            "unit": unit,
+            **({k: (v if fitted else None) for k, v in extra.items()}),
+            "data_source": src if fitted else "UNAVAILABLE",
+        }
 
     groups = (pkt.group_voltages if pkt else None) or None
     bms = state_store.bms_adapter.get_status()
+    pack_v = pkt.pack_voltage if pkt else None
+    pack_i = pkt.pack_current if pkt else None
+    probe_interface = "1-Wire (DS18B20)" if hw.temperature_source == "DS18B20" else "DALY NTC (CAN)"
+    daly = {
+        "sensor_id": "DALY",
+        "fitted": hw.sensor_fitted("DALY"),
+        "interface": interface_of("DALY"),
+        "role": catalog["DALY"]["role"],
+        "status": bms["status"] if hw.sensor_fitted("DALY") else "NOT_FITTED",
+        "last_value": (bms.get("latest") or {}).get("cell_voltages") if bms.get("latest") else None,
+        "unit": "V (cell voltages)",
+        "data_source": src if bms["status"] == "CONNECTED" else "UNAVAILABLE",
+    }
+    if hw.pack_source == "DALY":
+        # No INA226 in this build: the packet's pack voltage and current are the DALY's.
+        daly["pack_voltage_v"] = pack_v
+        daly["pack_current_a"] = pack_i
+        daly["current_sign_verified"] = hw.current_sign_verified
     sensors = [
-        {
-            "sensor_id": "INA226",
-            "interface": interface_of("INA226"),
-            "role": catalog["INA226"]["role"],
-            "status": status_of("INA226", bool(pkt and pkt.pack_voltage is not None)),
-            "last_value": pkt.pack_voltage if pkt else None,
-            "unit": "V",
-            "pack_current_a": pkt.pack_current if pkt else None,
-            "data_source": src,
-        },
-        {
-            "sensor_id": "ACS758-50B",
-            "interface": interface_of("ACS758-50B"),
-            "role": catalog["ACS758-50B"]["role"],
-            "status": status_of("ACS758-50B", bool(pkt and pkt.current_acs758 is not None)),
-            "last_value": pkt.current_acs758 if pkt else None,
-            "unit": "A",
-            "data_source": src,
-        },
-        {
-            "sensor_id": "ADS1115",
-            "interface": interface_of("ADS1115"),
-            "role": catalog["ADS1115"]["role"],
-            "status": status_of("ADS1115", bool(groups and any(g is not None for g in groups))),
-            "last_value": groups,
-            "unit": "V (group voltages)",
-            "data_source": src,
-        },
+        entry("INA226", pack_v is not None, pack_v, "V", pack_current_a=pack_i),
+        entry("ACS758-50B", bool(pkt and pkt.current_acs758 is not None), pkt.current_acs758 if pkt else None, "A"),
+        entry("ADS1115", bool(groups and any(g is not None for g in groups)), groups, "V (group voltages)"),
         *[
             {
                 "sensor_id": probe,
-                "interface": "1-Wire (DS18B20)",
+                "fitted": True,
+                "interface": probe_interface,
                 "role": probe_labels[probe]["role"],
                 "label": probe_labels[probe]["label"],
                 "status": status_of(probe, bool(pkt and pkt.temperatures.get(probe) is not None)),
@@ -457,24 +474,8 @@ def get_sensor_statuses() -> Dict[str, Any]:
             }
             for probe in probe_labels
         ],
-        {
-            "sensor_id": "MPU6050",
-            "interface": interface_of("MPU6050"),
-            "role": catalog["MPU6050"]["role"],
-            "status": status_of("MPU6050", bool(pkt and pkt.accelerometer.z is not None)),
-            "last_value": pkt.accelerometer.model_dump() if pkt else None,
-            "unit": "g",
-            "data_source": src,
-        },
-        {
-            "sensor_id": "DALY",
-            "interface": interface_of("DALY"),
-            "role": catalog["DALY"]["role"],
-            "status": bms["status"],
-            "last_value": (bms.get("latest") or {}).get("cell_voltages") if bms.get("latest") else None,
-            "unit": "V (cell voltages)",
-            "data_source": src if bms["status"] == "CONNECTED" else "UNAVAILABLE",
-        },
+        entry("MPU6050", bool(pkt and pkt.accelerometer.z is not None), pkt.accelerometer.model_dump() if pkt else None, "g"),
+        daly,
     ]
     return {"freshness": freshness, "sensors": sensors}
 
