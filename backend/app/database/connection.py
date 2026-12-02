@@ -10,7 +10,7 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from app.config import settings
 from app.utils.logging_config import emit_log
 
-DB_SCHEMA_VERSION = 5
+DB_SCHEMA_VERSION = 6
 
 
 class Base(DeclarativeBase):
@@ -109,6 +109,20 @@ def _migrate_to_v5(conn) -> None:
         conn.execute(text("ALTER TABLE capacity_test_runs ADD COLUMN start_soc_pct REAL"))
 
 
+_V6_TELEMETRY_COLUMNS = {
+    "vib_rms_g": "FLOAT",
+    "vib_peak_g": "FLOAT",
+}
+
+
+def _migrate_to_v6(conn) -> None:
+    """Vibration RMS / peak from the firmware's adc_channels. Old rows keep null (never 0)."""
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(telemetry_records)"))}
+    for name, sql_type in _V6_TELEMETRY_COLUMNS.items():
+        if columns and name not in columns:
+            conn.execute(text(f"ALTER TABLE telemetry_records ADD COLUMN {name} {sql_type}"))
+
+
 def init_database(target_engine=None) -> None:
     """Creates all SQLite tables, applies migrations and records the schema version idempotently."""
     from app.database import models  # noqa: F401
@@ -130,6 +144,7 @@ def init_database(target_engine=None) -> None:
         _migrate_to_v3(conn)
         _migrate_to_v4(conn)
         _migrate_to_v5(conn)
+        _migrate_to_v6(conn)
         for version in range(1, DB_SCHEMA_VERSION + 1):
             conn.execute(
                 text(
