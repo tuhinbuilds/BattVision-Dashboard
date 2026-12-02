@@ -5,7 +5,7 @@
     "pack_current": 5.1,
     "groups": [3.30, 3.30, 3.30, 3.30],
     "bms_cells": [3.30, 3.30, 3.30, 3.30],
-    "temps": { "T1": 30.0, "T2": 31.0, "T3": 52.0, "T4": 26.0 },
+    "temps": { "T1": 30.0, "T2": 31.0, "T3": 29.0, "T4": 26.0 },
     "accel": [0.0, 0.0, 1.0],
     "stream_age_s": 0.5,
     "bms_age_s": 0.5,
@@ -18,7 +18,7 @@
       "expect": {
         "CELL_OVER_VOLTAGE": "PASS", "CELL_UNDER_VOLTAGE": "PASS", "CELL_IMBALANCE": "PASS",
         "DISCHARGE_OVER_CURRENT": "PASS", "CHARGE_OVER_CURRENT": "PASS",
-        "TEMP_T1": "PASS", "TEMP_T2": "PASS", "TEMP_T3": "PASS", "TEMP_T4": "PASS",
+        "TEMP_PACK": "PASS",
         "PI_LINK": "PASS", "BMS_LINK": "PASS", "SENSOR_FAULT": "PASS"
       }
     },
@@ -73,31 +73,45 @@
       "target": { "CELL_IMBALANCE": "S3" }
     },
     {
-      "name": "the heatsink has its own limits: 60 degC passes on T3 but 50 degC warns on T1",
-      "input": { "temps": { "T1": 50.0, "T2": 31.0, "T3": 60.0, "T4": 26.0 } },
-      "expect": { "TEMP_T1": "WARNING", "TEMP_T3": "PASS" }
+      "name": "the pack rule judges the hottest BMS probe: 50 degC on T3 warns, aimed at T3",
+      "input": { "temps": { "T1": 30.0, "T2": 44.0, "T3": 50.0, "T4": 26.0 } },
+      "expect": { "TEMP_PACK": "WARNING" },
+      "target": { "TEMP_PACK": "T3" }
     },
     {
-      "name": "heatsink critical above 85 degC",
-      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 86.0, "T4": 26.0 } },
-      "expect": { "TEMP_T3": "CRITICAL" }
+      "name": "45 degC exactly on the hottest probe does not fire (strict limits)",
+      "input": { "temps": { "T1": 45.0, "T2": 44.0, "T3": 30.0, "T4": 26.0 } },
+      "expect": { "TEMP_PACK": "PASS" },
+      "target": { "TEMP_PACK": "T1" }
     },
     {
-      "name": "temperature hysteresis is 0.5 degC: holds at 69.6, clears at 69.4",
-      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 69.6, "T4": 26.0 } },
-      "prev": { "TEMP_T3": "WARNING" },
-      "expect": { "TEMP_T3": "WARNING" }
+      "name": "a probe is critical above 55 degC",
+      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 56.0, "T4": 26.0 } },
+      "expect": { "TEMP_PACK": "CRITICAL" },
+      "target": { "TEMP_PACK": "T3" }
+    },
+    {
+      "name": "temperature hysteresis is 0.5 degC: holds at 44.6, clears at 44.4",
+      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 44.6, "T4": 26.0 } },
+      "prev": { "TEMP_PACK": "WARNING" },
+      "expect": { "TEMP_PACK": "WARNING" }
     },
     {
       "name": "temperature hysteresis clears past the margin",
-      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 69.4, "T4": 26.0 } },
-      "prev": { "TEMP_T3": "WARNING" },
-      "expect": { "TEMP_T3": "PASS" }
+      "input": { "temps": { "T1": 30.0, "T2": 31.0, "T3": 44.4, "T4": 26.0 } },
+      "prev": { "TEMP_PACK": "WARNING" },
+      "expect": { "TEMP_PACK": "PASS" }
     },
     {
-      "name": "a missing probe is NOT_EVALUATED, never PASS, and is a sensor fault",
-      "input": { "temps": { "T1": 30.0, "T2": null, "T3": 52.0, "T4": 26.0 } },
-      "expect": { "TEMP_T2": "NOT_EVALUATED", "SENSOR_FAULT": "WARNING" }
+      "name": "a missing probe is a sensor fault; the pack rule judges the probes that still report",
+      "input": { "temps": { "T1": 30.0, "T2": null, "T3": 29.0, "T4": 26.0 } },
+      "expect": { "TEMP_PACK": "PASS", "SENSOR_FAULT": "WARNING" },
+      "target": { "TEMP_PACK": "T1" }
+    },
+    {
+      "name": "no probe reports at all: the pack rule is NOT_EVALUATED, never PASS",
+      "input": { "temps": { "T1": null, "T2": null, "T3": null, "T4": null } },
+      "expect": { "TEMP_PACK": "NOT_EVALUATED", "SENSOR_FAULT": "WARNING" }
     },
     {
       "name": "no cell voltages at all: voltage and imbalance rules are NOT_EVALUATED",
