@@ -54,6 +54,17 @@ def group_voltages_of(packet: TelemetryPacketV1) -> Optional[List[Optional[float
     return packet.group_voltages if packet.group_voltages is not None else packet.cell_voltages
 
 
+# Keys of the vibration values in the packet's adc_channels (firmware bv-can-imu-1.2).
+VIB_RMS_KEY = "VIB_RMS_G"
+VIB_PEAK_KEY = "VIB_PEAK_G"
+
+
+def vibration_of(packet: TelemetryPacketV1) -> Tuple[Optional[float], Optional[float]]:
+    """(RMS, peak) in g from adc_channels, or None where the packet does not carry them."""
+    channels = packet.adc_channels or {}
+    return channels.get(VIB_RMS_KEY), channels.get(VIB_PEAK_KEY)
+
+
 def rule_inputs_for(
     packet: Optional[TelemetryPacketV1],
     stream_age_s: Optional[float],
@@ -217,6 +228,9 @@ class TelemetryIngestionService:
             for idx, cell_v in enumerate(packet.bms.cell_voltages):
                 check(f"bms.cell_voltages[{idx + 1}]", cell_v, "cell_voltage_v", "V")
 
+        vib_rms, vib_peak = vibration_of(packet)
+        for label, value in ((f"adc_channels.{VIB_RMS_KEY}", vib_rms), (f"adc_channels.{VIB_PEAK_KEY}", vib_peak)):
+            check(label, value, "accel_g", "g")
         for label, vector, key, unit in (
             ("accelerometer", packet.accelerometer, "accel_g", "g"),
             ("gyroscope", packet.gyroscope, "gyro_dps", "dps"),
@@ -287,6 +301,7 @@ class TelemetryIngestionService:
         groups = group_voltages_of(packet)
         imbalance = imbalance_mv_of(groups)
         bms_dump = packet.bms.model_dump() if packet.bms is not None else None
+        vib_rms, vib_peak = vibration_of(packet)
 
         record = TelemetryRecordORM(
             schema_version=packet.schema_version,
@@ -316,6 +331,8 @@ class TelemetryIngestionService:
             gyro_x=packet.gyroscope.x,
             gyro_y=packet.gyroscope.y,
             gyro_z=packet.gyroscope.z,
+            vib_rms_g=vib_rms,
+            vib_peak_g=vib_peak,
             cell_voltages_json=json.dumps(groups) if groups is not None else None,
             bms_json=json.dumps(bms_dump) if bms_dump is not None else None,
             sensor_status_json=json.dumps(packet.sensor_status),
@@ -396,6 +413,8 @@ class TelemetryIngestionService:
             },
             "accelerometer": {"x": record.accel_x, "y": record.accel_y, "z": record.accel_z},
             "gyroscope": {"x": record.gyro_x, "y": record.gyro_y, "z": record.gyro_z},
+            "vibration": {"rms_g": record.vib_rms_g, "peak_g": record.vib_peak_g},
+            "adc_channels": dict(packet.adc_channels),
             "cell_voltages": groups,
             "group_voltages": groups,
             "imbalance_mv": imbalance,
