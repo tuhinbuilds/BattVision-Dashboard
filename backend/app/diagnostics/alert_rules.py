@@ -12,6 +12,9 @@ hysteresis. Both are checked against the same cases in ``shared/alert_rule_cases
 - Hysteresis: a firing rule keeps its level while its value stays within a margin of that
   level's limit (1 % of the limit, 0.5 degC for temperatures), so a value hovering at a
   limit fires once.
+- Which sensor a reading comes from follows the "fitted" flags in ``shared/hardware.json``:
+  in a build without the INA226 / ADS1115 / DS18B20 the pack values, the group voltages and
+  the temperatures are all the DALY's, and the labels say so.
 - These are monitoring alerts only. The DALY BMS is the only protection authority.
 """
 from __future__ import annotations
@@ -20,12 +23,14 @@ import math
 from dataclasses import asdict, dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-from app.config import BatterySpecConfig, DiagnosticThresholds, ThresholdLimit
+from app.config import BatterySpecConfig, DiagnosticThresholds, HardwareConfig, ThresholdLimit, settings
 
 PASS, WARNING, CRITICAL, NOT_EVALUATED = "PASS", "WARNING", "CRITICAL", "NOT_EVALUATED"
 _RANK = {NOT_EVALUATED: 0, PASS: 1, WARNING: 2, CRITICAL: 3}
 
-# Rule ids (identical to the dashboard). Temperature rules are TEMP_<probe id>.
+# Rule ids (identical to the dashboard). Temperature rules are TEMP_<probe id> for probes with a
+# known place (cell, heatsink, ambient), and one TEMP_PACK rule on the hottest of the probes
+# whose place in the pack is not mapped (the DALY's NTC probes, role BMS_NTC).
 CELL_OVER_VOLTAGE = "CELL_OVER_VOLTAGE"
 CELL_UNDER_VOLTAGE = "CELL_UNDER_VOLTAGE"
 CELL_IMBALANCE = "CELL_IMBALANCE"
@@ -34,6 +39,9 @@ CHARGE_OVER_CURRENT = "CHARGE_OVER_CURRENT"
 PI_LINK = "PI_LINK"
 BMS_LINK = "BMS_LINK"
 SENSOR_FAULT = "SENSOR_FAULT"
+TEMP_PACK = "TEMP_PACK"
+TEMP_PACK_NAME = "Pack temperature (hottest BMS probe)"
+UNMAPPED_PROBE_ROLE = "BMS_NTC"
 
 
 @dataclass
@@ -100,9 +108,20 @@ def threshold_label(limit: ThresholdLimit, unit: str, decimals: int) -> str:
 
 
 class AlertRuleEngine:
-    def __init__(self, thresholds: DiagnosticThresholds, battery: BatterySpecConfig) -> None:
+    def __init__(
+        self,
+        thresholds: DiagnosticThresholds,
+        battery: BatterySpecConfig,
+        hardware: Optional[HardwareConfig] = None,
+    ) -> None:
         self.t = thresholds
         self.battery = battery
+        self._hardware = hardware
+
+    @property
+    def hw(self) -> HardwareConfig:
+        """The fitted sensors: the given config, else whatever shared/hardware.json says now."""
+        return self._hardware if self._hardware is not None else settings.hardware
 
     # ---------------------------------------------------------------- helpers
     def _not_evaluated(self, rule_id: str, name: str, kind: str, target: str, label: str, why: str) -> AlertRuleResult:
@@ -122,8 +141,11 @@ class AlertRuleEngine:
 
     def probe_rule_name(self, key: str) -> str:
         pid = self.t.probe_ids.get(key, key)
-        if self.t.probe_roles.get(key) == "LOAD_HEATSINK":
+        role = self.t.probe_roles.get(key)
+        if role == "LOAD_HEATSINK":
             return f"Heatsink temperature ({pid})"
+        if role == "BMS_NTC":
+            return f"BMS probe temperature ({pid})"
         return f"{self.t.probe_labels.get(key, key)} temperature ({pid})"
 
     # --------------------------------------------------------------- evaluate
@@ -134,9 +156,11 @@ class AlertRuleEngine:
         prov = self._prov(x.source)
         out: List[AlertRuleResult] = []
 
-        # every valid group reading from both sources (ADS1115 taps and DALY)
+        # every valid group reading from both lists: the packet's group voltages (ADS1115 taps
+        # when fitted, otherwise the DALY's own cell voltages) and the DALY block
+        group_label = "ADS1115 tap" if self.hw.group_voltage_source == "ADS1115" else "DALY"
         cells: List[Tuple[str, float, str]] = []
-        for label, values in (("ADS1115 tap", x.group_voltages), ("DALY", x.bms_cell_voltages)):
+        for label, values in ((group_label, x.group_voltages), ("DALY", x.bms_cell_voltages)):
             for i, v in enumerate(values or []):
                 if v is not None and math.isfinite(v):
                     cells.append((f"S{i + 1}", float(v), label))
@@ -193,12 +217,32 @@ class AlertRuleEngine:
             ds = classify(dsg, t.discharge_over_current_a, prev.get(DISCHARGE_OVER_CURRENT), self._rel)
             cs = classify(chg, t.charge_over_current_a, prev.get(CHARGE_OVER_CURRENT), self._rel)
             out.append(AlertRuleResult(DISCHARGE_OVER_CURRENT, "Discharge over-current", ds, "PACK", pack_id, dsg, _fmt(dsg, "A", 2), d_label, prov,
-                                       "Discharge current is within limits." if ds == PASS else "Discharge current is above the limit for this load bank."))
+                                       "Discharge current is within limits." if ds == PASS else "Discharge current is above the limit for this pack."))
             out.append(AlertRuleResult(CHARGE_OVER_CURRENT, "Charge over-current", cs, "PACK", pack_id, chg, _fmt(chg, "A", 2), c_label, prov,
                                        "Charge current is within limits." if cs == PASS else "Charge current is above the limit for this charger."))
 
-        # --- temperatures: each probe against its own limits
+        # --- temperatures: the hottest unmapped probe as one rule (their place is unknown, so
+        # no probe stands for a particular cell), then every probe with a known place on its own
+        unmapped = [k for k, role in t.probe_roles.items() if role == UNMAPPED_PROBE_ROLE]
+        if unmapped:
+            limit = t.limit(t.probe_thresholds[unmapped[0]])
+            label = threshold_label(limit, "°C", 0)
+            readings = [(k, float(v)) for k in unmapped if (v := x.temperatures.get(k)) is not None and math.isfinite(v)]
+            if not readings:
+                out.append(self._not_evaluated(TEMP_PACK, TEMP_PACK_NAME, "PROBE", t.probe_ids.get(unmapped[0], unmapped[0]), label,
+                                               "No BMS probe has a reading."))
+            else:
+                key, value = max(readings, key=lambda r: r[1])
+                pid = t.probe_ids.get(key, key)
+                state = classify(value, limit, prev.get(TEMP_PACK), self._temp)
+                out.append(
+                    AlertRuleResult(TEMP_PACK, TEMP_PACK_NAME, state, "PROBE", pid, value, f"{_fmt(value, '°C', 1)} on {pid}", label, prov,
+                                    "Every BMS probe is within its limits." if state == PASS
+                                    else f"BMS probe {pid} (location not mapped) is above its {state.lower()} limit.")
+                )
         for key, threshold_key in t.probe_thresholds.items():
+            if key in unmapped:
+                continue
             limit = t.limit(threshold_key)
             pid = t.probe_ids.get(key, key)
             rule_id = f"TEMP_{pid}"
@@ -246,19 +290,22 @@ class AlertRuleEngine:
             out.append(self._not_evaluated(SENSOR_FAULT, "Sensor fault", "SENSOR", "ALL", sf_label, "No telemetry stream."))
         else:
             missing: List[str] = []
+            pack_src = self.hw.pack_source
             if x.pack_voltage is None:
-                missing.append("INA226 voltage")
+                missing.append(f"{pack_src} voltage")
             if x.pack_current is None:
-                missing.append("INA226 current")
+                missing.append(f"{pack_src} current")
             groups = list(x.group_voltages or [])
             groups += [None] * (self.battery.series_groups - len(groups))
             for gi, g in enumerate(groups[: self.battery.series_groups]):
                 if g is None:
-                    missing.append(f"ADS1115 group S{gi + 1}")
+                    missing.append(f"ADS1115 group S{gi + 1}" if group_label != "DALY" else f"DALY cell S{gi + 1}")
+            probe_src = "DS18B20" if self.hw.temperature_source == "DS18B20" else "DALY probe"
             for key in t.probe_thresholds:
                 if x.temperatures.get(key) is None:
-                    missing.append(f"DS18B20 {t.probe_ids.get(key, key)}")
-            if any(a is None for a in x.accel):
+                    missing.append(f"{probe_src} {t.probe_ids.get(key, key)}")
+            # A sensor that is not fitted is not a fault: only fitted sensors are expected to report.
+            if self.hw.sensor_fitted("MPU6050") and any(a is None for a in x.accel):
                 missing.append("MPU6050")
             out.append(
                 AlertRuleResult(
