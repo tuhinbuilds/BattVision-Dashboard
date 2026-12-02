@@ -3,9 +3,18 @@ Fake ESP32-S3 on a pseudo-terminal, for testing the serial bridge without hardwa
 
 It opens a pty pair, prints the device path to use as BV_SERIAL_PORT, and writes one
 newline-delimited JSON telemetry packet (schema 1.1, no timestamp, uptime_ms instead) per
-interval. It also reads the bridge's commands like the firmware does:
-  "LOAD ON <id>" -> load bank on (I = V / 2.5 ohm + 0.3 A), acked; refused like the firmware
-                    when a failsafe would cut it at once (NO_HEARTBEAT, PACK_CUTOFF, ...)
+interval. The fake follows shared/hardware.json. With the hardware as built (DALY over CAN + MPU6050,
+no INA226 / ADS1115 / ACS758 / DS18B20, no load switching) its packets have the shape of
+firmware bv-can-imu-1.2: every pack value is the DALY's (0.1 V / 0.1 A steps), the four
+temperatures are the DALY NTC probes, the gyroscope and the ACS758 current are null,
+vibration RMS / peak are in adc_channels, and sensor_status marks the missing sensors
+NOT_FITTED. With those parts marked fitted it behaves like the earlier design (INA226 values,
+load-bank heatsink on a LOAD_HEATSINK probe, load switching).
+
+It also reads the bridge's commands like the firmware does:
+  "LOAD ON <id>" -> no load switching fitted: refused with NO_LOAD_HARDWARE (as firmware 1.2).
+                    Fitted: load bank on (I = V / 2.5 ohm + 0.3 A), acked; refused like the
+                    firmware when a failsafe would cut it at once (NO_HEARTBEAT, PACK_CUTOFF, ...)
   "LOAD OFF"     -> load bank off, acked
   "HB"           -> heartbeat
   "STATUS"       -> status line ({"type":"status",...}), also sent once at start
@@ -74,8 +83,23 @@ class FakeEsp32:
     last_pack_v: Optional[float] = None
     last_groups: List[float] = field(default_factory=list)
 
+    @staticmethod
+    def as_built() -> bool:
+        """True when the pack values come from the DALY (no INA226): the bv-can-imu-1.2 shape."""
+        return settings.hardware.pack_source == "DALY"
+
     def status_line(self, event: str) -> str:
-        """Same shape as the firmware status line (packet.cpp serializeStatus), fake values."""
+        """A status line with fake values. For the earlier design it has the shape of the in-repo
+        firmware's line (packet.cpp serializeStatus). The status line of bv-can-imu-1.2 is not
+        documented here, so the as-built one carries only what shared/hardware.json states."""
+        if self.as_built():
+            return json.dumps({
+                "type": "status", "event": event, "device_id": self.device_id, "firmware": FIRMWARE_VERSION,
+                "uptime_ms": int((time.monotonic() - self.started) * 1000),
+                "i2c": {"found": ["0x68"], "count": 1, "MPU6050_0x68": True},
+                "daly": {"bus": "CAN", "bitrate_kbps": 250, "valid_frames": self.sequence * 9},
+                "load_hardware": settings.hardware.load_bank_fitted, "fake": True,
+            })
         roms = ["28FA4E00000000F1", "28FA4E00000000F2", "28FA4E00000000F3", "28FA4E00000000F4"]
         return json.dumps({
             "type": "status", "event": event, "device_id": self.device_id, "firmware": FIRMWARE_VERSION,
@@ -117,6 +141,11 @@ class FakeEsp32:
             self.outbox.append(self.status_line("REQUEST"))
         elif parts[:2] == ["LOAD", "ON"]:
             load_id = parts[2] if len(parts) > 2 else None
+            if not settings.hardware.load_bank_fitted:
+                # firmware bv-can-imu-1.2: there is nothing to switch
+                self.outbox.append(json.dumps({"type": "ack", "cmd": "LOAD_ON", "ok": False,
+                                               "reason": "NO_LOAD_HARDWARE", "id": load_id}))
+                return
             refusal = "NO_HEARTBEAT" if self.heartbeat_lost() else self.cut_reason()
             if refusal is not None:
                 self.outbox.append(json.dumps({"type": "ack", "cmd": "LOAD_ON", "id": load_id, "ok": False,
@@ -156,43 +185,64 @@ class FakeEsp32:
         pack_v = round(sum(groups), 3)
         self.soc_pct = max(0.0, self.soc_pct - current * dt_s * self.accel / 3600.0 / settings.battery.pack_nominal_capacity_ah * 100.0)
         self.sequence += 1
-        heatsink = 26.0 + (35.0 if self.load_on else 0.0)
         self.last_pack_v, self.last_groups = pack_v, groups
+        hw = settings.hardware
+        as_built = self.as_built()
+        # A probe on the load heatsink warms up with the load; every other probe sits in the pack.
+        pack_temps = [28.5, 28.9, 28.7, 25.8]
+        temperatures = {}
+        for k, (key, role) in enumerate(settings.thresholds.probe_roles.items()):
+            if role == "LOAD_HEATSINK":
+                temperatures[key] = 26.0 + (35.0 if self.load_on else 0.0)
+            else:
+                temperatures[key] = pack_temps[k % len(pack_temps)]
+        if as_built:
+            # The DALY reports the pack in 0.1 V / 0.1 A steps and the cells in mV.
+            groups = [round(g, 3) for g in groups]
+            reported_v, reported_i = round(pack_v, 1), round(current, 1)
+        else:
+            reported_v, reported_i = pack_v, round(current, 3)
+        status_keys = hw.sensor_status_keys
+        sensor_status = {status_keys[s]: ("OK" if hw.sensor_fitted(s) else "NOT_FITTED") for s in status_keys}
         pkt = {
             "schema_version": "1.1",
             "device_id": self.device_id,
             "sequence": self.sequence,
             "source": self.source,
             "uptime_ms": int((time.monotonic() - self.started) * 1000),
-            "pack_voltage": pack_v,
-            "pack_current": round(current, 3),
-            "power": round(pack_v * current, 2),
+            "pack_voltage": reported_v,
+            "pack_current": reported_i,
+            "power": round(reported_v * reported_i, 2),
             "state_of_charge": None,
-            "temperatures": {"TEMP-01": 28.5, "TEMP-02": 28.9, "TEMP-03": heatsink, "TEMP-04": 25.8},
+            "temperatures": temperatures,
             "accelerometer": {"x": 0.002, "y": -0.001, "z": 1.0},
-            "gyroscope": {"x": 0.05, "y": -0.03, "z": 0.02},
+            # bv-can-imu-1.2 reads the accelerometer only
+            "gyroscope": {"x": None, "y": None, "z": None} if as_built else {"x": 0.05, "y": -0.03, "z": 0.02},
             "group_voltages": groups,
             "cell_voltages": groups,
-            "current_acs758": round(current + 0.05, 2),
+            "current_acs758": round(current + 0.05, 2) if hw.sensor_fitted("ACS758-50B") else None,
             "load_on": self.load_on,
+            **({"adc_channels": {"VIB_RMS_G": 0.004, "VIB_PEAK_G": 0.012}} if as_built else {}),
             "bms": {
-                "cell_voltages": [round(g - 0.001, 3) for g in groups] if self.with_bms else None,
+                # as built, the group voltages ARE the DALY cells; with ADS1115 taps they differ a little
+                "cell_voltages": ([g if as_built else round(g - 0.001, 3) for g in groups]) if self.with_bms else None,
                 "soc": round(self.soc_pct, 1) if self.with_bms else None,
                 "chg_mos": True if self.with_bms else None,
                 "dsg_mos": True if self.with_bms else None,
                 "protection_flags": [],
                 "cycles": 12 if self.with_bms else None,
-                "ntc": [27.0, 27.4] if self.with_bms else None,
+                "ntc": (list(temperatures.values()) if as_built else [27.0, 27.4]) if self.with_bms else None,
                 "pack_voltage": round(pack_v, 1) if self.with_bms else None,
                 "current": round(current, 1) if self.with_bms else None,
                 "remaining_capacity_ah": round(self.soc_pct / 100.0 * settings.battery.pack_nominal_capacity_ah, 3)
                 if self.with_bms else None,
                 "state": ("DISCHARGE" if self.load_on else "IDLE") if self.with_bms else None,
                 "balancing": [False] * series if self.with_bms else [None] * series,
-                "temp_max": 27.0 if self.with_bms else None,
-                "temp_min": 27.0 if self.with_bms else None,
+                "temp_max": (max(temperatures.values()) if as_built else 27.0) if self.with_bms else None,
+                "temp_min": (min(temperatures.values()) if as_built else 27.0) if self.with_bms else None,
                 "fault_code": 0 if self.with_bms else None,
             },
+            "sensor_status": sensor_status,
             "error_flags": [],
         }
         # Firmware order: the packet goes out, then the failsafes run (event after the packet).
