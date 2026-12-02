@@ -297,11 +297,17 @@ class _Session:
 
 
 def _probe_columns() -> Tuple[List[str], List[str]]:
-    """Raw temperature columns for cell/ambient probes and for the load heatsink."""
+    """Raw temperature columns of the pack probes and of the load heatsink probe.
+
+    Pack probes are the cell probes or, in a build without them, the DALY's NTC probes (their
+    position in the pack is not mapped). ``max_cell_temp_c`` in a session is the hottest of
+    these. With no heatsink probe fitted the second list is empty and ``max_heatsink_temp_c``
+    stays null."""
+    pack_keys = set(settings.thresholds.pack_probe_keys)
     cell, heatsink = [], []
     for packet_key, role in settings.thresholds.probe_roles.items():
         column = "temp_" + packet_key.split("-")[-1].zfill(2)
-        (heatsink if role == "LOAD_HEATSINK" else cell if role == "CELL" else []).append(column)
+        (heatsink if role == "LOAD_HEATSINK" else cell if packet_key in pack_keys else []).append(column)
     return cell, heatsink
 
 
