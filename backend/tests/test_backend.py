@@ -173,7 +173,7 @@ def test_rule_set_matches_the_dashboard_ids():
     results = AlertRuleEngine(settings.thresholds, settings.battery).evaluate(case_inputs({"input": {}}))
     assert [r.id for r in results] == [
         "CELL_OVER_VOLTAGE", "CELL_UNDER_VOLTAGE", "CELL_IMBALANCE", "DISCHARGE_OVER_CURRENT", "CHARGE_OVER_CURRENT",
-        "TEMP_T1", "TEMP_T2", "TEMP_T3", "TEMP_T4", "PI_LINK", "BMS_LINK", "SENSOR_FAULT",
+        "TEMP_PACK", "PI_LINK", "BMS_LINK", "SENSOR_FAULT",
     ]
 
 
@@ -198,7 +198,9 @@ def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: Te
         assert telemetry["event"] == "telemetry"
         rules = {r["id"]: r for r in telemetry["data"]["rules"]}
         assert rules["DISCHARGE_OVER_CURRENT"]["state"] == "WARNING"
-        assert rules["TEMP_T3"]["target_id"] == "T3"
+        hottest_key = max(pkt["temperatures"], key=lambda k: pkt["temperatures"][k])
+        assert rules["TEMP_PACK"]["target_kind"] == "PROBE"
+        assert rules["TEMP_PACK"]["target_id"] == settings.thresholds.probe_ids[hottest_key]  # the hottest probe
         alerts = []
         for _ in range(res["new_alerts"]):
             msg = ws.receive_json()
@@ -213,12 +215,16 @@ def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: Te
     client.post("/api/v1/telemetry/ingest", json=pkt2)
     events = client.get("/api/v1/diagnostics/events").json()
     assert [e["rule_id"] for e in events["stored_events"]].count("DISCHARGE_OVER_CURRENT") == 1
-    assert {r["id"] for r in events["current_evaluation"]} >= {"CELL_OVER_VOLTAGE", "TEMP_T1", "PI_LINK"}
+    assert {r["id"] for r in events["current_evaluation"]} >= {"CELL_OVER_VOLTAGE", "TEMP_PACK", "PI_LINK"}
     assert {r["id"] for r in client.get("/api/v1/alerts/rules").json()["rules"]} == set(rules)
 
     sensors = {s["sensor_id"]: s for s in client.get("/api/v1/sensors").json()["sensors"]}
-    assert sensors["INA226"]["pack_current_a"] == 8.4
-    assert sensors["TEMP-03"]["role"] == "LOAD_HEATSINK"
+    # As built: no INA226, so the pack voltage and current are the DALY's own readings, and
+    # the four probes are the DALY NTC probes (location not mapped).
+    assert sensors["INA226"]["status"] == "NOT_FITTED" and sensors["INA226"]["pack_current_a"] is None
+    assert sensors["DALY"]["pack_current_a"] == 8.4 and sensors["DALY"]["current_sign_verified"] is False
+    assert sensors["TEMP-03"]["role"] == "BMS_NTC" and sensors["TEMP-03"]["interface"] == "DALY NTC (CAN)"
+    assert sensors["TEMP-03"]["label"] == "BMS probe T3 (location not mapped)"
 
 
 def test_hysteresis_on_the_wire_a_value_hovering_at_the_limit_fires_once(client: TestClient):

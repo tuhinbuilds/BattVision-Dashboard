@@ -41,7 +41,7 @@ def packet(
         "source": source,
         "pack_voltage": v,
         "pack_current": i,
-        "temperatures": temps or {"TEMP-01": 30.0, "TEMP-02": 31.0, "TEMP-03": 50.0, "TEMP-04": 26.0},
+        "temperatures": temps or {"TEMP-01": 30.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0},
         "accelerometer": {"x": 0.0, "y": 0.0, "z": 1.0},
         "gyroscope": {"x": 0.0, "y": 0.0, "z": 0.0},
     }
@@ -209,23 +209,23 @@ def test_health_has_no_database_path_and_a_real_db_check(client, monkeypatch):
 
 # ------------------------------------------------------------------- integrity
 def test_events_from_two_devices_do_not_collide(client):
-    hot = {"TEMP-01": 48.0, "TEMP-02": 31.0, "TEMP-03": 50.0, "TEMP-04": 26.0}
+    hot = {"TEMP-01": 48.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0}
     assert ingest(client, packet(7, T0, device="ESP-A", temps=hot)).status_code == 200
     assert ingest(client, packet(7, T0, device="ESP-B", temps=hot)).status_code == 200
     events = client.get("/api/v1/diagnostics/events").json()["stored_events"]
-    ids = [e["event_id"] for e in events if e["rule_id"] == "TEMP_T1"]
+    ids = [e["event_id"] for e in events if e["rule_id"] == "TEMP_PACK"]
     assert len(ids) == 2 and len(set(ids)) == 2
     assert any("ESP-A" in i for i in ids) and any("ESP-B" in i for i in ids)
 
 
 def test_events_are_stored_on_transitions_only(client):
-    hot = {"TEMP-01": 48.0, "TEMP-02": 31.0, "TEMP-03": 50.0, "TEMP-04": 26.0}
+    hot = {"TEMP-01": 48.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0}
     for seq in range(1, 6):
         ingest(client, packet(seq, T0 + timedelta(seconds=seq), temps=hot))
     ingest(client, packet(6, T0 + timedelta(seconds=6)))  # clears
     ingest(client, packet(7, T0 + timedelta(seconds=7), temps=hot))  # fires again
     events = client.get("/api/v1/diagnostics/events").json()["stored_events"]
-    assert [e["rule_id"] for e in events].count("TEMP_T1") == 2
+    assert [e["rule_id"] for e in events].count("TEMP_PACK") == 2
 
 
 def test_logs_return_the_real_count(client):
@@ -318,7 +318,8 @@ def test_aggregate_and_cycles_for_a_synthetic_session(client, test_engine):
     assert dis["wh"] == pytest.approx(dis["ah"] * 12.9, rel=0.03)
     assert dis["duration_s"] == pytest.approx(599)
     assert dis["mean_current_a"] == pytest.approx(5.2)
-    assert dis["max_cell_temp_c"] == 31.0 and dis["max_heatsink_temp_c"] == 50.0
+    # all four probes are pack probes (the DALY NTCs); no probe sits on a heatsink in this build
+    assert dis["max_cell_temp_c"] == 31.0 and dis["max_heatsink_temp_c"] is None
     assert chg["ah"] == pytest.approx(5.0 * 299 / 3600, rel=0.01)
     assert chg["mean_current_a"] == pytest.approx(-5.0)
     assert chg["max_cell_temp_c"] == 34.0
@@ -406,8 +407,10 @@ def test_v11_fields_and_daly_adapter(client):
     status = client.get("/api/v1/status").json()["bms"]
     assert status["status"] == "CONNECTED" and status["latest"]["cycles"] == 12
     sensors = {s["sensor_id"]: s for s in client.get("/api/v1/sensors").json()["sensors"]}
-    assert sensors["ACS758-50B"]["last_value"] == 5.25
-    assert sensors["DALY"]["status"] == "CONNECTED"
+    # As built there is no ACS758: whatever a packet carries, the sensor reports NOT_FITTED.
+    assert sensors["ACS758-50B"]["fitted"] is False and sensors["ACS758-50B"]["status"] == "NOT_FITTED"
+    assert sensors["ACS758-50B"]["last_value"] is None
+    assert sensors["DALY"]["status"] == "CONNECTED" and sensors["DALY"]["fitted"] is True
     # a nulled-out BMS block does not count as a frame
     ingest(client, packet(2, None, version="1.1", bms={"cell_voltages": [None, None, None, None]}))
     assert client.get("/api/v1/status").json()["bms"]["frames_received"] == 1
@@ -439,7 +442,7 @@ def test_lost_link_judges_only_the_link_not_the_last_values():
     assert live["CELL_UNDER_VOLTAGE"] == "CRITICAL" and live["PI_LINK"] == "PASS"
     lost = {r.id: r.state for r in engine.evaluate(rule_inputs_for(pkt, 25.0, None))}
     assert lost["PI_LINK"] != "PASS" and lost["PI_LINK"] != "NOT_EVALUATED"
-    assert lost["CELL_UNDER_VOLTAGE"] == "NOT_EVALUATED" and lost["TEMP_T1"] == "NOT_EVALUATED"
+    assert lost["CELL_UNDER_VOLTAGE"] == "NOT_EVALUATED" and lost["TEMP_PACK"] == "NOT_EVALUATED"
 
 
 # --------------------------------------------------------------- serial bridge
@@ -450,18 +453,6 @@ def _wait(predicate, timeout=8.0):
             return True
         time.sleep(0.05)
     return False
-
-
-@pytest.fixture()
-def pty_pair():
-    master, slave = os.openpty()
-    path = os.ttyname(slave)
-    yield master, path
-    for fd in (master, slave):
-        try:
-            os.close(fd)
-        except OSError:
-            pass
 
 
 def _read_commands(master: int, timeout: float = 4.0) -> str:
@@ -507,11 +498,13 @@ def test_bridge_with_missing_port_reports_disconnected_and_never_crashes(make_cl
 
 
 # ---------------------------------------------------------------- capacity tests
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_capacity_test_needs_a_live_link(client):
     res = client.post("/api/v1/capacity-tests/start", json={})
     assert res.status_code == 409 and "telemetry" in res.json()["detail"]
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_capacity_test_auto_stops_at_cut_off_and_integrates_ah(client):
     now = datetime.now(timezone.utc)
     ingest(client, packet(1, now, v=13.2, i=0.3))
@@ -537,10 +530,11 @@ def test_capacity_test_auto_stops_at_cut_off_and_integrates_ah(client):
     assert test["ah_integrated"] == pytest.approx(5.0 * seconds / 3600, rel=0.02)
     assert test["end_voltage"] <= 10.0
     assert test["soh_pct"] == pytest.approx(test["ah_integrated"] / 18.0 * 100, rel=0.01)
-    assert test["mean_temp_c"] == pytest.approx(30.5)
+    assert test["mean_temp_c"] == pytest.approx(29.0)  # mean of the four pack probes (30, 31, 29, 26)
     assert test["reference_capacity_ah"] == 18.0
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_capacity_test_that_did_not_start_full_gives_no_soh(client):
     """Started at 60 % SoC: the Ah are stored, but they are not the pack's capacity."""
     now = datetime.now(timezone.utc)
@@ -561,6 +555,7 @@ def test_capacity_test_that_did_not_start_full_gives_no_soh(client):
     assert detail["soh_pct"] is None and detail["start_soc_pct"] == pytest.approx(60.0, abs=0.5)
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_capacity_test_stops_on_lowest_cell_and_ignores_under_voltage_critical(client):
     now = datetime.now(timezone.utc)
     ingest(client, packet(1, now))
@@ -573,14 +568,15 @@ def test_capacity_test_stops_on_lowest_cell_and_ignores_under_voltage_critical(c
     assert test["status"] == "COMPLETED" and "lowest cell" in test["stop_reason"]
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_capacity_test_aborts_on_critical_alert_and_operator_stop(client):
     now = datetime.now(timezone.utc)
     ingest(client, packet(1, now))
     client.post("/api/v1/capacity-tests/start", json={})
     ingest(client, packet(2, now + timedelta(seconds=1),
-                          temps={"TEMP-01": 56.0, "TEMP-02": 31.0, "TEMP-03": 50.0, "TEMP-04": 26.0}))
+                          temps={"TEMP-01": 56.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0}))
     test = client.get("/api/v1/capacity-tests").json()["tests"][0]
-    assert test["status"] == "ABORTED" and "TEMP_T1" in test["stop_reason"]
+    assert test["status"] == "ABORTED" and "TEMP_PACK" in test["stop_reason"]
     assert test["soh_pct"] is None
 
     ingest(client, packet(3, now + timedelta(seconds=2)))
@@ -590,6 +586,7 @@ def test_capacity_test_aborts_on_critical_alert_and_operator_stop(client):
     assert client.post(f"/api/v1/capacity-tests/{started['test_id']}/stop").status_code == 404
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_capacity_test_aborts_on_lost_link(client):
     ingest(client, packet(1, datetime.now(timezone.utc)))
     client.post("/api/v1/capacity-tests/start", json={})
@@ -597,6 +594,7 @@ def test_capacity_test_aborts_on_lost_link(client):
     assert ended["status"] == "ABORTED" and "Link lost" in ended["stop_reason"]
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_capacity_test_over_the_bridge_sends_load_on_and_off(make_client, pty_pair):
     master, path = pty_pair
     client = make_client(serial_port=path)
@@ -627,6 +625,7 @@ def test_bridge_asks_for_the_firmware_status_and_keeps_it(make_client, pty_pair)
     state_store.device_status = None
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_interrupted_runs_are_marked_aborted_on_restart(make_client):
     first = make_client()
     ingest(first, packet(1, datetime.now(timezone.utc)))
@@ -639,6 +638,7 @@ def test_interrupted_runs_are_marked_aborted_on_restart(make_client):
     assert "restarted" in test["stop_reason"]
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_fake_serial_esp32_obeys_load_commands():
     from tools.fake_serial_esp32 import FakeEsp32
 
@@ -656,6 +656,7 @@ def test_fake_serial_esp32_obeys_load_commands():
                      "cutoff": False}
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_fake_serial_esp32_mirrors_firmware_failsafes_bms_fields_and_status():
     from tools.fake_serial_esp32 import FakeEsp32
 
@@ -690,6 +691,7 @@ def test_fake_serial_esp32_mirrors_firmware_failsafes_bms_fields_and_status():
     assert forced["reason"] in ("PACK_CUTOFF", "GROUP_CUTOFF") and low.load_on is False
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_firmware_cutoff_completes_the_test_other_reasons_abort(client):
     ingest(client, packet(1, datetime.now(timezone.utc)))
     test_id = client.post("/api/v1/capacity-tests/start", json={}).json()["test_id"]
@@ -726,6 +728,7 @@ def test_firmware_12_bms_fields_are_validated_and_stored(client):
     assert ingest(client, packet(2, None, version="1.1", bms={**bms, "state": "SLEEP"})).status_code == 422
 
 
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_firmware_load_forced_off_aborts_the_test(client):
     ingest(client, packet(1, datetime.now(timezone.utc)))
     test_id = client.post("/api/v1/capacity-tests/start", json={}).json()["test_id"]
@@ -783,6 +786,7 @@ def test_aggregate_reports_simulated_rows_per_bucket(client, test_engine):
 
 
 # ------------------------------------------------------------- prompt 6: health
+@pytest.mark.usefixtures("as_designed_hardware")
 def test_capacity_test_keeps_its_curve_and_cycle_position(client):
     now = datetime.now(timezone.utc)
     ingest(client, packet(1, now, v=13.3, i=0.2, version="1.1", bms={"cycles": 37}))
