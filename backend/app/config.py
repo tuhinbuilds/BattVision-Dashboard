@@ -137,14 +137,45 @@ class HardwareConfig:
     esp32_pi_framing: str
     serial_port: Optional[str]
     serial_baud_rate: int
-    i2c_sda_gpio: int
-    i2c_scl_gpio: int
-    onewire_gpio: int
-    load_mosfet_gate_gpio: int
-    daly_uart_tx_gpio: int
-    daly_uart_rx_gpio: int
+    # GPIO numbers of the wired functions; None = that function is not wired in this build
+    # (listed with the reason under controller.gpio_unused).
+    can_tx_gpio: Optional[int]
+    can_rx_gpio: Optional[int]
+    i2c_sda_gpio: Optional[int]
+    i2c_scl_gpio: Optional[int]
+    onewire_gpio: Optional[int]
+    load_mosfet_gate_gpio: Optional[int]
+    daly_uart_tx_gpio: Optional[int]
+    daly_uart_rx_gpio: Optional[int]
     load_bank_resistance_ohm: float
+    # False = the load bank cannot be switched in this build (no capacity test can run).
+    load_bank_fitted: bool
+    load_bank_fitted_note: str
+    # Ids of the sensors with "fitted": true, in file order, and each sensor's key in the
+    # packet's sensor_status (e.g. DALY -> BMS_CAN).
+    fitted_sensors: Tuple[str, ...]
+    sensor_status_keys: Dict[str, str]
+    # False until the DALY current direction has been checked on this pack.
+    current_sign_verified: bool
     current_sign_convention: str = CURRENT_SIGN_CONVENTION
+
+    def sensor_fitted(self, sensor_id: str) -> bool:
+        return sensor_id in self.fitted_sensors
+
+    @property
+    def pack_source(self) -> str:
+        """Sensor that gives pack voltage and current: the INA226 when fitted, else the DALY."""
+        return "INA226" if self.sensor_fitted("INA226") else "DALY"
+
+    @property
+    def group_voltage_source(self) -> str:
+        """Sensor that gives the series-group voltages: the ADS1115 taps when fitted, else the DALY."""
+        return "ADS1115" if self.sensor_fitted("ADS1115") else "DALY"
+
+    @property
+    def temperature_source(self) -> str:
+        """Sensor behind TEMP-01..: DS18B20 probes when fitted, else the DALY NTC probes."""
+        return "DS18B20" if self.sensor_fitted("DS18B20") else "DALY"
 
     @classmethod
     def from_document(cls, document: Dict[str, Any]) -> "HardwareConfig":
@@ -153,6 +184,13 @@ class HardwareConfig:
         gpio = controller["gpio"]
         edge = document["edge_computer"]
         link = document["esp32_pi_link"]
+        load_bank = document["load_bank"]
+        sensors = document["sensors"]
+
+        def pin(name: str) -> Optional[int]:
+            value = gpio.get(name)
+            return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
         return cls(
             controller=str(controller["model"]),
             gpio_provisional=bool(controller.get("gpio_provisional", False)),
@@ -167,13 +205,21 @@ class HardwareConfig:
             # The device node depends on the host (e.g. /dev/ttyACM0); unset means not configured.
             serial_port=os.getenv("BV_SERIAL_PORT") or None,
             serial_baud_rate=int(os.getenv("BV_SERIAL_BAUD") or link["baud"]),
-            i2c_sda_gpio=int(gpio["i2c_sda"]),
-            i2c_scl_gpio=int(gpio["i2c_scl"]),
-            onewire_gpio=int(gpio["onewire"]),
-            load_mosfet_gate_gpio=int(gpio["load_mosfet_gate"]),
-            daly_uart_tx_gpio=int(gpio["daly_uart_tx"]),
-            daly_uart_rx_gpio=int(gpio["daly_uart_rx"]),
-            load_bank_resistance_ohm=float(document["load_bank"]["resistance_ohm"]),
+            can_tx_gpio=pin("can_tx"),
+            can_rx_gpio=pin("can_rx"),
+            i2c_sda_gpio=pin("i2c_sda"),
+            i2c_scl_gpio=pin("i2c_scl"),
+            onewire_gpio=pin("onewire"),
+            load_mosfet_gate_gpio=pin("load_mosfet_gate"),
+            daly_uart_tx_gpio=pin("daly_uart_tx"),
+            daly_uart_rx_gpio=pin("daly_uart_rx"),
+            load_bank_resistance_ohm=float(load_bank["resistance_ohm"]),
+            # A missing flag means fitted (documents written before the flag existed).
+            load_bank_fitted=bool(load_bank.get("fitted", True)),
+            load_bank_fitted_note=str(load_bank.get("fitted_note", "")),
+            fitted_sensors=tuple(str(s["id"]) for s in sensors if bool(s.get("fitted", True))),
+            sensor_status_keys={str(s["id"]): str(s.get("status_key", s["id"])) for s in sensors},
+            current_sign_verified=bool(bms.get("current_sign", {}).get("verified", True)),
         )
 
 
@@ -242,6 +288,11 @@ class ThresholdLimit:
         )
 
 
+# Probe roles that count as pack temperature: probes on the cells, and the DALY's own NTC probes
+# (inside the pack, exact position not mapped).
+PACK_PROBE_ROLES = frozenset({"CELL", "BMS_NTC"})
+
+
 @dataclass(frozen=True)
 class DiagnosticThresholds:
     """
@@ -260,6 +311,7 @@ class DiagnosticThresholds:
     pi_link_lost_seconds: float
     sensor_stuck_seconds: float
     # packet key (e.g. "TEMP-03") -> threshold key / probe role, in probe order
+    # (roles: CELL, AMBIENT, LOAD_HEATSINK, or BMS_NTC = a DALY probe whose location is not mapped)
     probe_thresholds: Dict[str, str] = field(default_factory=dict)
     probe_roles: Dict[str, str] = field(default_factory=dict)
     # packet key -> probe id ("T1") and label, in probe order
@@ -268,6 +320,11 @@ class DiagnosticThresholds:
     # A firing rule steps down only once its value is back past the limit by this margin.
     hysteresis_relative: float = 0.01
     hysteresis_temperature_c: float = 0.5
+
+    @property
+    def pack_probe_keys(self) -> Tuple[str, ...]:
+        """Packet keys of the probes that measure the pack itself (not the heatsink, not ambient)."""
+        return tuple(key for key, role in self.probe_roles.items() if role in PACK_PROBE_ROLES)
 
     def limit(self, key: str) -> ThresholdLimit:
         value = getattr(self, key, None)
