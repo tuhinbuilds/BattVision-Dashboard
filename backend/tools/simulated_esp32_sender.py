@@ -6,8 +6,10 @@ into the local Python Edge Backend to test the complete offline pipeline:
 
   SIMULATED ESP32 -> PYTHON BACKEND -> SQLITE -> WEBSOCKET -> REACT DASHBOARD
 
-The simulated pack discharges into the resistive load bank. Topology, load resistance and
-idle current are read from shared/hardware.json, the same file the backend and dashboard use.
+The simulated pack discharges at about 5 A (the load-bank resistance and idle current from
+shared/hardware.json, the same file the backend and dashboard use). This is a simulation
+only: the built hardware cannot switch its load bank (load_bank.fitted = false).
+Sensors that are not fitted in the build are reported as NOT_FITTED in sensor_status.
 
 Usage:
   backend/.venv/bin/python backend/tools/simulated_esp32_sender.py --count 30 --interval 1.0
@@ -31,6 +33,21 @@ SERIES_GROUPS = int(_HARDWARE["pack"]["series_count"])
 PARALLEL_CELLS = int(_HARDWARE["pack"]["parallel_count"])
 LOAD_RESISTANCE_OHM = float(_HARDWARE["load_bank"]["resistance_ohm"])
 IDLE_CURRENT_A = float(_HARDWARE["load_bank"]["electronics_idle_current_a"])
+# sensor id -> its key in sensor_status, for the sensors fitted / not fitted in this build
+_STATUS_KEYS = {s["id"]: s.get("status_key", s["id"]) for s in _HARDWARE["sensors"]}
+_FITTED = {s["id"] for s in _HARDWARE["sensors"] if s.get("fitted", True)}
+
+
+def _sensor_status(drop_temp3: bool) -> dict:
+    status = {
+        _STATUS_KEYS[sensor_id]: "SIMULATED" if sensor_id in _FITTED else "NOT_FITTED"
+        for sensor_id in _STATUS_KEYS
+    }
+    for probe in _HARDWARE["temperature_probes"]:
+        status[probe["packet_key"]] = "SIMULATED"
+    if drop_temp3:
+        status["TEMP-03"] = "UNAVAILABLE"
+    return status
 
 # Illustrative simulation constants (not measured values)
 CELL_INTERNAL_RESISTANCE_OHM = 0.030  # per cell, so 0.030 / P per series group
@@ -68,6 +85,12 @@ def build_simulated_packet(seq: int, soc_pct: float, drop_temp3: bool = False) -
     power_w = round(pack_v * current_a, 2)
 
     slow = math.sin(phase * 0.2)
+    accel = {
+        "x": round(math.sin(phase * 2.5) * 0.02, 3),
+        "y": round(math.cos(phase * 2.1) * 0.015, 3),
+        "z": round(1.0 + math.sin(phase * 3.1) * 0.01, 3),
+    }
+    dynamic = (accel["x"], accel["y"], accel["z"] - 1.0)
     return {
         "schema_version": "1.0",
         "device_id": "BV-ESP32-SIM-01",
@@ -79,16 +102,17 @@ def build_simulated_packet(seq: int, soc_pct: float, drop_temp3: bool = False) -
         "power": power_w,
         "state_of_charge": round(soc_pct, 2),
         "temperatures": {
-            # T1 / T2 on the cells, T3 on the load-bank heatsink, T4 ambient
+            # The four pack probes (the DALY NTC probes T1-T4 in the built hardware)
             "TEMP-01": round(28.6 + slow * 0.8, 1),
             "TEMP-02": round(30.4 + slow * 0.9, 1),
-            "TEMP-03": None if drop_temp3 else round(55.0 + slow * 3.0, 1),
+            "TEMP-03": None if drop_temp3 else round(29.5 + slow * 0.8, 1),
             "TEMP-04": round(26.0 + math.sin(phase * 0.05) * 0.3, 1),
         },
-        "accelerometer": {
-            "x": round(math.sin(phase * 2.5) * 0.02, 3),
-            "y": round(math.cos(phase * 2.1) * 0.015, 3),
-            "z": round(1.0 + math.sin(phase * 3.1) * 0.01, 3),
+        "accelerometer": accel,
+        # Vibration as firmware bv-can-imu-1.2 reports it (simulated from this one sample)
+        "adc_channels": {
+            "VIB_RMS_G": round(math.sqrt(sum(a * a for a in dynamic) / 3), 4),
+            "VIB_PEAK_G": round(max(abs(a) for a in dynamic), 4),
         },
         "gyroscope": {
             "x": round(math.sin(phase * 1.7) * 0.4, 2),
@@ -96,16 +120,7 @@ def build_simulated_packet(seq: int, soc_pct: float, drop_temp3: bool = False) -
             "z": round(math.sin(phase * 1.1) * 0.2, 2),
         },
         "cell_voltages": cell_voltages,
-        "sensor_status": {
-            "INA226": "SIMULATED",
-            "ACS758-50B": "SIMULATED",
-            "ADS1115": "SIMULATED",
-            "TEMP-01": "SIMULATED",
-            "TEMP-02": "SIMULATED",
-            "TEMP-03": "UNAVAILABLE" if drop_temp3 else "SIMULATED",
-            "TEMP-04": "SIMULATED",
-            "MPU6050": "SIMULATED",
-        },
+        "sensor_status": _sensor_status(drop_temp3),
         "validity": {
             "pack_voltage": True,
             "pack_current": True,
