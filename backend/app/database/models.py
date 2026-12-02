@@ -54,6 +54,10 @@ class TelemetryRecordORM(Base):
     gyro_x: Mapped[float | None] = mapped_column(Float, nullable=True)
     gyro_y: Mapped[float | None] = mapped_column(Float, nullable=True)
     gyro_z: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Vibration over the firmware's last 1 s window (gravity and offset removed), in g:
+    # adc_channels.VIB_RMS_G / VIB_PEAK_G in the packet (firmware bv-can-imu-1.2). Schema v6.
+    vib_rms_g: Mapped[float | None] = mapped_column(Float, nullable=True)
+    vib_peak_g: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     # Series-group voltages G1..Gn (JSON list, nulls kept)
     cell_voltages_json: Mapped[str | None] = mapped_column(Text, nullable=True)
