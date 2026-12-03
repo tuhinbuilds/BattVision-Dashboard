@@ -62,6 +62,13 @@
 .o-pack3d__tag[data-alert="warning"] { border-color: var(--ember); }
 .o-pack3d__tag[data-alert="critical"] { border-color: var(--flare); }
 .o-pack3d__tag--probe { background: rgba(7, 9, 10, 0.6); }
+/* B- / B+ on the terminal tabs, and the BMS board */
+.o-pack3d__term {
+  padding: 1px 6px; border-radius: var(--r-1, 4px);
+  background: rgba(7, 9, 10, 0.66); border: 1px solid rgba(201, 176, 122, 0.55);
+  font-family: var(--font-mono); font-size: 12px; color: var(--fg-0); white-space: nowrap;
+}
+.o-pack3d__term--bms { border-color: var(--line); color: var(--fg-1); letter-spacing: 0.08em; }
 .o-pack3d__tip {
   width: max-content; max-width: 320px; padding: 8px 12px; border-radius: var(--r-2);
   background: var(--ink-2); border: 1px solid var(--line-strong); box-shadow: var(--shadow-float);
@@ -109,11 +116,15 @@
 /* ---- 2D pack ---- */
 .o-pack2d { position: absolute; inset: 0; width: 100%; height: 100%; }
 .o-pack2d__shell { fill: rgba(26, 38, 40, 0.55); stroke: #3a4a4c; stroke-width: 1.2; }
-.o-pack2d__shell--front { fill: rgba(20, 28, 30, 0.85); }
+.o-pack2d__cap { stroke: #3a4a4c; stroke-width: 1; }
 .o-pack2d__core { transition: height var(--d-slow) var(--ease-settle), y var(--d-slow) var(--ease-settle); filter: drop-shadow(0 0 10px rgba(var(--flow-rgb), 0.35)); }
-.o-pack2d__bar { fill: #8f9a93; opacity: 0.85; }
+.o-pack2d__bar { fill: #8f9a93; opacity: 0.85; stroke: #4a5552; stroke-width: 0.6; }
+.o-pack2d__bar[data-plate="bottom"] { opacity: 0.5; }
+.o-pack2d__bar[data-kind="tab"] { fill: #c9b07a; }
+.o-pack2d__lead { fill: none; stroke: #2f3b3c; stroke-width: 4; stroke-linejoin: round; stroke-linecap: round; }
+.o-pack2d__bms polygon { fill: rgba(28, 42, 43, 0.9); stroke: var(--line-strong); stroke-width: 1; }
 .o-pack2d__group { cursor: pointer; outline: none; }
-.o-pack2d__group[data-hover] .o-pack2d__shell--front { stroke: var(--flow); stroke-width: 2; }
+.o-pack2d__group[data-hover] .o-pack2d__shell { stroke: var(--flow); stroke-width: 2; }
 /* Sizes are viewBox units; --u (units per CSS px, set by Pack2D) keeps them readable when the
    pack is drawn small. */
 .o-pack2d__id { font-family: var(--font-display); font-weight: 700; font-size: max(22px, calc(13px * var(--u, 1))); fill: var(--fg-0); }
@@ -121,7 +132,7 @@
 .o-pack2d__plabel { font-family: var(--font-mono); font-size: max(12px, calc(12px * var(--u, 1))); fill: var(--fg-1); }
 .o-pack2d__term { font-family: var(--font-mono); font-size: max(12px, calc(12px * var(--u, 1))); fill: var(--fg-2); }
 /* a dark halo keeps the labels legible where they cross a cell outline or the current path */
-.o-pack2d__id, .o-pack2d__v, .o-pack2d__plabel, .o-pack2d__term {
+.o-pack2d__label, .o-pack2d__id, .o-pack2d__v, .o-pack2d__plabel, .o-pack2d__term {
   paint-order: stroke; stroke: var(--ink-0); stroke-width: calc(4px * var(--u, 1)); stroke-linejoin: round;
 }
 .o-pack2d__probe { stroke: var(--ink-0); stroke-width: 2; }
@@ -140,7 +151,7 @@
 /* ---- supporting row ---- */
 .o-support {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.35fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.35fr);
   margin-top: var(--s-8);
   border-top: 1px solid var(--line);
 }
@@ -154,6 +165,10 @@
 .o-support__cell[data-tone="warn"] .o-support__v { color: var(--ember); }
 .o-support__cell[data-tone="crit"] .o-support__v { color: var(--flare); }
 .o-support__cell[data-tone="none"] .o-support__v { color: var(--fg-2); }
+/* vibration cell: value with a micro-trace beside it, then peak and the three axes */
+.o-support__vibrow { display: flex; align-items: center; gap: var(--s-3); min-width: 0; }
+.o-support__vibrow .o-readout__trace { width: 72px; height: 28px; }
+.o-support__cell--vib .o-vibaxes { margin-top: 2px; gap: 2px var(--s-3); }
 .o-support__links { list-style: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px var(--s-4); }
 .o-support__links .o-led { display: grid; grid-template-columns: 8px minmax(0, 1fr); column-gap: 8px; align-items: center; min-width: 0; }
 .o-support__links .o-led span { color: var(--fg-0); font-size: var(--text-12); }
@@ -164,15 +179,16 @@
   .o-overview__stage { grid-template-columns: minmax(0, 1fr); gap: var(--s-6); }
   .o-support { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .o-support__cell { border-right: 0; margin-right: 0; border-bottom: 1px solid var(--line); padding-bottom: var(--s-4); }
-  .o-support__cell--links { grid-column: 1 / -1; }
+  .o-support__cell--links, .o-support__cell--vib { grid-column: 1 / -1; }
 }
 @media (max-width: 720px) {
   .o-overview__head { margin-bottom: var(--s-3); }
   .o-overview__head .o-pagehead__title { font-size: var(--text-40); }
   .o-pack__viewport { height: 300px; border-radius: var(--r-3); margin: 0 calc(var(--gutter) * -0.5); }
   .o-pack__inspect { min-height: 36px; }
-  /* the chips below carry the group values on a phone; keep only the probe tags in 3D */
-  .o-pack3d__tag:not(.o-pack3d__tag--probe) { display: none; }
+  /* the chips below carry the group values on a phone: the pack keeps only the group names */
+  .o-pack3d__tag:not(.o-pack3d__tag--probe) span { display: none; }
+  .o-pack3d__tag, .o-pack3d__term { padding: 1px 6px; font-size: 11px; }
   .o-pack2d__v { display: none; }
   .o-pack__foot { flex-direction: column; align-items: stretch; }
   .o-chips { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }

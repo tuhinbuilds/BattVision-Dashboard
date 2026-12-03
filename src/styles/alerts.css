@@ -36,7 +36,9 @@
 .o-mini__probe .o-mini__ring { fill: none; stroke: var(--line-strong); stroke-width: 1.2; }
 .o-mini__box rect { fill: var(--ink-2); stroke: var(--line-strong); stroke-width: 1.2; }
 .o-mini__fin { stroke: var(--line-strong); stroke-width: 2; stroke-linecap: round; }
-.o-mini__wire { stroke: var(--line-strong); stroke-width: 1; stroke-dasharray: 2 3; }
+.o-mini__wire { fill: none; stroke: var(--line-strong); stroke-width: 1; stroke-dasharray: 2 3; }
+/* the series path B- -> B+ through the groups */
+.o-mini__path { fill: none; stroke: rgba(var(--flow-rgb, 182, 227, 90), 0.35); stroke-width: 1.5; stroke-linejoin: round; }
 
 .o-mini [data-level="warn"], .o-mini [data-level="ack-warn"] { --src: var(--ember); }
 .o-mini [data-level="crit"], .o-mini [data-level="ack-crit"] { --src: var(--flare); }
