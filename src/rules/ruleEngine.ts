@@ -14,7 +14,7 @@
  * checked against the same cases (shared/alert_rule_cases.json). In HARDWARE the backend's
  * results are shown; this engine runs only on simulated data in DEMO.
  */
-import { HardwareConfig, ThresholdPair } from '../config/hardware';
+import { HardwareConfig, ProbeSpec, ThresholdPair, measurementSources, sensorFitted } from '../config/hardware';
 import { fmt, isValidNumber } from '../lib/format';
 import type { Measurement, Provenance, TelemetrySnapshot } from '../types/measurement';
 
@@ -91,8 +91,23 @@ interface CellReading {
   source: string;
 }
 
-/** Every valid per-group voltage from both sources (ADS1115 taps and DALY). */
-function cellReadings(s: TelemetrySnapshot): CellReading[] {
+/** Rule on the hottest probe whose place in the pack is not mapped (the DALY's NTC probes). */
+export const TEMP_PACK = 'TEMP_PACK';
+export const TEMP_PACK_NAME = 'Pack temperature (hottest BMS probe)';
+const unmapped = (hw: HardwareConfig): ProbeSpec[] => hw.probes.filter((p) => p.role === 'BMS_NTC');
+
+/** Rule name of a temperature probe (the backend's probe_rule_name gives the same text). */
+export function probeRuleName(probe: ProbeSpec): string {
+  if (probe.role === 'LOAD_HEATSINK') return `Heatsink temperature (${probe.id})`;
+  if (probe.role === 'BMS_NTC') return `BMS probe temperature (${probe.id})`;
+  return `${probe.label} temperature (${probe.id})`;
+}
+
+/**
+ * Every valid per-group voltage from both lists: the group voltages (ADS1115 taps when
+ * fitted, otherwise the DALY's own cell voltages) and the DALY block.
+ */
+function cellReadings(s: TelemetrySnapshot, hw: HardwareConfig): CellReading[] {
   const out: CellReading[] = [];
   const add = (list: Measurement[], label: string): void => {
     list.forEach((m, i) => {
@@ -101,7 +116,7 @@ function cellReadings(s: TelemetrySnapshot): CellReading[] {
       }
     });
   };
-  add(s.groupVoltages, 'ADS1115 tap');
+  add(s.groupVoltages, measurementSources(hw).groups === 'ADS1115' ? 'ADS1115 tap' : 'DALY');
   add(s.bms.cellVoltages, 'DALY');
   return out;
 }
@@ -133,7 +148,7 @@ export function evaluateRules(
 ): RuleResult[] {
   const t = hw.thresholds;
   const results: RuleResult[] = [];
-  const cells = cellReadings(s);
+  const cells = cellReadings(s, hw);
   const prevState = (id: string): RuleState | undefined => ctx.prev?.find((r) => r.id === id)?.state;
   const relMargin = (limit: number) => Math.abs(limit) * hw.alerts.hysteresisRelative;
   const tempMargin = () => hw.alerts.hysteresisTemperatureC;
@@ -222,7 +237,7 @@ export function evaluateRules(
         observedLabel: fmt(dischargeA, 'A', 2),
         thresholdLabel: dLabel,
         provenance: s.packCurrent.provenance,
-        explanation: dState === 'PASS' ? 'Discharge current is within limits.' : 'Discharge current is above the limit for this load bank.',
+        explanation: dState === 'PASS' ? 'Discharge current is within limits.' : 'Discharge current is above the limit for this pack.',
       });
       results.push({
         id: 'CHARGE_OVER_CURRENT',
@@ -238,12 +253,43 @@ export function evaluateRules(
     }
   }
 
-  // --- temperatures: each probe against its own limits ---
+  // --- temperatures: the hottest unmapped probe as one rule (their place is unknown, so no
+  // probe stands for a particular cell), then every probe with a known place on its own ---
+  const pack = unmapped(hw);
+  if (pack.length) {
+    const pair = t[pack[0].threshold];
+    const label = thresholdLabel(pair, '°C', 0);
+    let hot: { probe: ProbeSpec; m: Measurement } | null = null;
+    hw.probes.forEach((probe, idx) => {
+      const m = s.temperatures[idx];
+      if (probe.role !== 'BMS_NTC' || !m || !isValidNumber(m.value)) return;
+      if (!hot || m.value > (hot.m.value as number)) hot = { probe, m };
+    });
+    const h = hot as { probe: ProbeSpec; m: Measurement } | null;
+    if (!h) {
+      results.push(notEvaluated(TEMP_PACK, TEMP_PACK_NAME, { kind: 'PROBE', id: pack[0].id }, label, 'No BMS probe has a reading.'));
+    } else {
+      const value = h.m.value as number;
+      const state = classify(value, pair, prevState(TEMP_PACK), tempMargin);
+      results.push({
+        id: TEMP_PACK,
+        name: TEMP_PACK_NAME,
+        state,
+        target: { kind: 'PROBE', id: h.probe.id },
+        observed: value,
+        observedLabel: `${fmt(value, '°C', 1)} on ${h.probe.id}`,
+        thresholdLabel: label,
+        provenance: h.m.provenance,
+        explanation: state === 'PASS' ? 'Every BMS probe is within its limits.' : `BMS probe ${h.probe.id} (location not mapped) is above its ${state.toLowerCase()} limit.`,
+      });
+    }
+  }
   hw.probes.forEach((probe, idx) => {
+    if (probe.role === 'BMS_NTC') return;
     const pair = t[probe.threshold];
     const label = thresholdLabel(pair, '°C', 0);
     const id = `TEMP_${probe.id}`;
-    const name = probe.role === 'LOAD_HEATSINK' ? `Heatsink temperature (${probe.id})` : `${probe.label} temperature (${probe.id})`;
+    const name = probeRuleName(probe);
     const m = s.temperatures[idx];
     if (!m || !isValidNumber(m.value)) {
       results.push(notEvaluated(id, name, { kind: 'PROBE', id: probe.id }, label, `${probe.id} has no reading.`));
@@ -311,15 +357,17 @@ export function evaluateRules(
       results.push(notEvaluated('SENSOR_FAULT', 'Sensor fault', { kind: 'SENSOR', id: 'ALL' }, label, 'No telemetry stream.'));
     } else {
       const missing: string[] = [];
-      if (s.packVoltage.value === null) missing.push('INA226 voltage');
-      if (s.packCurrent.value === null) missing.push('INA226 current');
+      // Named after the sensor fitted in this build; a sensor that is not fitted is not a fault.
+      const sources = measurementSources(hw);
+      if (s.packVoltage.value === null) missing.push(`${sources.pack} voltage`);
+      if (s.packCurrent.value === null) missing.push(`${sources.pack} current`);
       s.groupVoltages.forEach((g, i) => {
-        if (g.value === null) missing.push(`ADS1115 group S${i + 1}`);
+        if (g.value === null) missing.push(sources.groups === 'ADS1115' ? `ADS1115 group S${i + 1}` : `DALY cell S${i + 1}`);
       });
       s.temperatures.forEach((m) => {
-        if (m.value === null) missing.push(`DS18B20 ${m.probeId}`);
+        if (m.value === null) missing.push(`${sources.temperatures === 'DS18B20' ? 'DS18B20' : 'DALY probe'} ${m.probeId}`);
       });
-      if (s.accel.x.value === null || s.accel.y.value === null || s.accel.z.value === null) missing.push('MPU6050');
+      if (sensorFitted(hw, 'MPU6050') && (s.accel.x.value === null || s.accel.y.value === null || s.accel.z.value === null)) missing.push('MPU6050');
       results.push({
         id: 'SENSOR_FAULT',
         name: 'Sensor fault',
@@ -357,8 +405,11 @@ export function unevaluatedRules(hw: HardwareConfig, reason: string): RuleResult
     notEvaluated('DISCHARGE_OVER_CURRENT', 'Discharge over-current', pack, thresholdLabel(t.dischargeOverCurrentA, 'A', 1), reason),
     notEvaluated('CHARGE_OVER_CURRENT', 'Charge over-current', pack, thresholdLabel(t.chargeOverCurrentA, 'A', 1), reason),
   ];
+  const pack0 = unmapped(hw)[0];
+  if (pack0) out.push(notEvaluated(TEMP_PACK, TEMP_PACK_NAME, { kind: 'PROBE', id: pack0.id }, thresholdLabel(t[pack0.threshold], '°C', 0), reason));
   hw.probes.forEach((probe) => {
-    const name = probe.role === 'LOAD_HEATSINK' ? `Heatsink temperature (${probe.id})` : `${probe.label} temperature (${probe.id})`;
+    if (probe.role === 'BMS_NTC') return;
+    const name = probeRuleName(probe);
     out.push(notEvaluated(`TEMP_${probe.id}`, name, { kind: 'PROBE', id: probe.id }, thresholdLabel(t[probe.threshold], '°C', 0), reason));
   });
   out.push(notEvaluated('PI_LINK', 'Pi link', { kind: 'LINK', id: 'ESP32-PI' }, `no frame from the ESP32 for > ${fmt(hw.timeouts.piLinkLostMs / 1000, 's', 0)}`, reason));
