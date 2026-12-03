@@ -1,6 +1,9 @@
 /**
- * The 4S3P pack in 3D (three.js via React Three Fiber). Loaded lazily: three.js is only
- * downloaded when this component is used.
+ * The pack in 3D (three.js via React Three Fiber), drawn from the layout model in
+ * geometry.ts (shared/hardware.json "pack_layout"): cells where they stand, nickel strips
+ * and straps on the plates they are on, the B- / B+ tabs and leads to the BMS, and the
+ * current moving along the series path. Loaded lazily: three.js is only downloaded when
+ * this component is used.
  *
  * Performance: instanced cells / cores / caps / rings / particles, devicePixelRatio capped
  * at 1.5, frameloop "demand" (a frame is drawn only when data changes or something is
@@ -13,12 +16,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import { fmt } from '../lib/format';
-import { CELL_H, CELL_R, busbarOnTop, cellZ, currentPath, groupX, samplePath, PARALLEL_PITCH } from './geometry';
+import { laneDirection, samplePath, type PackGeometry } from './geometry';
 import { FLOW_COLOR, groupTooltip, heatColor, type AlertLevel, type PackView } from './packModel';
 import { PROBE_MS } from './renderer';
 
 export interface Pack3DProps {
   view: PackView;
+  geo: PackGeometry;
   seriesCount: number;
   parallelCount: number;
   hover: number | null;
@@ -33,8 +37,8 @@ export interface Pack3DProps {
   onProbeResult: (meanMs: number | null) => void;
 }
 
-const HOME_TARGET = new THREE.Vector3(2.6, 2.8, 0);
-const HOME_CAMERA = new THREE.Vector3(17.5, 13.5, 24.5);
+/** Camera direction from the pack centre: from the front right (the terminal end), above. */
+const HOME_DIR = new THREE.Vector3(14.9, 14.5, 24.5).normalize();
 const PARTICLES_PER_LANE = 70;
 const tmpM = new THREE.Matrix4();
 const tmpQ = new THREE.Quaternion();
@@ -91,22 +95,25 @@ function useDisposable<T extends { dispose: () => void }>(make: () => T, deps: u
 
 /* ------------------------------------------------------------------ cells */
 
-function Cells({ view, S, P, hover, focus, onHover, onFocus }: {
-  view: PackView; S: number; P: number; hover: number | null; focus: number | null;
+function Cells({ view, geo, hover, focus, onHover, onFocus }: {
+  view: PackView; geo: PackGeometry; hover: number | null; focus: number | null;
   onHover: (i: number | null) => void; onFocus: (i: number | null) => void;
 }) {
-  const count = S * P;
+  const P = geo.parallelCount;
+  const count = geo.cells.length;
+  const CELL_R = geo.cellR;
+  const CELL_H = geo.cellH;
   const shellRef = useRef<THREE.InstancedMesh>(null);
   const coreRef = useRef<THREE.InstancedMesh>(null);
   const capRef = useRef<THREE.InstancedMesh>(null);
   const rimRef = useRef<THREE.InstancedMesh>(null);
   const surfRef = useRef<THREE.InstancedMesh>(null);
 
-  const shellGeo = useDisposable(() => new THREE.CylinderGeometry(CELL_R, CELL_R, CELL_H, 40, 1, true).translate(0, CELL_H / 2, 0), []);
-  const coreGeo = useDisposable(() => new THREE.CylinderGeometry(CELL_R * 0.66, CELL_R * 0.66, 1, 28).translate(0, 0.5, 0), []);
-  const capGeo = useDisposable(() => new THREE.CylinderGeometry(CELL_R * 1.01, CELL_R * 1.01, 0.24, 40), []);
-  const rimGeo = useDisposable(() => new THREE.TorusGeometry(CELL_R, 0.045, 6, 48).rotateX(Math.PI / 2), []);
-  const surfGeo = useDisposable(() => new THREE.TorusGeometry(CELL_R * 0.66, 0.06, 6, 40).rotateX(Math.PI / 2), []);
+  const shellGeo = useDisposable(() => new THREE.CylinderGeometry(CELL_R, CELL_R, CELL_H, 40, 1, true).translate(0, CELL_H / 2, 0), [CELL_R, CELL_H]);
+  const coreGeo = useDisposable(() => new THREE.CylinderGeometry(CELL_R * 0.66, CELL_R * 0.66, 1, 28).translate(0, 0.5, 0), [CELL_R]);
+  const capGeo = useDisposable(() => new THREE.CylinderGeometry(CELL_R * 1.01, CELL_R * 1.01, 0.24, 40), [CELL_R]);
+  const rimGeo = useDisposable(() => new THREE.TorusGeometry(CELL_R, 0.045, 6, 48).rotateX(Math.PI / 2), [CELL_R]);
+  const surfGeo = useDisposable(() => new THREE.TorusGeometry(CELL_R * 0.66, 0.06, 6, 40).rotateX(Math.PI / 2), [CELL_R]);
 
   const shellMat = useDisposable(
     () => new THREE.MeshStandardMaterial({ color: '#203033', transparent: true, opacity: 0.38, roughness: 0.12, metalness: 0.35, depthWrite: false, side: THREE.DoubleSide }),
@@ -122,23 +129,18 @@ function Cells({ view, S, P, hover, focus, onHover, onFocus }: {
     const shell = shellRef.current;
     const rim = rimRef.current;
     if (!shell || !rim) return;
-    for (let k = 0; k < S; k++) {
-      for (let p = 0; p < P; p++) {
-        const i = k * P + p;
-        const x = groupX(k, S);
-        const z = cellZ(p, P);
-        tmpM.makeTranslation(x, 0, z);
-        shell.setMatrixAt(i, tmpM);
-        tmpM.makeTranslation(x, CELL_H, z);
-        rim.setMatrixAt(i * 2, tmpM);
-        tmpM.makeTranslation(x, 0.02, z);
-        rim.setMatrixAt(i * 2 + 1, tmpM);
-      }
-    }
+    geo.cells.forEach(({ x, z }, i) => {
+      tmpM.makeTranslation(x, 0, z);
+      shell.setMatrixAt(i, tmpM);
+      tmpM.makeTranslation(x, CELL_H, z);
+      rim.setMatrixAt(i * 2, tmpM);
+      tmpM.makeTranslation(x, 0.02, z);
+      rim.setMatrixAt(i * 2 + 1, tmpM);
+    });
     shell.instanceMatrix.needsUpdate = true;
     rim.instanceMatrix.needsUpdate = true;
     shell.computeBoundingSphere();
-  }, [S, P]);
+  }, [geo, CELL_H]);
 
   // Data-driven: SoC core height, flow colour, cap temperature tint
   const flowCol = view.live ? FLOW_COLOR[view.flow] : FLOW_COLOR.none;
@@ -151,13 +153,10 @@ function Cells({ view, S, P, hover, focus, onHover, onFocus }: {
     const socFrac = view.soc === null ? 0 : view.soc / 100;
     const h = Math.max(0.02, socFrac * maxH);
     const glow = view.live ? 0.42 + view.magnitude * 0.5 : 0.25;
-    for (let k = 0; k < S; k++) {
+    geo.cells.forEach(({ x, z, group: k }, i) => {
       const g = view.groups[k];
       const emphasised = focus === null || focus === k;
-      for (let p = 0; p < P; p++) {
-        const i = k * P + p;
-        const x = groupX(k, S);
-        const z = cellZ(p, P);
+      {
         tmpM.compose(tmpV.set(x, 0.42, z), tmpQ.identity(), tmpS.set(1, h, 1));
         core.setMatrixAt(i, tmpM);
         // light inside the glass: brighter while current flows (|I|), dim when not focused
@@ -170,13 +169,13 @@ function Cells({ view, S, P, hover, focus, onHover, onFocus }: {
         cap.setMatrixAt(i, tmpM);
         cap.setColorAt(i, tmpC.set(heatColor(g?.probe?.heat ?? null)).multiplyScalar(emphasised ? 1 : 0.5));
       }
-    }
+    });
     for (const mesh of [core, surf, cap]) {
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     }
     invalidate();
-  }, [view, S, P, focus, flowCol]);
+  }, [view, geo, CELL_H, focus, flowCol]);
 
   const groupOf = (instanceId: number | undefined) => (instanceId === undefined ? null : Math.floor(instanceId / P));
 
@@ -210,64 +209,72 @@ function Cells({ view, S, P, hover, focus, onHover, onFocus }: {
   );
 }
 
-/* --------------------------------------------------------------- busbars */
+/* ----------------------------------------------- strips, straps, leads, BMS */
 
-function Busbars({ S, P }: { S: number; P: number }) {
+/** Nickel strips and straps on both plates, the terminal tabs, the leads and the BMS board. */
+function Wiring({ geo }: { geo: PackGeometry }) {
   const stripRef = useRef<THREE.InstancedMesh>(null);
-  const mat = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#8b968f', roughness: 0.42, metalness: 0.35 }), []);
-  const leadMat = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#1e2627', roughness: 0.6, metalness: 0.2 }), []);
-  const geo = useDisposable(() => new THREE.BoxGeometry(1, 0.07, 1), []);
-  const span = (P - 1) * PARALLEL_PITCH;
-  const lastTop = !busbarOnTop(S - 2);
-  // [x, y, z, sx, sz] for every nickel strip
-  const strips = useMemo(() => {
-    const out: [number, number, number, number, number][] = [];
-    const yOf = (top: boolean) => (top ? CELL_H + 0.3 : -0.12);
-    for (let k = 0; k < S - 1; k++) {
-      const y = yOf(busbarOnTop(k));
-      const xa = groupX(k, S);
-      const xb = groupX(k + 1, S);
-      for (let p = 0; p < P; p++) out.push([(xa + xb) / 2, y, cellZ(p, P), xb - xa, 0.95]);
-      out.push([xa, y, 0, 0.95, span + 0.95]);
-      out.push([xb, y, 0, 0.95, span + 0.95]);
-    }
-    // B- under S1 and B+ on the free end of Sn
-    out.push([groupX(0, S), yOf(false), 0, 0.95, span + 0.95]);
-    out.push([groupX(S - 1, S), yOf(lastTop), 0, 0.95, span + 0.95]);
-    return out;
-  }, [S, P, span, lastTop]);
+  const mat = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.42, metalness: 0.35 }), []);
+  const leadMat = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#56625e', roughness: 0.55, metalness: 0.25 }), []);
+  const bmsMat = useDisposable(() => new THREE.MeshStandardMaterial({ color: '#1c2a2b', roughness: 0.7, metalness: 0.15, transparent: true, opacity: 0.9 }), []);
+  const geoBox = useDisposable(() => new THREE.BoxGeometry(1, 0.07, 1), []);
+  const leadGeos = useMemo(
+    () =>
+      geo.terminals.map((t) => {
+        const path = new THREE.CurvePath<THREE.Vector3>();
+        for (let i = 1; i < t.lead.length; i++) path.add(new THREE.LineCurve3(new THREE.Vector3(...t.lead[i - 1]), new THREE.Vector3(...t.lead[i])));
+        return new THREE.TubeGeometry(path, 24, 0.16, 8, false);
+      }),
+    [geo]
+  );
+  useEffect(() => () => leadGeos.forEach((g) => g.dispose()), [leadGeos]);
   useLayoutEffect(() => {
     const strip = stripRef.current;
     if (!strip) return;
-    strips.forEach(([x, y, z, sx, sz], i) => {
-      tmpM.compose(tmpV.set(x, y, z), tmpQ.identity(), tmpS.set(sx, 1, sz));
+    geo.strips.forEach((st, i) => {
+      const dx = st.b[0] - st.a[0];
+      const dz = st.b[1] - st.a[1];
+      const len = Math.hypot(dx, dz);
+      // a strip covers the cell ends it joins; a strap or a tab runs end to end
+      const sx = st.kind === 'strip' ? len + 0.95 : len + 0.5;
+      tmpQ.setFromAxisAngle(tmpV.set(0, 1, 0), -Math.atan2(dz, dx));
+      tmpM.compose(tmpV.set((st.a[0] + st.b[0]) / 2, geo.plateY[st.plate] + (st.kind === 'strap' ? 0.06 : 0), (st.a[1] + st.b[1]) / 2), tmpQ, tmpS.set(sx, 1, st.kind === 'strap' ? 0.7 : 0.95));
       strip.setMatrixAt(i, tmpM);
+      strip.setColorAt(i, tmpC.set(st.kind === 'tab' ? '#c9b07a' : '#8b968f'));
     });
     strip.instanceMatrix.needsUpdate = true;
-  }, [strips]);
-  const x0 = groupX(0, S);
-  const xn = groupX(S - 1, S);
+    if (strip.instanceColor) strip.instanceColor.needsUpdate = true;
+  }, [geo]);
+  const b = geo.bms;
   return (
     <group>
-      <instancedMesh ref={stripRef} args={[geo, mat, strips.length]} frustumCulled={false} />
-      <mesh position={[x0 - 2.4, -0.12, 0]} material={leadMat}><boxGeometry args={[2.6, 0.24, 0.5]} /></mesh>
-      <mesh position={[xn + 2.4, lastTop ? CELL_H + 0.3 : -0.12, 0]} material={leadMat}><boxGeometry args={[2.6, 0.24, 0.5]} /></mesh>
+      <instancedMesh ref={stripRef} args={[geoBox, mat, geo.strips.length]} frustumCulled={false} />
+      {leadGeos.map((g, i) => (
+        <mesh key={geo.terminals[i].id} geometry={g} material={leadMat} />
+      ))}
+      {b && (
+        <mesh position={[(b.x0 + b.x1) / 2, 0.15, b.z]} material={bmsMat}>
+          <boxGeometry args={[b.x1 - b.x0, 0.3, b.depth]} />
+        </mesh>
+      )}
     </group>
   );
 }
 
 /* --------------------------------------------------------------- particles */
 
-function Particles({ view, S, P, reducedMotion }: { view: PackView; S: number; P: number; reducedMotion: boolean }) {
+function Particles({ view, geo, reducedMotion }: { view: PackView; geo: PackGeometry; reducedMotion: boolean }) {
   const ref = useRef<THREE.InstancedMesh>(null);
-  const lanes = useMemo(() => Array.from({ length: P }, (_, p) => samplePath(currentPath(S, cellZ(p, P)))), [S, P]);
+  const P = geo.parallelCount;
+  // discharge: B- -> S1 -> ... -> Sn -> B+ (phase grows); charge runs the same lanes backwards
+  const lanes = useMemo(() => geo.lanes.map(samplePath), [geo]);
   const count = PARTICLES_PER_LANE * P;
-  // evenly spaced, so a still frame shows two continuous streams (one per parallel lane)
-  const phase = useRef(new Float32Array(count).map((_, i) => (i % PARTICLES_PER_LANE) / PARTICLES_PER_LANE + (Math.floor(i / PARTICLES_PER_LANE) * 0.5) / PARTICLES_PER_LANE));
-  const geo = useDisposable(() => new THREE.SphereGeometry(0.12, 8, 6), []);
+  // evenly spaced, so a still frame shows continuous streams (one per parallel lane)
+  const phase = useRef(new Float32Array(count).map((_, i) => (i % PARTICLES_PER_LANE) / PARTICLES_PER_LANE + (Math.floor(i / PARTICLES_PER_LANE) / P) / PARTICLES_PER_LANE));
+  const dot = useDisposable(() => new THREE.SphereGeometry(0.12, 8, 6), []);
   const mat = useDisposable(() => new THREE.MeshBasicMaterial({ transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }), []);
   const moving = view.live && (view.flow === 'discharge' || view.flow === 'charge');
-  const dir = view.flow === 'charge' ? -1 : 1;
+  const dir = laneDirection(view.flow);
 
   const place = (advance: number) => {
     const mesh = ref.current;
@@ -298,94 +305,62 @@ function Particles({ view, S, P, reducedMotion }: { view: PackView; S: number; P
     place(dir * speed * Math.min(delta, 0.05));
   });
 
-  return <instancedMesh ref={ref} args={[geo, mat, count]} frustumCulled={false} renderOrder={10} />;
+  return <instancedMesh ref={ref} args={[dot, mat, count]} frustumCulled={false} renderOrder={10} />;
 }
 
-/* --------------------------------------------------------- probes, heatsink */
+/* ------------------------------------------------------------------ alerts */
 
-function Pulse({ position, level, reducedMotion, radius = 1.2 }: { position: [number, number, number]; level: AlertLevel; reducedMotion: boolean; radius?: number }) {
+/** An alert ring around a group's footprint (an ellipse rx by rz). */
+function Pulse({ position, level, reducedMotion, rx, rz }: { position: [number, number, number]; level: AlertLevel; reducedMotion: boolean; rx: number; rz: number }) {
   const ref = useRef<THREE.Mesh>(null);
   const mat = useDisposable(() => new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, toneMapped: false }), []);
-  const geo = useDisposable(() => new THREE.TorusGeometry(radius, 0.07, 8, 56).rotateX(Math.PI / 2), [radius]);
+  const geo = useDisposable(() => new THREE.TorusGeometry(1, 0.07 / Math.min(rx, rz), 8, 72).rotateX(Math.PI / 2).scale(rx, 1, rz), [rx, rz]);
   mat.color.set(level === 'critical' ? '#ff6a5a' : '#ffb547');
   useFrame(({ clock }) => {
     if (!ref.current) return;
     if (reducedMotion) {
-      ref.current.scale.setScalar(1.25);
+      ref.current.scale.setScalar(1.08);
       mat.opacity = 0.85;
       return;
     }
     const t = (clock.elapsedTime % 1.6) / 1.6;
-    ref.current.scale.setScalar(0.85 + t * 0.9);
+    ref.current.scale.setScalar(0.95 + t * 0.35);
     mat.opacity = (1 - t) * 0.95;
   });
   return <mesh ref={ref} position={position} geometry={geo} material={mat} />;
 }
 
-function ProbePuck({ position, heat }: { position: [number, number, number]; heat: number | null }) {
-  const mat = useDisposable(() => new THREE.MeshStandardMaterial({ roughness: 0.3, metalness: 0.3, toneMapped: false }), []);
-  const col = heatColor(heat);
-  mat.color.set(col);
-  mat.emissive.set(col);
-  mat.emissiveIntensity = heat === null ? 0 : 0.25 + Math.min(1.5, heat) * 0.5;
-  return (
-    <mesh position={position} material={mat}>
-      <cylinderGeometry args={[0.38, 0.38, 0.34, 20]} />
-    </mesh>
-  );
-}
-
-function Heatsink({ position, heat }: { position: [number, number, number]; heat: number | null }) {
-  const finRef = useRef<THREE.InstancedMesh>(null);
-  const fins = 7;
-  const finGeo = useDisposable(() => new THREE.BoxGeometry(0.1, 2.0, 2.0), []);
-  const mat = useDisposable(() => new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.75, toneMapped: false }), []);
-  const col = heatColor(heat);
-  mat.color.set('#55605b');
-  mat.emissive.set(col);
-  mat.emissiveIntensity = heat === null ? 0 : Math.max(0, heat - 0.4) * 0.6;
-  useLayoutEffect(() => {
-    const fin = finRef.current;
-    if (!fin) return;
-    for (let i = 0; i < fins; i++) {
-      tmpM.makeTranslation((i - (fins - 1) / 2) * 0.3, 1.0, 0);
-      fin.setMatrixAt(i, tmpM);
-    }
-    fin.instanceMatrix.needsUpdate = true;
-  }, []);
-  return (
-    <group position={position}>
-      <mesh position={[0, 0.1, 0]} material={mat}>
-        <boxGeometry args={[2.3, 0.2, 2.2]} />
-      </mesh>
-      <instancedMesh ref={finRef} args={[finGeo, mat, fins]} frustumCulled={false} />
-    </group>
-  );
-}
-
 /* ----------------------------------------------------------- camera / frames */
 
-/** Narrow viewports (phones) need the camera further back to keep the whole pack in frame. */
-function homeCamera(aspect: number): THREE.Vector3 {
-  const k = Math.min(1.9, Math.max(1, 1.62 / Math.max(0.3, aspect)));
-  return HOME_TARGET.clone().add(HOME_CAMERA.clone().sub(HOME_TARGET).multiplyScalar(k));
+/** Where the camera looks: the middle of the pack and its leads, a little below the top plate. */
+function homeTarget(geo: PackGeometry): THREE.Vector3 {
+  const b = geo.bounds;
+  return new THREE.Vector3((b.x0 + b.x1) / 2, geo.cellH * 0.4, (b.z0 + b.z1) / 2);
 }
 
-function CameraRig({ focus, S, controls }: { focus: number | null; S: number; controls: React.RefObject<OrbitControlsImpl> }) {
+/** Far enough back to keep the whole pack in frame; narrow viewports (phones) need more. */
+function homeCamera(geo: PackGeometry, aspect: number): THREE.Vector3 {
+  const b = geo.bounds;
+  const span = Math.max(b.x1 - b.x0, (b.z1 - b.z0) * 1.6, geo.cellH * 2);
+  const k = Math.min(1.9, Math.max(1, 1.42 / Math.max(0.3, aspect)));
+  return homeTarget(geo).add(HOME_DIR.clone().multiplyScalar(span * 1.7 * k));
+}
+
+function CameraRig({ focus, geo, controls }: { focus: number | null; geo: PackGeometry; controls: React.RefObject<OrbitControlsImpl> }) {
   const { camera, size } = useThree();
   const aspect = size.width / Math.max(1, size.height);
-  const goal = useRef({ target: HOME_TARGET.clone(), camera: homeCamera(aspect), active: true });
+  const goal = useRef({ target: homeTarget(geo), camera: homeCamera(geo, aspect), active: true });
   useEffect(() => {
-    if (focus === null) {
-      goal.current = { target: HOME_TARGET.clone(), camera: homeCamera(aspect), active: true };
+    const g = focus === null ? undefined : geo.groups[focus];
+    if (!g) {
+      goal.current = { target: homeTarget(geo), camera: homeCamera(geo, aspect), active: true };
     } else {
-      const x = groupX(focus, S);
-      const target = new THREE.Vector3(x, 3.6, 0);
+      const target = new THREE.Vector3(g.x, geo.cellH * 0.5, g.z);
       const k = Math.min(1.6, Math.max(1, 1.4 / Math.max(0.3, aspect)));
       goal.current = { target, camera: target.clone().add(new THREE.Vector3(8.5, 6.5, 14).multiplyScalar(k)), active: true };
     }
     invalidate();
-  }, [focus, S, aspect]);
+  }, [focus, geo, aspect]);
   useFrame((_, delta) => {
     const g = goal.current;
     const c = controls.current;
@@ -435,31 +410,19 @@ function Probe({ enabled, onResult }: { enabled: boolean; onResult: (ms: number 
 /* -------------------------------------------------------------------- scene */
 
 function Scene(props: Pack3DProps & { controls: React.RefObject<OrbitControlsImpl> }) {
-  const { view, seriesCount: S, parallelCount: P, hover, focus, onHover, onFocus, reducedMotion, controls } = props;
+  const { view, geo, hover, focus, onHover, onFocus, reducedMotion, controls } = props;
   const floor = useDisposable(floorTexture, []);
   const idleSince = useRef(performance.now());
   const flowCol = view.live ? FLOW_COLOR[view.flow] : FLOW_COLOR.none;
-  const heatsinkX = groupX(S - 1, S) + 5.6;
-  const xn = groupX(S - 1, S);
-  const lastTop = !busbarOnTop(S - 2);
+  const target = useMemo(() => homeTarget(geo), [geo]);
+  const CELL_H = geo.cellH;
 
-  const pulses: { key: string; pos: [number, number, number]; level: AlertLevel; r?: number }[] = [];
+  // alert rings girdle the cells of the group they belong to (half way up, clear of the straps)
+  const pulses: { key: string; pos: [number, number, number]; level: AlertLevel; rx: number; rz: number }[] = [];
   view.groups.forEach((g, k) => {
-    if (g.alert !== 'none') pulses.push({ key: g.id, pos: [groupX(k, S), CELL_H + 0.6, 0], level: g.alert, r: 2.4 });
+    const s = geo.groups[k];
+    if (g.alert !== 'none' && s) pulses.push({ key: g.id, pos: [s.x, CELL_H * 0.5, s.z], level: g.alert, rx: s.halfX + 0.5, rz: s.halfZ + 0.4 });
   });
-  const cellProbes = view.probes.filter((p) => p.role === 'CELL');
-  const probePos = (id: string): [number, number, number] | null => {
-    const k = view.groups.findIndex((g) => g.probe?.id === id);
-    if (k < 0) return null;
-    const ks = view.groups.filter((g) => g.probe?.id === id).map((g) => g.index);
-    const x = ks.reduce((a, i) => a + groupX(i, S), 0) / ks.length;
-    return [x, CELL_H + 0.6, 0];
-  };
-  cellProbes.forEach((p) => {
-    const pos = probePos(p.id);
-    if (pos && p.alert !== 'none') pulses.push({ key: p.id, pos: [pos[0], pos[1] + 0.2, pos[2]], level: p.alert, r: 0.9 });
-  });
-  if (view.heatsink && view.heatsink.alert !== 'none') pulses.push({ key: 'hs', pos: [heatsinkX, 0.2, 0], level: view.heatsink.alert, r: 2.2 });
 
   const moving = view.live && (view.flow === 'discharge' || view.flow === 'charge') && !reducedMotion;
   const orbit = view.live && !reducedMotion && focus === null;
@@ -471,70 +434,60 @@ function Scene(props: Pack3DProps & { controls: React.RefObject<OrbitControlsImp
 
   const tooltipGroup = hover ?? focus;
   const tg = tooltipGroup !== null ? view.groups[tooltipGroup] : null;
+  const tgSpot = tg ? geo.groups[tg.index] : null;
+  // back-row labels float above the back edge, front-row ones sit on the plinth in front
+  const labelAt = (k: number): [number, number, number] => {
+    const s = geo.groups[k];
+    return s.labelSide === 'back' ? [s.x, CELL_H + 1.3, s.z - s.halfZ] : [s.x, -0.3, s.z + s.halfZ + 1.3];
+  };
+  const floorSize = Math.max(46, (geo.bounds.x1 - geo.bounds.x0) * 2.1);
 
   return (
     <>
       <color attach="background" args={['#07090a']} />
-      <fog attach="fog" args={['#07090a', 26, 52]} />
+      <fog attach="fog" args={['#07090a', 30, 64]} />
       <ambientLight intensity={0.45} />
       <directionalLight position={[8, 14, 10]} intensity={1.15} />
       <directionalLight position={[-10, 6, -8]} intensity={0.35} color="#4fd8e8" />
-      <pointLight position={[0, 3.6, 0]} color={flowCol} intensity={view.live ? 14 + view.magnitude * 50 : 0} distance={16} decay={2} />
+      <pointLight position={[target.x, 3.6, target.z]} color={flowCol} intensity={view.live ? 14 + view.magnitude * 50 : 0} distance={18} decay={2} />
 
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.32, 0]}>
-        <planeGeometry args={[46, 46]} />
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[target.x, -0.32, target.z]}>
+        <planeGeometry args={[floorSize, floorSize]} />
         <meshBasicMaterial map={floor} transparent depthWrite={false} />
       </mesh>
 
-      <Cells view={view} S={S} P={P} hover={hover} focus={focus} onHover={onHover} onFocus={onFocus} />
-      <Busbars S={S} P={P} />
-      <Particles view={view} S={S} P={P} reducedMotion={reducedMotion} />
-
-      {cellProbes.map((p) => {
-        const pos = probePos(p.id);
-        return pos ? <ProbePuck key={p.id} position={pos} heat={p.heat} /> : null;
-      })}
-      {view.heatsink && <Heatsink position={[heatsinkX, -0.25, 0]} heat={view.heatsink.heat} />}
-      {/* lead from the pack to the load bank */}
-      <mesh position={[(xn + 3.8 + heatsinkX - 1.4) / 2, lastTop ? CELL_H + 0.3 : -0.12, 0]}>
-        <boxGeometry args={[Math.max(0.1, heatsinkX - 1.4 - (xn + 3.8)), 0.16, 0.3]} />
-        <meshStandardMaterial color="#1e2627" />
-      </mesh>
+      <Cells view={view} geo={geo} hover={hover} focus={focus} onHover={onHover} onFocus={onFocus} />
+      <Wiring geo={geo} />
+      <Particles view={view} geo={geo} reducedMotion={reducedMotion} />
 
       {pulses.map((p) => (
-        <Pulse key={p.key} position={p.pos} level={p.level} reducedMotion={reducedMotion} radius={p.r} />
+        <Pulse key={p.key} position={p.pos} level={p.level} reducedMotion={reducedMotion} rx={p.rx} rz={p.rz} />
       ))}
 
-      {/* group labels on the plinth */}
-      {view.groups.map((g, k) => (
-        <Html key={g.id} position={[groupX(k, S), -0.3, (P / 2) * PARALLEL_PITCH + 1.2]} center zIndexRange={[2, 0]} style={{ pointerEvents: 'none' }}>
-          <div className="o-pack3d__tag" data-active={tooltipGroup === k || undefined} data-alert={g.alert !== 'none' ? g.alert : undefined}>
-            <b>{g.id}</b>
-            <span>{fmt(g.voltage.value, 'V', 3)}</span>
-          </div>
-        </Html>
-      ))}
-      {view.heatsink && (
-        <Html position={[heatsinkX, 2.8, 0]} center zIndexRange={[2, 0]} style={{ pointerEvents: 'none' }}>
-          <div className="o-pack3d__tag o-pack3d__tag--probe" data-alert={view.heatsink.alert !== 'none' ? view.heatsink.alert : undefined}>
-            <b>{view.heatsink.id}</b>
-            <span>{fmt(view.heatsink.value, '°C', 1)}</span>
-          </div>
-        </Html>
-      )}
-      {cellProbes.map((p) => {
-        const pos = probePos(p.id);
-        return pos ? (
-          <Html key={`l${p.id}`} position={[pos[0], pos[1] + 1.1, pos[2]]} center zIndexRange={[2, 0]} style={{ pointerEvents: 'none' }}>
-            <div className="o-pack3d__tag o-pack3d__tag--probe" data-alert={p.alert !== 'none' ? p.alert : undefined}>
-              <b>{p.id}</b>
-              <span>{fmt(p.value, '°C', 1)}</span>
+      {/* group labels on the plinth, on the outer side of each group's row */}
+      {view.groups.map((g, k) =>
+        geo.groups[k] ? (
+          <Html key={g.id} position={labelAt(k)} center zIndexRange={[2, 0]} style={{ pointerEvents: 'none' }}>
+            <div className="o-pack3d__tag" data-active={tooltipGroup === k || undefined} data-alert={g.alert !== 'none' ? g.alert : undefined}>
+              <b>{g.id}</b>
+              <span>{fmt(g.voltage.value, 'V', 3)}</span>
             </div>
           </Html>
-        ) : null;
-      })}
-      {tg && (
-        <Html position={[groupX(tg.index, S), CELL_H + 2.6, 0]} center zIndexRange={[3, 0]} style={{ pointerEvents: 'none' }}>
+        ) : null
+      )}
+      {/* terminal tabs and the BMS */}
+      {geo.terminals.map((t) => (
+        <Html key={t.id} position={[t.at[0], t.at[1] + 0.9, t.at[2]]} center zIndexRange={[2, 0]} style={{ pointerEvents: 'none' }}>
+          <div className="o-pack3d__term">{t.id.replace('-', '\u2212')}</div>
+        </Html>
+      ))}
+      {geo.bms && (
+        <Html position={[(geo.bms.x0 + geo.bms.x1) / 2, 0.4, geo.bms.z]} center zIndexRange={[2, 0]} style={{ pointerEvents: 'none' }}>
+          <div className="o-pack3d__term o-pack3d__term--bms">BMS</div>
+        </Html>
+      )}
+      {tg && tgSpot && (
+        <Html position={[tgSpot.x, CELL_H + 2.6, tgSpot.z]} center zIndexRange={[3, 0]} style={{ pointerEvents: 'none' }}>
           <div className="o-pack3d__tip" role="tooltip">{groupTooltip(tg)}</div>
         </Html>
       )}
@@ -547,7 +500,7 @@ function Scene(props: Pack3DProps & { controls: React.RefObject<OrbitControlsImp
         dampingFactor={0.08}
         minPolarAngle={0.35}
         maxPolarAngle={1.42}
-        target={HOME_TARGET}
+        target={target}
         autoRotate={orbit && performance.now() - idleSince.current > 0}
         autoRotateSpeed={0.35}
         onStart={() => {
@@ -558,7 +511,7 @@ function Scene(props: Pack3DProps & { controls: React.RefObject<OrbitControlsImp
         }}
         onChange={() => invalidate()}
       />
-      <CameraRig focus={focus} S={S} controls={controls} />
+      <CameraRig focus={focus} geo={geo} controls={controls} />
       <FrameDriver running={running} />
       <Probe enabled={props.probe && props.active} onResult={props.onProbeResult} />
     </>
@@ -580,7 +533,7 @@ export default function Pack3D(props: Pack3DProps) {
       className="o-pack3d"
       dpr={[1, 1.5]}
       frameloop={props.active ? 'demand' : 'never'}
-      camera={{ position: HOME_CAMERA.toArray(), fov: 30, near: 0.5, far: 120 }}
+      camera={{ position: homeCamera(props.geo, 1.6).toArray(), fov: 30, near: 0.5, far: 160 }}
       gl={{ antialias: true, alpha: false, powerPreference: 'high-performance', preserveDrawingBuffer: import.meta.env.DEV }}
       onPointerMissed={() => props.onHover(null)}
       onCreated={

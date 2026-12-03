@@ -4,6 +4,7 @@
  * group chips (keyboard and touch access), the inspector line and the focus panel.
  */
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { measurementSources } from '../config/hardware';
 import { fmt, fmtSigned } from '../lib/format';
 import { useHardwareConfig } from '../stores/metaStore';
 import { usePrefsStore } from '../stores/prefsStore';
@@ -12,6 +13,7 @@ import { useUiStore } from '../stores/uiStore';
 import { useInView, useReducedMotion } from '../ui/hooks';
 import { ProvenanceGlyph } from '../ui/ProvenanceGlyph';
 import { Readout } from '../ui/Readout';
+import { geometryFor } from './geometry';
 import { buildPackView, groupTooltip, type PackView } from './packModel';
 import { Pack2D } from './Pack2D';
 import { choosePackRenderer, hasWebGL, SLOW_FRAME_MS } from './renderer';
@@ -95,8 +97,14 @@ function FocusPanel({ view, index }: { view: PackView; index: number }) {
         <button type="button" className="o-btn" onClick={() => setFocus(null)}>Back <span className="o-kbd">Esc</span></button>
       </header>
       <div className="o-focus__grid">
-        <Readout label="Group voltage · ADS1115 tap" m={g.voltage} unit="V" decimals={3} size="sm" />
-        <Readout label="DALY cell voltage" m={g.bmsVoltage} unit="V" decimals={3} size="sm" />
+        {measurementSources(hw).groups === 'ADS1115' ? (
+          <>
+            <Readout label="Group voltage · ADS1115 tap" m={g.voltage} unit="V" decimals={3} size="sm" />
+            <Readout label="DALY cell voltage" m={g.bmsVoltage} unit="V" decimals={3} size="sm" />
+          </>
+        ) : (
+          <Readout label="Group voltage · DALY" m={g.bmsVoltage} unit="V" decimals={3} size="sm" />
+        )}
         {probeM && <Readout label={`Temperature · nearest probe ${g.probe?.id ?? ''}`} m={probeM} unit="°C" decimals={1} size="sm" />}
         <div className="o-focus__dev">
           <span className="o-label">Deviation from mean</span>
@@ -117,6 +125,7 @@ export function PackStage() {
   const snapshot = useTelemetryStore((s) => s.snapshot);
   const rules = useTelemetryStore((s) => s.rules);
   const view = useMemo(() => buildPackView(snapshot, hw, rules), [snapshot, hw, rules]);
+  const geo = useMemo(() => geometryFor(hw), [hw]);
   const hover = useUiStore((s) => s.packHover);
   const focus = useUiStore((s) => s.packFocus);
   const setHover = useUiStore((s) => s.setPackHover);
@@ -154,6 +163,7 @@ export function PackStage() {
 
   const common = {
     view,
+    geo,
     seriesCount: hw.pack.seriesCount,
     parallelCount: hw.pack.parallelCount,
     hover,
@@ -195,7 +205,8 @@ export function PackStage() {
           </>
         ) : (
           <span className="muted">
-            Glow = state of charge · cap = nearest cell probe · dots = current{mode === '3d' ? ' · drag to turn' : ''}
+            Glow = BMS SOC · {hw.probes.some((p) => p.role === 'CELL') ? 'cap = nearest cell probe · ' : ''}dots = current {geo.seriesPath[0]} → {geo.seriesPath[geo.seriesPath.length - 1]} on discharge{mode === '3d' ? ' · drag to turn' : ''}
+            {!geo.fromLayout && ` · no pack layout (${geo.fallbackReason}): groups drawn in a line`}
           </span>
         )}
       </p>
