@@ -17,7 +17,8 @@ import { TestBay } from '../health/TestBay';
 import { useWear } from '../health/useWear';
 import { isValidNumber } from '../lib/format';
 import { useCapacityStore } from '../stores/capacityStore';
-import { useMetaStore } from '../stores/metaStore';
+import { LOAD_BANK_NOT_FITTED } from '../config/hardware';
+import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { useUiStore } from '../stores/uiStore';
 import { PrintHeader, printReport } from '../ui/PrintHeader';
@@ -47,14 +48,22 @@ function LiveHealthRoute() {
   const ringTests = useMemo(() => sohTests(history, mode), [history, mode]);
   const lineTests = useMemo(() => [...ringTests].sort((a, b) => a.startedAt - b.startedAt), [ringTests]);
   const nowCycle = wear.cycles?.equivalentFullCycles ?? (isValidNumber(bmsCycles) ? bmsCycles : null);
-  const canStart = mode === 'DEMO' || reachable;
+  const hw = useHardwareConfig();
+  // A capacity test needs a controlled discharge: without load switching in the build it
+  // cannot run, in DEMO either (DEMO simulates this build). Past tests stay listed below.
+  const noLoadBank = !hw.loadBank.fitted;
+  const canStart = !noLoadBank && (mode === 'DEMO' || reachable);
   const model = summary.model;
 
   const line =
     mode === 'DEMO'
-      ? 'Simulated pack. SoH appears only after a simulated capacity test; RUL needs a model, so it stays empty.'
+      ? noLoadBank
+        ? 'Simulated pack. SoH needs a capacity test, which this build cannot run (no load switching); RUL needs a model. Both stay empty.'
+        : 'Simulated pack. SoH appears only after a simulated capacity test; RUL needs a model, so it stays empty.'
       : reachable
-      ? 'SoH is measured by capacity tests, or estimated once a model is deployed. RUL appears only with a model.'
+      ? noLoadBank
+        ? 'SoH is estimated once a model is deployed; this build cannot run capacity tests. RUL appears only with a model.'
+        : 'SoH is measured by capacity tests, or estimated once a model is deployed. RUL appears only with a model.'
       : 'Backend not connected: capacity tests, the model and the wear history live on the Raspberry Pi.';
 
   return (
@@ -78,12 +87,16 @@ function LiveHealthRoute() {
               data-bay-opener
               onClick={() => openBay('checklist')}
               disabled={!canStart || !handlers}
-              title={canStart ? undefined : 'Needs the backend: the Pi runs the test'}
+              aria-describedby={noLoadBank ? 'o-noload' : undefined}
+              title={noLoadBank ? LOAD_BANK_NOT_FITTED : canStart ? undefined : 'Needs the backend: the Pi runs the test'}
             >
               Start capacity test
             </button>
           )}
         </div>
+        {noLoadBank && !running && (
+          <p className="o-health2__noload" id="o-noload" role="note">{LOAD_BANK_NOT_FITTED}</p>
+        )}
       </header>
 
       <section className="o-life" aria-label="State of health and capacity over life">

@@ -8,6 +8,7 @@ import { ScopeLanes } from '../live/ScopeLanes';
 import { useLiveData, windowed } from '../live/useLiveData';
 import { downloadText, exportFilename, historyPointsToCsv } from '../lib/csv';
 import { formatTimeShort } from '../lib/format';
+import { measurementSources } from '../config/hardware';
 import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { useLiveViewStore } from '../stores/liveViewStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
@@ -49,13 +50,15 @@ function ExportButton() {
 function LiveBody() {
   const data = useLiveData();
   const compact = useCompact();
+  // Without a second current source the cross-check panel is not drawn; the cards beside it widen.
+  const crossCheck = !!measurementSources(useHardwareConfig()).currentCrossCheck;
   return (
     <>
       <HeroReadouts size="md" withTrace={false} snapshot={data.snapshot} />
       <section className="o-live2__scope" aria-label="Scope">
         <ScopeLanes snapshot={data.snapshot} history={data.history} endMs={data.endMs} height={compact ? 96 : 128} />
       </section>
-      <div className="o-live2__grid">
+      <div className="o-live2__grid" data-no-cross={!crossCheck || undefined}>
         <CellsPanel {...data} />
         <TemperaturesPanel {...data} />
         <CurrentSourcesPanel {...data} />

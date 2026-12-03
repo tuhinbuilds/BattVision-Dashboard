@@ -13,6 +13,7 @@ import { usePrefsStore } from '../stores/prefsStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { useUiStore } from '../stores/uiStore';
 import { buildSignalPath } from '../system/signalPath';
+import { SensorsPanel } from '../system/SensorsPanel';
 import { SignalPathView } from '../system/SignalPathView';
 import { Faceplate } from '../ui/Faceplate';
 import { Segmented } from '../ui/Segmented';
@@ -303,6 +304,7 @@ export default function SystemRoute() {
       </header>
       <SignalPathSection info={info} at={at} />
       <div className="o-system2__grid">
+        <SensorsPanel info={info} />
         <PiPanel info={info} demo={demo} reachable={reachable} />
         <DemoPanel />
         <Settings />
