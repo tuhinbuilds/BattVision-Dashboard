@@ -64,9 +64,13 @@ export interface BmsSnapshot {
   chargeMosOn: Measurement<boolean>;
   dischargeMosOn: Measurement<boolean>;
   cycleCount: Measurement;
+  /** The DALY's own charge state: IDLE, CHARGE or DISCHARGE (firmware 1.2 field). */
+  state: Measurement<BmsState>;
   /** Dashboard clock (epoch ms) when the last valid DALY frame arrived, or null if none yet. */
   lastFrameAt: number | null;
 }
+
+export type BmsState = 'IDLE' | 'CHARGE' | 'DISCHARGE';
 
 /** What the simulator is doing (DEMO mode only). */
 export type SimPhase =
@@ -97,9 +101,13 @@ export interface TelemetrySnapshot {
   /** Positive = discharge, negative = charge. */
   packCurrent: Measurement;
   power: Measurement;
+  /**
+   * The backend's coulomb-counting SoC (HARDWARE) or the simulator's (DEMO): an estimate.
+   * The DALY's own SoC, shown as "BMS SOC", is `bms.soc`.
+   */
   soc: Measurement;
 
-  /** ADS1115 tap-derived series-group voltages, one per series group. */
+  /** Series-group voltages: the ADS1115 taps when fitted, otherwise the DALY cell voltages. */
   groupVoltages: Measurement[];
   /** Max - min of the group voltages (falls back to the DALY cell voltages). */
   imbalanceMv: Measurement;
@@ -111,11 +119,15 @@ export interface TelemetrySnapshot {
 
   accel: Vec3Measurement;
   gyro: Vec3Measurement;
-  /** RMS of the dynamic acceleration (gravity removed), in g. */
+  /** Vibration RMS over the firmware's last 1 s window (gravity and offset removed), in g. */
   vibrationRmsG: Measurement;
+  /** Vibration peak over the same window, in g. */
+  vibrationPeakG: Measurement;
 
   loadOn: Measurement<boolean>;
   bms: BmsSnapshot;
+  /** The packet's sensor_status (e.g. BMS_CAN: "OK", INA226: "NOT_FITTED"); {} when there is none. */
+  sensorStatus: Record<string, string>;
 
   /** Null until a model is deployed. Never invented. */
   soh: Measurement;
@@ -137,7 +149,10 @@ export interface HistoryPoint {
   packVoltage: number | null;
   packCurrent: number | null;
   power: number | null;
+  /** Coulomb-counting estimate (see TelemetrySnapshot.soc). */
   stateOfCharge: number | null;
+  /** The DALY's own SoC. */
+  bmsSoc: number | null;
   /** Mean of the cell probes (role CELL) that have a value. */
   temperature: number | null;
   /** Per-probe temperatures in hardware-config order. */
@@ -145,6 +160,7 @@ export interface HistoryPoint {
   groupVoltages: (number | null)[];
   cellDeltaMv: number | null;
   vibrationRms: number | null;
+  vibrationPeak: number | null;
   accXG: number | null;
   accYG: number | null;
   accZG: number | null;
