@@ -2,6 +2,7 @@
 import { memo, useMemo } from 'react';
 import { fmt, formatTimeShort, isValidNumber } from '../lib/format';
 import type { CapacityTestRecord } from '../services/capacityTest';
+import { LOAD_BANK_NOT_FITTED } from '../config/hardware';
 import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { useUiStore } from '../stores/uiStore';
@@ -54,7 +55,7 @@ export function WearPanel({ wear }: { wear: WearData }) {
   const bmsCycles = useTelemetryStore((s) => s.snapshot.bms.cycleCount);
   const sum = wear.stepSummary;
   const derived: Provenance = wear.source === 'session' || sum.simulated ? 'SIMULATED' : 'ESTIMATED';
-  const why = wear.reason ?? 'No load-bank step seen yet (it appears when the load switches on or off).';
+  const why = wear.reason ?? 'No load step seen yet (it appears when a load switches on or off).';
   const S = hw.pack.seriesCount;
   const r = isValidNumber(sum.medianPackMOhm)
     ? measurement(sum.medianPackMOhm, derived, `Median of the last ${Math.min(10, sum.count)} load step(s): R = −ΔV/ΔI`, sum.latestAt)
@@ -94,7 +95,7 @@ export function WearPanel({ wear }: { wear: WearData }) {
               {lastStep ? `, latest ${formatTimeShort(lastStep.t)}: ΔV ${Math.abs(lastStep.deltaV).toFixed(3)}\u00a0V over ΔI ${Math.abs(lastStep.deltaI).toFixed(2)}\u00a0A` : ''}. A 1-sample step, so it includes the first second of polarisation.
             </>
           ) : (
-            <>R = −ΔV/ΔI when the load bank switches on or off (|ΔI| ≥ 2 A between two samples). {why}</>
+            <>R = −ΔV/ΔI when a load switches on or off (|ΔI| ≥ 2 A between two samples). {why}</>
           )
         }
       >
@@ -214,10 +215,11 @@ export const TestList = memo(function TestList({ tests, running }: { tests: Capa
   const mode = useMetaStore((s) => s.mode);
   const reachable = useMetaStore((s) => !!s.backendHealth?.reachable);
   const rows = running ? [running, ...tests.filter((t) => t.testId !== running.testId)] : tests;
+  const canRun = useHardwareConfig().loadBank.fitted;
   return (
     <Faceplate title="Capacity tests" meta={mode === 'DEMO' ? 'Run on the simulator this session' : 'Stored on the Pi'} className="o-tests">
       {!rows.length ? (
-        <EmptyState reason={mode === 'DEMO' ? 'No test yet this session. Start one to measure the simulated pack.' : reachable ? 'No capacity test stored on the Pi yet.' : 'Needs the backend: tests are stored on the Pi.'} />
+        <EmptyState reason={!canRun ? `No capacity test ${mode === 'DEMO' ? 'this session' : reachable ? 'stored on the Pi' : 'here'}. ${LOAD_BANK_NOT_FITTED}.` : mode === 'DEMO' ? 'No test yet this session. Start one to measure the simulated pack.' : reachable ? 'No capacity test stored on the Pi yet.' : 'Needs the backend: tests are stored on the Pi.'} />
       ) : (
         <div className="o-tests__list" role="group" aria-label="Capacity tests">
           <div className="o-tests__row o-tests__row--head" aria-hidden="true">

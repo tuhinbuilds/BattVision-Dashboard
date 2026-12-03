@@ -8,7 +8,7 @@
 import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { probeThreshold } from '../config/hardware';
+import { LOAD_BANK_NOT_FITTED, measurementSources, probeThreshold } from '../config/hardware';
 import { fmt, formatTimeShort, isValidNumber, safeMin } from '../lib/format';
 import { backendCapacityApi } from '../services/backendApiService';
 import { DEMO_TEST_ACCEL, FULL_SOC_PCT, parseBackendCapacityTest, type CapacityTestRecord } from '../services/capacityTest';
@@ -148,6 +148,8 @@ function Confirm({ onBack }: { onBack: () => void }) {
   const hours = ((isValidNumber(soc) ? soc : 100) / 100) * hw.pack.capacityAh / amps;
   useEffect(() => setError(null), [setError]);
   const demo = mode === 'DEMO';
+  // HARDWARE without load switching: the backend refuses the test, so say it before the click.
+  const noLoad = !demo && !hw.loadBank.fitted;
   return (
     <div className="o-bay__body o-bay__body--confirm">
       <dl className="o-bay__facts">
@@ -156,7 +158,9 @@ function Confirm({ onBack }: { onBack: () => void }) {
           <dd>
             {demo
               ? `The simulator switches to the load-bank profile and runs ×${DEMO_TEST_ACCEL}. Ah are integrated from the simulated current.`
-              : 'The Pi sends LOAD ON to the ESP32. The backend integrates Ah from the INA226 current until the pack is empty.'}
+              : noLoad
+              ? LOAD_BANK_NOT_FITTED
+              : `The Pi sends LOAD ON to the ESP32. The backend integrates Ah from the ${measurementSources(hw).pack} current until the pack is empty.`}
           </dd>
         </div>
         <div>
@@ -183,7 +187,7 @@ function Confirm({ onBack }: { onBack: () => void }) {
         <button
           type="button"
           className="o-btn o-btn--primary o-btn--arm"
-          disabled={busy}
+          disabled={busy || noLoad}
           onClick={async () => {
             setBusy(true);
             await start(demo ? 'DEMO capacity test' : '');

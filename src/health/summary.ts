@@ -12,6 +12,7 @@ import { fetchMlStatus } from '../services/backendApiService';
 import type { CapacityTestRecord } from '../services/capacityTest';
 import { useCapacityStore } from '../stores/capacityStore';
 import { useHealthStore } from '../stores/healthStore';
+import { BUNDLED_HARDWARE } from '../config/hardware';
 import { useMetaStore } from '../stores/metaStore';
 import { measurement, unavailable, type Measurement } from '../types/measurement';
 import { NO_ERRORS, NO_MODEL, parseMlStatus, projectionEol, type EolEstimate, type ModelErrors, type ModelInfo } from './model';
@@ -27,7 +28,11 @@ export function useModelInfo(): ModelInfo {
   useEffect(() => {
     const store = useHealthStore.getState();
     if (key === 'DEMO') {
-      store.setModel({ ...NO_MODEL, status: 'NOT_DEPLOYED', note: 'DEMO runs without a model: SoH comes only from a simulated capacity test.' }, key);
+      // DEMO simulates the build: without load switching it cannot run a capacity test either.
+      const note = BUNDLED_HARDWARE.loadBank.fitted
+        ? 'DEMO runs without a model: SoH comes only from a simulated capacity test.'
+        : 'DEMO runs without a model, and this build cannot run a capacity test (no load switching), so SoH stays empty.';
+      store.setModel({ ...NO_MODEL, status: 'NOT_DEPLOYED', note }, key);
       return;
     }
     if (key === 'OFFLINE') {

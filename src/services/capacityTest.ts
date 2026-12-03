@@ -12,7 +12,7 @@
  *   ABORTED    any CRITICAL rule except under-voltage, Pi link lost, or operator stop.
  * Under-voltage is excluded because its critical level (2.60 V) lies above the 2.5 V cut-off.
  */
-import type { HardwareConfig } from '../config/hardware';
+import { isPackProbe, type HardwareConfig } from '../config/hardware';
 import { isValidNumber, safeMean, safeMin } from '../lib/format';
 import type { RuleResult } from '../rules/ruleEngine';
 import type { Provenance, TelemetrySnapshot } from '../types/measurement';
@@ -174,7 +174,7 @@ export class DemoCapacityRun {
     const groups = s.groupVoltages.map((g) => g.value);
     const lowest = groups.every(isValidNumber) ? safeMin(groups) : null;
     if (lowest !== null) r.minCellVoltage = r.minCellVoltage === null ? lowest : Math.min(r.minCellVoltage, lowest);
-    const cellTemps = this.hw.probes.map((p, k) => (p.role === 'CELL' ? s.temperatures[k]?.value ?? null : null));
+    const cellTemps = this.hw.probes.map((p, k) => (isPackProbe(p) ? s.temperatures[k]?.value ?? null : null));
     const meanCell = safeMean(cellTemps);
     if (meanCell !== null) {
       this.tempSum += meanCell;
