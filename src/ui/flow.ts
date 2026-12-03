@@ -1,10 +1,10 @@
 /** Flow direction of the pack current, used for colour (olivine / ion cyan) and motion. */
 import { fmt, isValidNumber } from '../lib/format';
-import type { Measurement } from '../types/measurement';
+import type { BmsState, Measurement } from '../types/measurement';
 
 export type Flow = 'discharge' | 'charge' | 'rest' | 'none';
 
-/** Below this magnitude the pack is treated as resting (the 0.3 A electronics draw is "rest"). */
+/** Below this magnitude the pack is treated as idle (a 0.3 A electronics draw is "idle"). */
 export const FLOW_DEAD_BAND_A = 0.5;
 
 export function flowOf(current: Measurement | null | undefined): Flow {
@@ -15,28 +15,38 @@ export function flowOf(current: Measurement | null | undefined): Flow {
   return 'rest';
 }
 
-export function flowWords(current: Measurement | null | undefined, loadOn: boolean | null): string {
+/**
+ * Words for the current: "Discharging · 5.12 A", "Charging · 1.20 A", "Idle". The direction
+ * comes from the sign of the current (+ = discharge); with no current reading, from the BMS's
+ * own state (IDLE / CHARGE / DISCHARGE). Nothing here names a load: a build without load
+ * switching only knows that the pack is discharging.
+ */
+export function flowWords(current: Measurement | null | undefined, bmsState: BmsState | null = null): string {
   const v = current?.value;
   switch (flowOf(current)) {
     case 'discharge':
-      return loadOn === false ? `Discharging · ${fmt(Math.abs(v as number), 'A')}` : `Discharging into load bank · ${fmt(v, 'A')}`;
+      return `Discharging · ${fmt(Math.abs(v as number), 'A')}`;
     case 'charge':
       return `Charging · ${fmt(Math.abs(v as number), 'A')}`;
     case 'rest':
-      return 'Resting';
+      return 'Idle';
     default:
-      return current?.stale ? 'Stream stale' : 'No current reading';
+      if (current?.stale) return 'Stream stale';
+      if (bmsState === 'DISCHARGE') return 'Discharging (BMS state)';
+      if (bmsState === 'CHARGE') return 'Charging (BMS state)';
+      if (bmsState === 'IDLE') return 'Idle (BMS state)';
+      return 'No current reading';
   }
 }
 
 /**
- * Words for the current, e.g. "Discharging into load bank · 5.12 A", "Charging · CC 5.00 A",
- * "Charging · CV taper 1.20 A", "Resting". CC/CV comes from the simulator phase in DEMO, or
- * from the pack voltage against the charger setpoint with real data.
+ * flowWords plus the charge stage when charging: "Charging · CC 5.00 A",
+ * "Charging · CV taper 1.20 A". CC/CV comes from the simulator phase in DEMO, or from the pack
+ * voltage against the charger setpoint with real data.
  */
 export function currentWords(
   current: Measurement | null | undefined,
-  opts: { loadOn: boolean | null; packVoltage: number | null; chargerVoltage: number; simPhase?: string | null }
+  opts: { bmsState?: BmsState | null; packVoltage: number | null; chargerVoltage: number; simPhase?: string | null }
 ): string {
   const flow = flowOf(current);
   const v = current?.value;
@@ -47,7 +57,7 @@ export function currentWords(
         : isValidNumber(opts.packVoltage) && opts.packVoltage >= opts.chargerVoltage - 0.05;
     return `Charging · ${cv ? 'CV taper' : 'CC'} ${fmt(Math.abs(v), 'A')}`;
   }
-  if (flow === 'rest' && opts.simPhase === 'CHARGE_COMPLETE') return 'Resting · charge complete';
-  if (flow === 'rest' && opts.simPhase === 'DISCHARGE_CUTOFF') return 'Resting · discharge cut-off reached';
-  return flowWords(current, opts.loadOn);
+  if (flow === 'rest' && opts.simPhase === 'CHARGE_COMPLETE') return 'Idle · charge complete';
+  if (flow === 'rest' && opts.simPhase === 'DISCHARGE_CUTOFF') return 'Idle · discharge cut-off reached';
+  return flowWords(current, opts.bmsState ?? null);
 }

@@ -93,6 +93,20 @@ export function tickDecimals(ticks: number[]): number {
   return Math.max(0, Math.min(4, Math.ceil(-Math.log10(step) - 1e-9)));
 }
 
+/**
+ * y range for an auto scale. uPlot widens a flat series by orders of magnitude (12.9 V became
+ * 0-20 V); readings at the DALY's 0.1 V / 0.1 A steps are often flat, so a flat series gets a
+ * small band around its value instead. Anything else keeps uPlot's own padded range.
+ */
+export function autoRange(_u: uPlot | null, min: number | null, max: number | null): [number, number] {
+  if (min === null || max === null || !Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
+  if (max - min < 1e-9) {
+    const d = Math.max(Math.abs(min) * 0.01, 0.05);
+    return [min - d, max + d];
+  }
+  return uPlot.rangeNum(min, max, 0.1, true) as [number, number];
+}
+
 export function timeTick(sec: number, spanSec: number): string {
   const d = new Date(sec * 1000);
   if (spanSec > 2 * 86400) return `${d.getDate()} ${MONTHS[d.getMonth()]}`;
@@ -165,7 +179,7 @@ export function Scope({
     };
     const scaleKeys = Array.from(new Set(series.map((s) => s.scale ?? 'y')));
     scaleKeys.forEach((k) => {
-      scales[k] = ranges?.[k] ? { range: ranges[k] } : { auto: true };
+      scales[k] = ranges?.[k] ? { range: ranges[k] } : { auto: true, range: autoRange };
     });
     const axes: uPlot.Axis[] = [
       {

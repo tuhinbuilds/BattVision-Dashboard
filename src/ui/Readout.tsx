@@ -37,7 +37,7 @@ export interface ReadoutProps {
   absolute?: boolean;
 }
 
-function Trace({ values }: { values: (number | null)[] }) {
+export function Trace({ values }: { values: (number | null)[] }) {
   const d = useMemo(() => {
     const lo = safeMin(values);
     const hi = safeMax(values);
