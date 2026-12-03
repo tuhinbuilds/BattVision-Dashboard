@@ -2,7 +2,7 @@
  * Builds TelemetrySnapshots (every value a Measurement with a provenance) from the three
  * possible sources: the simulator, a backend packet, or nothing at all.
  */
-import { HardwareConfig, sensorSource } from '../config/hardware';
+import { channelRead, HardwareConfig, isPackProbe, measurementSources, sensorSource } from '../config/hardware';
 import { formatTimeShort, isValidNumber, roundTo, safeMean, safeSpread } from '../lib/format';
 import type { SimFrame } from '../sim/simulationEngine';
 import {
@@ -28,6 +28,7 @@ function unavailableBms(hw: HardwareConfig, reason: string, lastFrameAt: number 
     chargeMosOn: unavailable<boolean>(reason),
     dischargeMosOn: unavailable<boolean>(reason),
     cycleCount: unavailable(reason),
+    state: unavailable(reason),
     lastFrameAt,
   };
 }
@@ -79,8 +80,10 @@ export function buildUnavailableSnapshot(
     accel: { x: na(), y: na(), z: na() },
     gyro: { x: na(), y: na(), z: na() },
     vibrationRmsG: na(),
+    vibrationPeakG: na(),
     loadOn: na<boolean>(),
     bms: unavailableBms(hw, reason, null),
+    sensorStatus: {},
     soh: na(),
     rulCycles: na(),
     links,
@@ -96,7 +99,12 @@ export interface SimSnapshotContext {
   bmsLinkLostMs: number;
 }
 
-/** DEMO mode: every value is SIMULATED and its source names the sensor being modelled. */
+/**
+ * DEMO mode: every value is SIMULATED and its source names the sensor being modelled: the
+ * one fitted in this build (shared/hardware.json), so DEMO never claims a sensor that is not
+ * there. Values the build takes from the DALY come from the simulated DALY frame (its
+ * resolution), so they go unavailable together when the "BMS link lost" scenario drops it.
+ */
 export function snapshotFromSimFrame(
   frame: SimFrame,
   hw: HardwareConfig,
@@ -106,28 +114,52 @@ export function snapshotFromSimFrame(
   const src = (sensorId: string): string => `Simulator, modelling ${sensorSource(hw, sensorId)}`;
   const sim = <T>(value: T | null, sensorId: string): Measurement<T> =>
     measurement(value, 'SIMULATED', src(sensorId), at);
-
-  const groupVoltages = frame.groupVoltages.map((v) => sim(v, 'ADS1115'));
+  const sources = measurementSources(hw);
   const bmsReason = 'BMS link lost: no DALY frames';
-  const bms: BmsSnapshot = frame.bms
+  const d = frame.bms;
+  // A value the build reads from the DALY: only while DALY frames arrive.
+  const fromDaly = <T>(value: T | null): Measurement<T> => (d ? sim(value, 'DALY') : unavailable<T>(bmsReason));
+
+  const groupVoltages =
+    sources.groups === 'DALY'
+      ? Array.from({ length: hw.pack.seriesCount }, (_, i) => fromDaly(d?.cellVoltages[i] ?? null))
+      : frame.groupVoltages.map((v) => sim(v, sources.groups));
+  const bms: BmsSnapshot = d
     ? {
-        cellVoltages: frame.bms.cellVoltages.map((v) => sim(v, 'DALY')),
-        soc: sim(frame.bms.socPct, 'DALY'),
-        chargeMosOn: sim(frame.bms.chargeMosOn, 'DALY'),
-        dischargeMosOn: sim(frame.bms.dischargeMosOn, 'DALY'),
-        cycleCount: sim(frame.bms.cycleCount, 'DALY'),
+        cellVoltages: d.cellVoltages.map((v) => sim(v, 'DALY')),
+        soc: sim(d.socPct, 'DALY'),
+        chargeMosOn: sim(d.chargeMosOn, 'DALY'),
+        dischargeMosOn: sim(d.dischargeMosOn, 'DALY'),
+        cycleCount: sim(d.cycleCount, 'DALY'),
+        state: sim(d.state, 'DALY'),
         lastFrameAt: at,
       }
     : unavailableBms(hw, bmsReason, ctx.prevBmsLastFrameAt);
 
   const temperatures: ProbeMeasurement[] = hw.probes.map((p, i) => {
+    if (sources.temperatures === 'DALY') {
+      const m = !d ? unavailable(bmsReason) : d.ntc[i] === null || d.ntc[i] === undefined ? unavailable(`${p.id} not reported by the DALY`) : sim(d.ntc[i], 'DALY');
+      return { ...m, probeId: p.id };
+    }
     const value = frame.temps[i] ?? null;
-    const m =
-      value === null
-        ? unavailable(`${p.id} not answering on the 1-Wire bus`)
-        : sim(value, 'DS18B20');
+    const m = value === null ? unavailable(`${p.id} not answering on the 1-Wire bus`) : sim(value, sources.temperatures);
     return { ...m, probeId: p.id };
   });
+
+  const packVoltage = sources.pack === 'DALY' ? fromDaly(d?.packVoltage ?? null) : sim(frame.packVoltage, sources.pack);
+  const packCurrent = sources.pack === 'DALY' ? fromDaly(d?.current ?? null) : sim(frame.packCurrent, sources.pack);
+  const power =
+    packVoltage.value !== null && packCurrent.value !== null
+      ? measurement(roundTo(packVoltage.value * packCurrent.value, 2), 'SIMULATED', `Simulator, V × I of ${sensorSource(hw, sources.pack)}`, at)
+      : unavailable(sources.pack === 'DALY' ? bmsReason : 'Needs pack voltage and current');
+  const gyroRead = channelRead(hw, 'MPU6050', 'gyroscope');
+  const gyroAxis = (v: number): Measurement => (gyroRead ? sim(v, 'MPU6050') : unavailable('The firmware reads the MPU6050 accelerometer only'));
+
+  // sensor_status as the firmware would send it: fitted sensors report, the others say NOT_FITTED
+  const sensorStatus: Record<string, string> = {};
+  for (const sn of hw.sensors) {
+    sensorStatus[sn.statusKey] = !sn.fitted ? 'NOT_FITTED' : sn.id === 'DALY' && !d ? 'NO_DATA' : 'SIMULATED';
+  }
 
   const bmsAge = bms.lastFrameAt === null ? Infinity : at - bms.lastFrameAt;
 
@@ -140,19 +172,23 @@ export function snapshotFromSimFrame(
     stale: false,
     provenance: 'SIMULATED',
     unavailableReason: null,
-    packVoltage: sim(frame.packVoltage, 'INA226'),
-    packCurrent: sim(frame.packCurrent, 'INA226'),
-    power: measurement(frame.power, 'SIMULATED', `Simulator, V × I of ${sensorSource(hw, 'INA226')}`, at),
-    soc: measurement(frame.socPct, 'SIMULATED', 'Simulator, coulomb counting', at),
+    packVoltage,
+    packCurrent,
+    power,
+    soc: measurement(frame.socPct, 'SIMULATED', 'Simulator, coulomb counting (an estimate)', at),
     groupVoltages,
     imbalanceMv: deriveImbalanceMv(groupVoltages, bms.cellVoltages, at),
-    acsCurrent: sim(frame.acsCurrent, 'ACS758-50B'),
+    acsCurrent: sources.currentCrossCheck ? sim(frame.acsCurrent, sources.currentCrossCheck) : unavailable('ACS758 not fitted in this build'),
     temperatures,
     accel: { x: sim(frame.accel.x, 'MPU6050'), y: sim(frame.accel.y, 'MPU6050'), z: sim(frame.accel.z, 'MPU6050') },
-    gyro: { x: sim(frame.gyro.x, 'MPU6050'), y: sim(frame.gyro.y, 'MPU6050'), z: sim(frame.gyro.z, 'MPU6050') },
+    gyro: { x: gyroAxis(frame.gyro.x), y: gyroAxis(frame.gyro.y), z: gyroAxis(frame.gyro.z) },
     vibrationRmsG: sim(frame.vibrationRmsG, 'MPU6050'),
-    loadOn: measurement(frame.loadOn, 'SIMULATED', 'Simulator, load MOSFET state', at),
+    vibrationPeakG: sim(frame.vibrationPeakG, 'MPU6050'),
+    loadOn: hw.loadBank.fitted
+      ? measurement(frame.loadOn, 'SIMULATED', 'Simulator, load MOSFET state', at)
+      : unavailable<boolean>('No load switching in this build'),
     bms,
+    sensorStatus,
     soh: unavailable(MODEL_NOT_DEPLOYED),
     rulCycles: unavailable(MODEL_NOT_DEPLOYED),
     links: {
@@ -185,6 +221,7 @@ export function markSnapshotStale(s: TelemetrySnapshot): TelemetrySnapshot {
     accel: { x: staleM(s.accel.x), y: staleM(s.accel.y), z: staleM(s.accel.z) },
     gyro: { x: staleM(s.gyro.x), y: staleM(s.gyro.y), z: staleM(s.gyro.z) },
     vibrationRmsG: staleM(s.vibrationRmsG),
+    vibrationPeakG: staleM(s.vibrationPeakG),
     loadOn: staleM(s.loadOn),
     bms: {
       ...s.bms,
@@ -193,6 +230,7 @@ export function markSnapshotStale(s: TelemetrySnapshot): TelemetrySnapshot {
       chargeMosOn: staleM(s.bms.chargeMosOn),
       dischargeMosOn: staleM(s.bms.dischargeMosOn),
       cycleCount: staleM(s.bms.cycleCount),
+      state: staleM(s.bms.state),
     },
     links: {
       ...s.links,
@@ -205,7 +243,7 @@ export function markSnapshotStale(s: TelemetrySnapshot): TelemetrySnapshot {
 /** Mean of the CELL probes that have a value (heatsink and ambient excluded), or null. */
 export function meanCellTemperature(s: TelemetrySnapshot, hw: HardwareConfig): number | null {
   const values = hw.probes
-    .map((p, i) => (p.role === 'CELL' ? s.temperatures[i]?.value ?? null : null))
+    .map((p, i) => (isPackProbe(p) ? s.temperatures[i]?.value ?? null : null))
     .filter(isValidNumber);
   const mean = safeMean(values);
   return mean === null ? null : roundTo(mean, 2);
@@ -222,11 +260,13 @@ export function toHistoryPoint(s: TelemetrySnapshot, hw: HardwareConfig, atMs: n
     packCurrent: s.packCurrent.value,
     power: s.power.value,
     stateOfCharge: s.soc.value,
+    bmsSoc: s.bms.soc.value,
     temperature: meanCellTemperature(s, hw),
     temps,
     groupVoltages: s.groupVoltages.map((g) => g.value),
     cellDeltaMv: s.imbalanceMv.value,
     vibrationRms: s.vibrationRmsG.value,
+    vibrationPeak: s.vibrationPeakG.value,
     accXG: s.accel.x.value,
     accYG: s.accel.y.value,
     accZG: s.accel.z.value,
