@@ -1,7 +1,7 @@
 /**
  * Pure helpers for the Live page: per-sensor status lines and the current cross-check.
  */
-import type { HardwareConfig } from '../config/hardware';
+import { measurementSources, sensorFitted, type HardwareConfig } from '../config/hardware';
 import { isValidNumber } from '../lib/format';
 import type { Measurement, TelemetrySnapshot } from '../types/measurement';
 
@@ -18,7 +18,8 @@ export function currentCrossCheck(ina: number | null, acs: number | null): { dif
   return { diff, disagree: Math.abs(diff) > CURRENT_CROSSCHECK_TOLERANCE_A };
 }
 
-export type SensorState = 'OK' | 'STALE' | 'MISSING';
+/** NOT_FITTED: in the design, but not part of this build (shared/hardware.json), so it has no reading. */
+export type SensorState = 'OK' | 'STALE' | 'MISSING' | 'NOT_FITTED';
 
 export interface SensorLine {
   id: string;
@@ -50,18 +51,24 @@ export function sensorLines(s: TelemetrySnapshot, hw: HardwareConfig, nowMs: num
     };
   };
   const reason = s.unavailableReason ?? 'no reading';
+  const sources = measurementSources(hw);
+  // Only the sensors fitted in this build are listed (the System page lists the rest as not fitted).
+  const whenFitted = (configId: string, id: string, label: string, ms: Measurement<unknown>[], missingWhy: string): SensorLine | null =>
+    sensorFitted(hw, configId) ? line(id, label, ms, missingWhy) : null;
+  const probeSilent = sources.temperatures === 'DS18B20' ? 'not answering on the 1-Wire bus' : 'not reported by the DALY';
   const lines: SensorLine[] = [
-    line('INA226', 'Pack V and I · 0x40', [s.packVoltage, s.packCurrent], reason),
-    line('ADS1115', 'Series taps · 0x48', s.groupVoltages, reason),
-    line('ACS758', 'Current cross-check', [s.acsCurrent], s.acsCurrent.source),
-    line('MPU6050', 'Vibration · 0x68', [s.accel.x, s.accel.y, s.accel.z], reason),
-    ...hw.probes.map((p, k) => line(p.id, p.label, [s.temperatures[k]], s.temperatures[k]?.value === null && s.provenance !== 'UNAVAILABLE' ? 'not answering on the 1-Wire bus' : reason)),
-  ];
+    whenFitted('INA226', 'INA226', 'Pack V and I · 0x40', [s.packVoltage, s.packCurrent], reason),
+    whenFitted('ADS1115', 'ADS1115', 'Series taps · 0x48', s.groupVoltages, reason),
+    whenFitted('ACS758-50B', 'ACS758', 'Current cross-check', [s.acsCurrent], s.acsCurrent.source),
+    whenFitted('MPU6050', 'MPU6050', 'Vibration · 0x68', [s.accel.x, s.accel.y, s.accel.z], reason),
+    ...hw.probes.map((p, k) => line(p.id, p.label, [s.temperatures[k]], s.temperatures[k]?.value === null && s.provenance !== 'UNAVAILABLE' ? probeSilent : reason)),
+  ].filter((l): l is SensorLine => l !== null);
   const bmsValid = s.bms.cellVoltages.some((c) => c.value !== null);
   const bmsAge = age(s.bms.lastFrameAt);
+  const dalyBus = hw.sensors.find((sn) => sn.id === 'DALY')?.bus ?? 'UART';
   lines.push({
     id: 'DALY',
-    label: 'BMS over UART',
+    label: `BMS over ${dalyBus}`,
     state: bmsValid ? (s.links.bms === 'UP' && !s.stale ? 'OK' : 'STALE') : 'MISSING',
     ageS: bmsAge,
     detail: bmsValid ? (s.links.bms === 'UP' ? 'frames arriving' : 'frames late') : s.provenance === 'UNAVAILABLE' ? reason : 'BMS link lost: no DALY frames',

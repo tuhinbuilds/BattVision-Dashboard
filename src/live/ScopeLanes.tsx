@@ -31,7 +31,7 @@ const TRACES: Record<LiveTrace, TraceDef> = {
   v: { id: 'v', label: 'Pack voltage', short: 'V', unit: 'V', decimals: 2, color: 'var(--fg-0)', swatch: 'var(--fg-0)', get: (p) => p.packVoltage, m: (s) => s.packVoltage },
   i: { id: 'i', label: 'Current', short: 'I', unit: 'A', decimals: 2, color: 'direction', swatch: 'linear-gradient(180deg, var(--olivine) 50%, var(--ion) 50%)', get: (p) => p.packCurrent, m: (s) => s.packCurrent },
   p: { id: 'p', label: 'Power', short: 'P', unit: 'W', decimals: 1, color: '#a9b4ac', swatch: '#a9b4ac', get: (p) => p.power, m: (s) => s.power },
-  soc: { id: 'soc', label: 'State of charge', short: 'SoC', unit: '%', decimals: 1, color: '#d3e4a6', swatch: '#d3e4a6', get: (p) => p.stateOfCharge, m: (s) => s.soc },
+  soc: { id: 'soc', label: 'BMS SOC', short: 'SoC', unit: '%', decimals: 1, color: '#d3e4a6', swatch: '#d3e4a6', get: (p) => p.bmsSoc, m: (s) => s.bms.soc },
 };
 
 function nearest(points: HistoryPoint[], ms: number): HistoryPoint | null {
@@ -105,7 +105,7 @@ export function ScopeLanes({ snapshot, history, endMs, height }: { snapshot: Tel
                   : m.value === null
                   ? ''
                   : id === 'i'
-                  ? currentWords(m, { loadOn: snapshot.loadOn.value, packVoltage: snapshot.packVoltage.value, chargerVoltage: hw.charger.voltageV, simPhase: snapshot.sim?.phase ?? null })
+                  ? currentWords(m, { bmsState: snapshot.bms.state.value, packVoltage: snapshot.packVoltage.value, chargerVoltage: hw.charger.voltageV, simPhase: snapshot.sim?.phase ?? null })
                   : 'latest'}
               </span>
             </div>
