@@ -1,6 +1,12 @@
 /**
  * Deterministic bench simulator for the pack described by the hardware config
- * (PRD v4: 4S3P LiFePO4, 2.5 Ω load bank, 14.6 V / 5 A CC-CV charger).
+ * (4S3P LiFePO4, 14.6 V / 5 A CC-CV charger). It simulates the build in the config:
+ * in the hardware as built the DALY reports every pack value (over CAN), so each frame
+ * carries a DALY frame with the pack voltage and current at the DALY's resolution, its four
+ * NTC temperatures and its own charge state; the MPU6050 gives vibration RMS / peak over a
+ * 1 s window. There is no load switching (load_bank.fitted = false): the discharge profile
+ * is an external load on the pack, and the frame never reports the load as switched on.
+ * Every value the dashboard shows from it is labelled SIMULATED.
  *
  * Pure functions only: the same state and inputs always give the same frame. All
  * randomness comes from a seeded PRNG carried in the state; nothing reads the clock.
@@ -9,7 +15,7 @@
  * voltage, a missing frame), so every value derived later - means, history, the pack
  * visual, the alert rules - sees the same fault.
  */
-import type { HardwareConfig } from '../config/hardware';
+import { isPackProbe, type HardwareConfig } from '../config/hardware';
 import type { SimPhase } from '../types/measurement';
 import type { DemoScenarioId, SimulationProfile } from '../types/telemetry';
 
@@ -124,6 +130,14 @@ export interface SimBmsFrame {
   chargeMosOn: boolean;
   dischargeMosOn: boolean;
   cycleCount: number;
+  /** Pack voltage and current as the DALY reports them (0.1 V / 0.1 A steps; + = discharge). */
+  packVoltage: number;
+  current: number;
+  /** The DALY's own charge state. */
+  state: 'IDLE' | 'CHARGE' | 'DISCHARGE';
+  remainingAh: number;
+  /** NTC temperatures in whole °C, one per probe (null = probe not reporting). */
+  ntc: (number | null)[];
 }
 
 export interface SimFrame {
@@ -144,7 +158,10 @@ export interface SimFrame {
   temps: (number | null)[];
   accel: { x: number; y: number; z: number };
   gyro: { x: number; y: number; z: number };
+  /** Vibration over a 1 s window, gravity removed (as the firmware reports it), in g. */
   vibrationRmsG: number;
+  vibrationPeakG: number;
+  /** True only when the build can switch a load bank and the profile switched it on. */
   loadOn: boolean;
   /** null = no DALY frame this tick. */
   bms: SimBmsFrame | null;
@@ -157,7 +174,8 @@ export function createInitialSimState(
   profile: SimulationProfile = 'LOAD_DISCHARGE',
   seed = 0x4b56_2a17
 ): SimState {
-  const cellProbeCount = hw.probes.filter((p) => p.role === 'CELL').length;
+  // Probes in the pack (cell probes, or the DALY's NTC probes) warm with the cells.
+  const cellProbeCount = hw.probes.filter(isPackProbe).length;
   // Start thermally settled for the chosen profile so the first frame is plausible.
   const loadCurrent = profile === 'LOAD_DISCHARGE' ? hw.loadBank.nominalCurrentA + hw.loadBank.idleCurrentA : 0;
   const chargeCurrent = profile === 'CC_CV_CHARGE' ? hw.charger.currentA : 0;
@@ -240,9 +258,11 @@ export function stepSimulation(
     if (dischargeCutoff) {
       phase = 'DISCHARGE_CUTOFF';
     } else {
+      // A resistive load of the config's load-bank value. Without load switching in the build
+      // it is an external load on the pack, so the load-on flag stays false.
       const v = (emf - idleA * rPack) / (1 + rPack / rLoad);
       currentA = v / rLoad + idleA;
-      loadOn = true;
+      loadOn = hw.loadBank.fitted;
       phase = 'DISCHARGE';
     }
   } else if (profile === 'CC_CV_CHARGE') {
@@ -323,7 +343,7 @@ export function stepSimulation(
   let cellProbeIndex = 0;
   const temps: (number | null)[] = hw.probes.map((probe) => {
     let natural: number;
-    if (probe.role === 'CELL') {
+    if (isPackProbe(probe)) {
       natural = ambientC + (cellRiseC[cellProbeIndex] ?? 0);
       cellProbeIndex += 1;
     } else if (probe.role === 'LOAD_HEATSINK') {
@@ -336,11 +356,13 @@ export function stepSimulation(
     if (probe.role === 'LOAD_HEATSINK') value = natural + heatsinkBlend * (HEATSINK_HOT_TARGET_C - natural);
     const reading = value + noise() * 0.03;
     if (scenario === 'PROBE_DISCONNECTED' && probe.id === 'T2') return null;
-    return round(Math.round(reading / 0.0625) * 0.0625, 2); // DS18B20 12-bit steps
+    // 0.0625 degC steps (DS18B20 resolution). The DALY's NTC probes report coarser steps;
+    // DEMO does not imitate that.
+    return round(Math.round(reading / 0.0625) * 0.0625, 2);
   });
 
-  // --- MPU6050: a bench pack barely moves; the load bank adds a little hum ---
-  const vib = 0.0035 + (loadOn ? 0.0025 : 0);
+  // --- MPU6050: a bench pack barely moves; a running load adds a little hum ---
+  const vib = 0.0035 + (currentA > 1 ? 0.0025 : 0);
   const accel = {
     x: round(noise() * vib, 4),
     y: round(noise() * vib, 4),
@@ -352,9 +374,13 @@ export function stepSimulation(
     z: round(noise() * 0.12, 2),
   };
   const dz = accel.z - 1;
-  const vibrationRmsG = round(Math.sqrt((accel.x * accel.x + accel.y * accel.y + dz * dz) / 3), 4);
+  // RMS and peak over a 1 s window, as the firmware reports them: the window's RMS sits near
+  // the hum level, its peak about three times higher.
+  const vibrationRmsG = round(vib * (0.75 + 0.1 * noise()), 4);
+  const vibrationPeakG = round(Math.max(vibrationRmsG, Math.abs(accel.x), Math.abs(accel.y), Math.abs(dz), vibrationRmsG * (2.8 + 0.4 * noise())), 4);
 
-  // --- DALY frame ---
+  // --- DALY frame (0.1 V / 0.1 A pack readings, mV cells, whole-degree NTC probes) ---
+  const daly01 = (x: number): number => round(Math.round(x * 10) / 10, 1);
   const bms: SimBmsFrame | null =
     scenario === 'BMS_LINK_LOST'
       ? null
@@ -364,6 +390,11 @@ export function stepSimulation(
           chargeMosOn: true,
           dischargeMosOn: !dischargeCutoff,
           cycleCount: BMS_CYCLE_COUNT,
+          packVoltage: daly01(packVoltage),
+          current: currentA === 0 ? 0 : daly01(measuredCurrent),
+          state: currentA > 0.5 ? 'DISCHARGE' : currentA < -0.5 ? 'CHARGE' : 'IDLE',
+          remainingAh: round((socPct / 100) * hw.pack.capacityAh, 3),
+          ntc: temps.map((t) => (t === null ? null : Math.round(t))),
         };
 
   const tick = prev.tick + 1;
@@ -397,6 +428,7 @@ export function stepSimulation(
       accel,
       gyro,
       vibrationRmsG,
+      vibrationPeakG,
       loadOn,
       bms,
       delivered: scenario !== 'PI_LINK_LOST',
