@@ -2,6 +2,11 @@
  * Hardware model: the ONE frontend source of truth for the pack, sensors, load bank,
  * charger and alert thresholds (PRD v4.0).
  *
+ * The file describes the hardware as built. Parts of the original design that are not fitted
+ * (INA226, ADS1115, ACS758, DS18B20, the load switching) keep their entries with
+ * `fitted: false`, so fitting one later is a change to the JSON only. Code asks
+ * `sensorFitted()` / `measurementSources()` instead of assuming a sensor exists.
+ *
  * The values live in `shared/hardware.json`, which the Python backend reads too and
  * serves at GET /api/v1/config. The dashboard uses the backend copy when connected and
  * this bundled copy otherwise; because both come from the same file they cannot drift.
@@ -31,7 +36,11 @@ export type ThresholdKey =
   | 'cellOverTemperatureC'
   | 'heatsinkOverTemperatureC';
 
-export type ProbeRole = 'CELL' | 'LOAD_HEATSINK' | 'AMBIENT';
+/**
+ * CELL: on a cell group. LOAD_HEATSINK: on the load bank. AMBIENT: bench air.
+ * BMS_NTC: one of the DALY's own NTC probes; it is inside the pack, but where is not mapped.
+ */
+export type ProbeRole = 'CELL' | 'LOAD_HEATSINK' | 'AMBIENT' | 'BMS_NTC';
 
 export interface ProbeSpec {
   /** "T1" .. "T4" */
@@ -40,7 +49,7 @@ export interface ProbeSpec {
   packetKey: string;
   role: ProbeRole;
   label: string;
-  /** 1-based series-group numbers this probe sits next to (cell probes only). */
+  /** 1-based series-group numbers this probe sits next to (cell probes only; empty when not mapped). */
   nearestGroups: number[];
   /** Which thresholds entry applies to this probe. */
   threshold: ThresholdKey;
@@ -48,10 +57,43 @@ export interface ProbeSpec {
 
 export interface SensorSpec {
   id: string;
+  /** False = part of the design, but not fitted in this build: it gives no readings. */
+  fitted: boolean;
   role: string;
   bus: string;
   address: string;
   sampleRateHz: number;
+  /** This sensor's key in a packet's `sensor_status` (e.g. DALY -> "BMS_CAN"). */
+  statusKey: string;
+  /** Channels the firmware reads (e.g. ["accelerometer"]); null = every channel of the part. */
+  reads: string[] | null;
+  note: string;
+}
+
+export type PackRowId = 'back' | 'front';
+
+/**
+ * Physical layout of the pack, seen from the top plate with the BMS along the front side.
+ * Columns count from the left (1) to the right (`cellsPerRow`).
+ */
+export interface PackLayout {
+  view: string;
+  rows: number;
+  cellsPerRow: number;
+  /** Rows from the far side to the BMS side. */
+  rowOrder: { id: PackRowId; position: string }[];
+  groups: { id: string; row: PackRowId; side: 'left' | 'right'; columns: number[]; terminal: string | null }[];
+  /** Series links between neighbouring groups, in path order. */
+  links: { from: string; to: string; plate: 'top' | 'bottom'; shape: string; balanceLead: string }[];
+  /** `end`: the end of the row the terminal tab sits at, in the layout view. */
+  terminals: { id: string; group: string; plate: 'top' | 'bottom'; position: string; end: 'left' | 'right'; on: string }[];
+  /** The side of the pack the BMS sits along (the terminal leads run to it), when known. */
+  bmsSide: PackRowId | null;
+  leads: string | null;
+  /** e.g. ["B-", "S1", "S2", "S3", "S4", "B+"] */
+  seriesPath: string[];
+  pathShape: string;
+  pathNote: string;
 }
 
 export interface AdsChannelSpec {
@@ -77,6 +119,9 @@ export interface PackSpec {
   cellFullVoltageV: number;
   cellCutoffVoltageV: number;
   cellCapacityAh: number;
+  /** Cell size in mm, when the document gives it (32700: 32 x 70 mm). */
+  cellDiameterMm: number | null;
+  cellHeightMm: number | null;
   /** Capacity of one series group = parallelCount x cell capacity. */
   groupCapacityAh: number;
   nominalVoltageV: number;
@@ -99,19 +144,44 @@ export interface HardwareConfig {
     ratedCurrentA: number;
     ratedCurrentNote: string;
     provides: string[];
+    /** Direction of pack_current. `verified` false = not yet confirmed on this pack. */
+    currentSign: { convention: string; decode: string; verified: boolean; note: string };
+    /** How the ESP32 reads the BMS, e.g. CAN at 250 kbit/s through a TJA1050. */
+    link: { bus: string; bitrateKbps: number | null; transceiver: string | null };
   };
   controller: {
     model: string;
     gpioProvisional: boolean;
+    /** Wired functions only, e.g. can_tx: 17. */
     gpio: Record<string, number>;
+    /** Functions of the design that are not wired in this build, with the reason. */
+    gpioUnused: Record<string, string>;
   };
-  edgeComputer: { model: string; ramGb: number; storage: string; network: string };
+  edgeComputer: {
+    model: string;
+    ramGb: number;
+    storage: string;
+    network: string;
+    os: string;
+    hostname: string;
+    /** Port the dashboard is served on (null if the file does not say). */
+    dashboardPort: number | null;
+    /** True when the Pi is shared with another project. */
+    shared: boolean;
+  };
   esp32PiLink: { primary: string; framing: string; baud: number; alternative: string };
+  /** Firmware running on the ESP32 (may live outside this repository). */
+  firmware: { id: string; inRepository: boolean; loadCommandSupported: boolean };
   sensors: SensorSpec[];
   adsChannels: AdsChannelSpec[];
   groupVoltageFormulas: { group: string; formula: string }[];
   probes: ProbeSpec[];
+  /** null when the document has no layout (an older backend copy). */
+  packLayout: PackLayout | null;
   loadBank: {
+    /** False = the load bank cannot be switched in this build, so no capacity test can run. */
+    fitted: boolean;
+    fittedNote: string;
     description: string;
     resistanceOhm: number;
     switch: string;
@@ -163,7 +233,67 @@ function toThreshold(raw: { warning: number; critical: number; direction: string
   };
 }
 
-/** Turns the shared JSON document (bundled, or fetched from the backend) into the typed model. */
+/** Keeps only finite numbers of a `{ name: pin }` object (an unused pin has no number). */
+function numericPins(pins: Record<string, unknown> | undefined): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [name, value] of Object.entries(pins ?? {})) {
+    if (typeof value === 'number' && Number.isFinite(value)) out[name] = value;
+  }
+  return out;
+}
+
+/** A terminal's end of the row: the `end` key, else read from the `position` words ("right end"). */
+function terminalEnd(t: { end?: string; position: string }): 'left' | 'right' {
+  if (t.end === 'left' || t.end === 'right') return t.end;
+  return /\bleft\b/i.test(t.position) ? 'left' : 'right';
+}
+
+function finiteOrNull(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+function buildPackLayout(raw: RawHardwareConfig['pack_layout'] | undefined): PackLayout | null {
+  if (!raw || !Array.isArray(raw.groups) || !Array.isArray(raw.links)) return null;
+  return {
+    view: raw.view,
+    rows: raw.rows,
+    cellsPerRow: raw.cells_per_row,
+    rowOrder: raw.row_order.map((r) => ({ id: r.id as PackRowId, position: r.position })),
+    groups: raw.groups.map((g) => ({
+      id: g.id,
+      row: g.row as PackRowId,
+      side: g.side === 'left' ? 'left' : 'right',
+      columns: [...g.columns],
+      terminal: g.terminal ?? null,
+    })),
+    links: raw.links.map((l) => ({
+      from: l.from,
+      to: l.to,
+      plate: l.plate === 'top' ? 'top' : 'bottom',
+      shape: l.shape,
+      balanceLead: l.balance_lead,
+    })),
+    terminals: raw.terminals.map((t) => ({
+      id: t.id,
+      group: t.group,
+      plate: t.plate === 'top' ? 'top' : 'bottom',
+      position: t.position,
+      end: terminalEnd(t),
+      on: t.on,
+    })),
+    bmsSide: raw.bms_side === 'front' || raw.bms_side === 'back' ? raw.bms_side : null,
+    leads: raw.leads ?? null,
+    seriesPath: [...raw.series_path],
+    pathShape: raw.path_shape,
+    pathNote: raw.path_note,
+  };
+}
+
+/**
+ * Turns the shared JSON document (bundled, or fetched from the backend) into the typed model.
+ * A backend may be older than this dashboard: keys added later (`fitted`, `pack_layout`,
+ * `gpio_unused`, ...) are optional here, and a missing `fitted` means fitted.
+ */
 export function buildHardwareConfig(
   raw: RawHardwareConfig,
   origin: HardwareConfig['origin'] = 'BUNDLED'
@@ -198,6 +328,8 @@ export function buildHardwareConfig(
       cellFullVoltageV: cell.full_voltage_v,
       cellCutoffVoltageV: cell.cutoff_voltage_v,
       cellCapacityAh: cell.capacity_ah,
+      cellDiameterMm: finiteOrNull((cell as { diameter_mm?: unknown }).diameter_mm),
+      cellHeightMm: finiteOrNull((cell as { height_mm?: unknown }).height_mm),
       groupCapacityAh: capacityAh,
       nominalVoltageV,
       fullChargeVoltageV: round(s * cell.full_voltage_v, 2),
@@ -212,26 +344,60 @@ export function buildHardwareConfig(
       ratedCurrentA: raw.bms.rated_current_a,
       ratedCurrentNote: raw.bms.rated_current_note,
       provides: [...raw.bms.provides],
+      currentSign: {
+        convention: raw.bms.current_sign?.convention ?? 'pack_current + = discharge, - = charge',
+        decode: raw.bms.current_sign?.decode ?? '',
+        // A document without the block predates the DALY-only build: its sign was the INA226's.
+        verified: raw.bms.current_sign?.verified ?? true,
+        note: raw.bms.current_sign?.note ?? '',
+      },
+      link: {
+        bus: raw.sensors.find((sn) => sn.id === 'DALY')?.bus ?? 'UART',
+        bitrateKbps: raw.firmware?.daly_can?.bitrate_kbps ?? null,
+        transceiver: raw.firmware?.daly_can?.transceiver ?? null,
+      },
     },
     controller: {
       model: raw.controller.model,
       gpioProvisional: raw.controller.gpio_provisional,
-      gpio: { ...raw.controller.gpio },
+      gpio: numericPins(raw.controller.gpio),
+      gpioUnused: { ...(raw.controller.gpio_unused ?? {}) },
     },
     edgeComputer: {
       model: raw.edge_computer.model,
       ramGb: raw.edge_computer.ram_gb,
       storage: raw.edge_computer.storage,
       network: raw.edge_computer.network,
+      os: raw.edge_computer.os ?? '',
+      hostname: raw.edge_computer.hostname ?? '',
+      dashboardPort: raw.edge_computer.dashboard_port ?? null,
+      shared: raw.edge_computer.shared ?? false,
     },
-    esp32PiLink: { ...raw.esp32_pi_link },
-    sensors: raw.sensors.map((sn) => ({
-      id: sn.id,
-      role: sn.role,
-      bus: sn.bus,
-      address: sn.address,
-      sampleRateHz: sn.sample_rate_hz,
-    })),
+    esp32PiLink: {
+      primary: raw.esp32_pi_link.primary,
+      framing: raw.esp32_pi_link.framing,
+      baud: raw.esp32_pi_link.baud,
+      alternative: raw.esp32_pi_link.alternative,
+    },
+    firmware: {
+      id: raw.firmware?.id ?? '',
+      inRepository: raw.firmware?.in_repository ?? true,
+      loadCommandSupported: raw.firmware?.load_command?.supported ?? true,
+    },
+    sensors: raw.sensors.map((sn) => {
+      const entry = sn as typeof sn & { fitted?: boolean; status_key?: string; note?: string; reads?: string[] };
+      return {
+        id: sn.id,
+        fitted: entry.fitted ?? true,
+        role: sn.role,
+        bus: sn.bus,
+        address: sn.address,
+        sampleRateHz: sn.sample_rate_hz,
+        statusKey: entry.status_key ?? sn.id,
+        reads: Array.isArray(entry.reads) ? [...entry.reads] : null,
+        note: entry.note ?? '',
+      };
+    }),
     adsChannels: raw.ads1115_channels.map((c) => ({
       channel: c.channel,
       signal: c.signal,
@@ -247,7 +413,10 @@ export function buildHardwareConfig(
       nearestGroups: [...pr.nearest_groups],
       threshold: THRESHOLD_KEY_MAP[pr.threshold] ?? 'cellOverTemperatureC',
     })),
+    packLayout: buildPackLayout(raw.pack_layout),
     loadBank: {
+      fitted: raw.load_bank.fitted ?? true,
+      fittedNote: raw.load_bank.fitted_note ?? '',
       description: raw.load_bank.description,
       resistanceOhm: raw.load_bank.resistance_ohm,
       switch: raw.load_bank.switch,
@@ -332,6 +501,57 @@ export const BUNDLED_HARDWARE_RAW: RawHardwareConfig = rawBundled;
 
 export function probeThreshold(hw: HardwareConfig, probe: ProbeSpec): ThresholdPair {
   return hw.thresholds[probe.threshold];
+}
+
+/** Why a capacity test cannot start in a build without load switching (same text as the backend). */
+export const LOAD_BANK_NOT_FITTED = 'Load bank not fitted in this build - capacity tests need a controlled discharge';
+
+/** True when the sensor is in the file and fitted in this build. */
+export function sensorFitted(hw: HardwareConfig, sensorId: string): boolean {
+  return hw.sensors.some((sn) => sn.id === sensorId && sn.fitted);
+}
+
+/**
+ * A probe that measures the pack itself: on a cell group, or one of the DALY's NTC probes
+ * (inside the pack, position not mapped). Heatsink and ambient probes are not pack probes.
+ */
+export function isPackProbe(probe: ProbeSpec): boolean {
+  return probe.role === 'CELL' || probe.role === 'BMS_NTC';
+}
+
+export interface MeasurementSources {
+  /** Pack voltage and current: the INA226 when fitted, otherwise the DALY's own readings. */
+  pack: 'INA226' | 'DALY';
+  /** Series-group voltages: the ADS1115 taps when fitted, otherwise the DALY cell voltages. */
+  groups: 'ADS1115' | 'DALY';
+  /** TEMP-01..: DS18B20 probes when fitted, otherwise the DALY NTC probes. */
+  temperatures: 'DS18B20' | 'DALY';
+  /** Second current source for a cross-check, or null when there is none. */
+  currentCrossCheck: 'ACS758-50B' | null;
+}
+
+/** Which fitted sensor each quantity comes from (same decision as the backend's config). */
+export function measurementSources(hw: HardwareConfig): MeasurementSources {
+  return {
+    pack: sensorFitted(hw, 'INA226') ? 'INA226' : 'DALY',
+    groups: sensorFitted(hw, 'ADS1115') ? 'ADS1115' : 'DALY',
+    temperatures: sensorFitted(hw, 'DS18B20') ? 'DS18B20' : 'DALY',
+    currentCrossCheck: sensorFitted(hw, 'ACS758-50B') ? 'ACS758-50B' : null,
+  };
+}
+
+/** True when the firmware reads this channel of a fitted part (e.g. MPU6050 "gyroscope"). */
+export function channelRead(hw: HardwareConfig, sensorId: string, channel: string): boolean {
+  const sn = hw.sensors.find((x) => x.id === sensorId);
+  return !!sn && sn.fitted && (sn.reads === null || sn.reads.includes(channel));
+}
+
+/** "CAN 250 kbit/s via TJA1050" (only the parts the config states). */
+export function bmsLinkText(hw: HardwareConfig): string {
+  const { bus, bitrateKbps, transceiver } = hw.bms.link;
+  return [bus, bitrateKbps !== null ? `${bitrateKbps} kbit/s` : null, transceiver ? `via ${transceiver}` : null]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /** Source text for a sensor, e.g. "INA226 · 0x40 · 1 Hz". */
