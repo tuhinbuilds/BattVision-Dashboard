@@ -6,6 +6,7 @@
  *   individually).
  * - A cell's temperature is interpolated from its nearest CELL probe (T1 near S1/S2,
  *   T2 near S3/S4 in the shared config); the heatsink and ambient probes never tint a cell.
+ *   A probe with no mapped position (the DALY's NTC probes, role BMS_NTC) tints no group either.
  * - Group voltage is the ADS1115 tap reading; the DALY reports one voltage per series
  *   position, so both parallel cells of a group share that reading.
  * - Alerts are placed where they happen: a rule targeting S3 pulses S3, a rule on T1
@@ -60,6 +61,8 @@ export interface PackView {
   probes: ProbeView[];
   heatsink: ProbeView | null;
   ambient: ProbeView | null;
+  /** False = no load bank in the build: the drawings end the current path at B+. */
+  loadBank: boolean;
   imbalanceMv: number | null;
   reason: string | null;
 }
@@ -135,11 +138,13 @@ export function buildPackView(s: TelemetrySnapshot, hw: HardwareConfig, rules: R
     flow,
     magnitude,
     current: isValidNumber(current) ? current : null,
-    soc: isValidNumber(s.soc.value) ? Math.max(0, Math.min(100, s.soc.value)) : null,
+    // the glow follows the BMS SOC (the DALY's own value), like the SoC tile
+    soc: isValidNumber(s.bms.soc.value) ? Math.max(0, Math.min(100, s.bms.soc.value)) : null,
     groups,
     probes,
     heatsink: probes.find((p) => p.role === 'LOAD_HEATSINK') ?? null,
     ambient: probes.find((p) => p.role === 'AMBIENT') ?? null,
+    loadBank: hw.loadBank.fitted,
     imbalanceMv: s.imbalanceMv.value,
     reason: s.unavailableReason,
   };
