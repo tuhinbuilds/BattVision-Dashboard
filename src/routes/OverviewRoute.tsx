@@ -3,11 +3,13 @@
  * a supporting row answers "is it healthy, is anything wrong, is everything connected".
  */
 import { useShallow } from 'zustand/react/shallow';
+import { isPackProbe } from '../config/hardware';
 import { fmt, isValidNumber } from '../lib/format';
 import { PackStage } from '../pack/PackStage';
 import { useAlertSummary } from '../shell/alerts';
 import { useAlertStore } from '../stores/alertStore';
 import { linkLeds } from '../shell/linkStates';
+import { VibrationCell } from '../live/Vibration';
 import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { ProvenanceGlyph } from '../ui/ProvenanceGlyph';
@@ -48,16 +50,18 @@ function HottestCell() {
   type Hot = { id: string; label: string; value: number; provenance: (typeof temps)[number]['provenance']; source: string };
   const h = hw.probes.reduce<Hot | null>((best, p, k) => {
     const m = temps[k];
-    if (p.role !== 'CELL' || !m || !isValidNumber(m.value)) return best;
+    if (!isPackProbe(p) || !m || !isValidNumber(m.value)) return best;
     return !best || m.value > best.value ? { id: p.id, label: p.label, value: m.value, provenance: m.provenance, source: m.source } : best;
   }, null);
   const limit = hw.thresholds.cellOverTemperatureC;
+  // Only probes mapped to a cell group are called cell probes; the DALY's own probes are pack probes.
+  const onCells = hw.probes.some((p) => p.role === 'CELL');
   const tone = h === null ? 'none' : h.value > limit.critical ? 'crit' : h.value > limit.warning ? 'warn' : 'ok';
   return (
     <div className="o-support__cell" data-tone={tone}>
-      <span className="o-support__k">{h && <ProvenanceGlyph provenance={h.provenance} source={h.source} />}Hottest cell probe</span>
+      <span className="o-support__k">{h && <ProvenanceGlyph provenance={h.provenance} source={h.source} />}{onCells ? 'Hottest cell probe' : 'Hottest pack probe'}</span>
       <b className="o-support__v">{fmt(h?.value ?? null, '°C', 1)}</b>
-      <span className="o-support__n">{h ? `${h.id} · ${h.label} · limit ${limit.warning}\u00a0°C` : 'No cell probe reading'}</span>
+      <span className="o-support__n">{h ? `${h.id} · ${h.label} · limit ${limit.warning}\u00a0°C` : onCells ? 'No cell probe reading' : 'No pack probe reading'}</span>
     </div>
   );
 }
@@ -99,11 +103,12 @@ export default function OverviewRoute() {
         <PackStage />
         <HeroReadouts />
       </div>
-      <section className="o-support" aria-label="Health, alerts and links">
+      <section className="o-support" aria-label="Health, alerts, temperature, vibration and links">
         <HealthCell label="State of health" valueText={fmt(soh.value, '%', 1)} note={isValidNumber(soh.value) ? `${basis === 'TEST' ? (soh.provenance === 'SIMULATED' ? 'Simulated capacity test' : 'Measured by capacity test') : `Model estimate${sohErrorText(errors.soh) ? ` · ${sohErrorText(errors.soh)}` : ''}`}` : soh.source} m={soh} />
         <HealthCell label="Remaining life" valueText={fmt(rul.value, 'cycles', 0)} note={isValidNumber(rul.value) ? `to 80\u00a0% SoH · ${rulErrorText(errors.rul)} · ${rul.source}` : `${rul.source} · cycles to 80\u00a0% SoH`} m={rul} />
         <AlertsCell />
         <HottestCell />
+        <VibrationCell />
         <LinksCell />
       </section>
     </div>
