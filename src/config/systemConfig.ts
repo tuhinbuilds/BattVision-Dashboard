@@ -18,6 +18,9 @@ export interface SimulationProfileMeta {
 }
 
 const hw = BUNDLED_HARDWARE;
+/** How the build's pack probes are called: "Cell probe" on a cell, "BMS probe" for the DALY's own. */
+const probeWord = hw.probes.some((p) => p.role === 'CELL') ? 'Cell probe' : 'BMS probe';
+const hasHeatsinkProbe = hw.probes.some((p) => p.role === 'LOAD_HEATSINK');
 
 export const SIMULATION_PROFILES: Record<SimulationProfile, SimulationProfileMeta> = {
   REST: {
@@ -30,14 +33,23 @@ export const SIMULATION_PROFILES: Record<SimulationProfile, SimulationProfileMet
     id: 'BENCH_IDLE',
     label: 'Bench idle',
     shortLabel: 'IDLE',
-    description: `Electronics only, about ${hw.loadBank.idleCurrentA}\u00a0A. Load bank off.`,
+    description: `Electronics only, about ${hw.loadBank.idleCurrentA}\u00a0A.${hw.loadBank.fitted ? ' Load bank off.' : ''}`,
   },
-  LOAD_DISCHARGE: {
-    id: 'LOAD_DISCHARGE',
-    label: 'Load-bank discharge',
-    shortLabel: 'DISCHARGE',
-    description: `Load bank on: I = V / ${hw.loadBank.resistanceOhm}\u00a0Ω + idle, about ${hw.loadBank.nominalCurrentA.toFixed(1)}\u00a0A. Stops at the ${hw.pack.cutoffVoltageV.toFixed(1)}\u00a0V cut-off.`,
-  },
+  // This build cannot switch its load bank, so DEMO calls the discharge an external load (a
+  // simulated resistive load of the same value); with load switching fitted it is the load bank.
+  LOAD_DISCHARGE: hw.loadBank.fitted
+    ? {
+        id: 'LOAD_DISCHARGE',
+        label: 'Load-bank discharge',
+        shortLabel: 'DISCHARGE',
+        description: `Load bank on: I = V / ${hw.loadBank.resistanceOhm}\u00a0Ω + idle, about ${hw.loadBank.nominalCurrentA.toFixed(1)}\u00a0A. Stops at the ${hw.pack.cutoffVoltageV.toFixed(1)}\u00a0V cut-off.`,
+      }
+    : {
+        id: 'LOAD_DISCHARGE',
+        label: 'Discharge',
+        shortLabel: 'DISCHARGE',
+        description: `A simulated external load of ${hw.loadBank.resistanceOhm}\u00a0Ω on the pack, about ${hw.loadBank.nominalCurrentA.toFixed(1)}\u00a0A. The BMS opens its discharge switch at the ${hw.pack.cutoffVoltageV.toFixed(1)}\u00a0V cut-off.`,
+      },
   CC_CV_CHARGE: {
     id: 'CC_CV_CHARGE',
     label: 'CC-CV charge',
@@ -76,14 +88,14 @@ export const DEMO_SCENARIOS: Record<DemoScenarioId, DemoScenarioMeta> = {
     label: 'Cell overheating',
     shortLabel: 'CELL HOT',
     severityTag: 'WARNING',
-    description: `Cell probe T1 rises to about 48\u00a0°C, above the ${hw.thresholds.cellOverTemperatureC.warning}\u00a0°C warning.`,
+    description: `${probeWord} T1 rises to about 48\u00a0°C, above the ${hw.thresholds.cellOverTemperatureC.warning}\u00a0°C warning.`,
   },
   PROBE_DISCONNECTED: {
     id: 'PROBE_DISCONNECTED',
     label: 'Probe disconnected',
     shortLabel: 'PROBE LOST',
     severityTag: 'WARNING',
-    description: 'Cell probe T2 stops answering on the 1-Wire bus: its value becomes unavailable.',
+    description: `${probeWord} T2 stops reporting: its value becomes unavailable.`,
   },
   CELL_IMBALANCE: {
     id: 'CELL_IMBALANCE',
@@ -104,7 +116,9 @@ export const DEMO_SCENARIOS: Record<DemoScenarioId, DemoScenarioMeta> = {
     label: 'BMS link lost',
     shortLabel: 'BMS LINK',
     severityTag: 'WARNING',
-    description: 'No DALY frames arrive: BMS cell voltages and BMS SoC become unavailable.',
+    description: hw.sensors.some((sn) => sn.id === 'INA226' && sn.fitted)
+      ? 'No DALY frames arrive: BMS cell voltages and BMS SoC become unavailable.'
+      : 'No DALY frames arrive: in this build that is every pack value (voltage, current, cells, SOC, probes); vibration keeps reporting.',
   },
   PI_LINK_LOST: {
     id: 'PI_LINK_LOST',
@@ -115,13 +129,8 @@ export const DEMO_SCENARIOS: Record<DemoScenarioId, DemoScenarioMeta> = {
   },
 };
 
-export const DEMO_SCENARIO_ORDER: DemoScenarioId[] = [
-  'NORMAL',
-  'CELL_OVERHEAT',
-  'PROBE_DISCONNECTED',
-  'CELL_IMBALANCE',
-  'HEATSINK_HOT',
-  'BMS_LINK_LOST',
-  'PI_LINK_LOST',
-];
+/** Scenarios offered in the UI. "Heatsink hot" needs a probe on the load heatsink in the build. */
+export const DEMO_SCENARIO_ORDER: DemoScenarioId[] = (
+  ['NORMAL', 'CELL_OVERHEAT', 'PROBE_DISCONNECTED', 'CELL_IMBALANCE', 'HEATSINK_HOT', 'BMS_LINK_LOST', 'PI_LINK_LOST'] as DemoScenarioId[]
+).filter((id) => id !== 'HEATSINK_HOT' || hasHeatsinkProbe);
 
