@@ -5,6 +5,7 @@
  *   HARDWARE, no backend          -> nothing, with the reason
  */
 import { useEffect, useMemo, useState } from 'react';
+import { isPackProbe } from '../config/hardware';
 import { safeMax } from '../lib/format';
 import { bucketHistory, chooseBucketS, parseAggregate, type BucketSeries } from '../lib/history';
 import { detectSessions, parseCycles, type Session } from '../lib/sessions';
@@ -66,7 +67,7 @@ export function useHistoryData(): HistoryData {
     const start = Math.floor(visible[0] / bucketMs) * bucketMs;
     const series: BucketSeries = { fromMs: start, toMs: visible[1], bucketMs, buckets: bucketHistory(history, hw, start, visible[1] + 1, bucketMs), origin: 'session' };
     const inRange = history.filter((p) => p.epochMs >= from && p.epochMs <= rangeMs[1] + 60_000);
-    const cellIdx = hw.probes.map((p, k) => (p.role === 'CELL' ? k : -1)).filter((k) => k >= 0);
+    const cellIdx = hw.probes.map((p, k) => (isPackProbe(p) ? k : -1)).filter((k) => k >= 0);
     const hsIdx = hw.probes.findIndex((p) => p.role === 'LOAD_HEATSINK');
     const sessions = detectSessions(
       inRange.map((p) => ({

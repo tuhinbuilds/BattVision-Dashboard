@@ -25,7 +25,7 @@ const CHANNEL_LABELS: { id: HistoryChannel; label: string }[] = [
   { id: 'voltage', label: 'V' },
   { id: 'current', label: 'I' },
   { id: 'temperature', label: 'Temp' },
-  { id: 'soc', label: 'SoC' },
+  { id: 'soc', label: 'SoC est.' },
 ];
 
 function toLocalInput(ms: number): string {

@@ -4,6 +4,7 @@
  * Drag across any lane to zoom; the crosshair is shared.
  */
 import { useMemo, useState } from 'react';
+import { isPackProbe } from '../config/hardware';
 import { fmt, safeMax, safeMin } from '../lib/format';
 import type { BucketSeries, ChannelKey } from '../lib/history';
 import { useHardwareConfig } from '../stores/metaStore';
@@ -22,7 +23,7 @@ const LANES: LaneDef[] = [
   { id: 'voltage', label: 'Pack voltage', unit: 'V', decimals: 2 },
   { id: 'current', label: 'Current', unit: 'A', decimals: 2 },
   { id: 'temperature', label: 'Temperature', unit: '°C', decimals: 1 },
-  { id: 'soc', label: 'State of charge', unit: '%', decimals: 1 },
+  { id: 'soc', label: 'SoC estimate (coulomb counting)', unit: '%', decimals: 1 },
 ];
 
 const PROBE_STYLE: Record<string, { color: string; dash?: number[] }> = {
@@ -40,7 +41,8 @@ export function HistoryStack({ series, visible, emptyReason }: { series: BucketS
   const buckets = series?.buckets ?? [];
   const x = useMemo(() => buckets.map((b) => b.t + (series ? series.bucketMs / 2 : 0)), [buckets, series]);
   const pick = (k: ChannelKey, f: 'min' | 'mean' | 'max') => buckets.map((b) => b.values[k][f]);
-  const cellProbes = hw.probes.filter((p) => p.role === 'CELL').map((p) => p.id as ChannelKey);
+  const cellProbes = hw.probes.filter(isPackProbe).map((p) => p.id as ChannelKey);
+  const heatsinkProbe = hw.probes.find((p) => p.role === 'LOAD_HEATSINK');
 
   const lanesSeries = useMemo(() => {
     const out: Record<HistoryChannel, ScopeSeries[]> = {
@@ -62,7 +64,7 @@ export function HistoryStack({ series, visible, emptyReason }: { series: BucketS
       soc: [
         { label: 'SoC min', values: pick('state_of_charge', 'min'), color: '#d3e4a6', scale: 's', band: 'low', bandOf: 's' },
         { label: 'SoC max', values: pick('state_of_charge', 'max'), color: '#d3e4a6', scale: 's', band: 'high', bandOf: 's' },
-        { label: 'SoC', values: pick('state_of_charge', 'mean'), color: '#d3e4a6', scale: 's' },
+        { label: 'SoC est.', values: pick('state_of_charge', 'mean'), color: '#d3e4a6', scale: 's' },
       ],
     };
     return out;
@@ -78,7 +80,9 @@ export function HistoryStack({ series, visible, emptyReason }: { series: BucketS
     if (id === 'temperature') {
       if (atCursor) return hw.probes.map((p) => `${p.id} ${fmt(atCursor.values[p.id as ChannelKey].mean, '', 1)}`).join(' · ') + ' °C';
       const hot = safeMax(buckets.map((b) => safeMax(cellProbes.map((k) => b.values[k].max))));
-      const hs = safeMax(buckets.map((b) => b.values.T3?.max ?? null));
+      // A heatsink figure only when the build has a heatsink probe.
+      if (!heatsinkProbe) return `pack probes max ${fmt(hot, '°C', 1)}`;
+      const hs = safeMax(buckets.map((b) => b.values[heatsinkProbe.id as ChannelKey]?.max ?? null));
       return `cells max ${fmt(hot, '°C', 1)} · heatsink max ${fmt(hs, '°C', 1)}`;
     }
     if (atCursor) {
