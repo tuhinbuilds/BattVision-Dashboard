@@ -3,10 +3,11 @@
  * to TelemetrySnapshots. A missing value in a packet stays null: nothing here invents a
  * 0, a 1 g, or a mean to fill a gap.
  */
-import { HardwareConfig, parseBackendHardwareConfig, sensorSource } from '../config/hardware';
+import { HardwareConfig, measurementSources, parseBackendHardwareConfig, sensorSource } from '../config/hardware';
 import { isValidNumber, roundTo } from '../lib/format';
 import {
   BmsSnapshot,
+  BmsState,
   Measurement,
   measurement,
   ProbeMeasurement,
@@ -81,12 +82,17 @@ export interface BackendTelemetryPayload {
   group_voltages?: (number | null)[] | null;
   current_acs758?: number | null;
   load_on?: boolean | null;
+  /** Raw extra channels of the packet; firmware 1.2 puts VIB_RMS_G / VIB_PEAK_G here. */
+  adc_channels?: Record<string, number | null> | null;
+  /** The backend's stored vibration (schema v6), from adc_channels. */
+  vibration?: { rms_g?: number | null; peak_g?: number | null } | null;
   bms?: {
     cell_voltages?: (number | null)[] | null;
     soc?: number | null;
     chg_mos?: boolean | null;
     dsg_mos?: boolean | null;
     cycles?: number | null;
+    state?: string | null;
   } | null;
   sensor_status?: Record<string, string>;
 }
@@ -221,6 +227,10 @@ const MIN_PLAUSIBLE_EPOCH_MS = Date.UTC(2020, 0, 1);
  * - SoC is coulomb-counted by the backend, so it is ESTIMATED.
  * - null (or a non-finite number) stays null with provenance UNAVAILABLE.
  */
+function bmsState(v: unknown): BmsState | null {
+  return v === 'IDLE' || v === 'CHARGE' || v === 'DISCHARGE' ? v : null;
+}
+
 export function snapshotFromBackendPacket(
   p: BackendTelemetryPayload,
   hw: HardwareConfig,
@@ -237,8 +247,11 @@ export function snapshotFromBackendPacket(
   const m = <T>(value: T | null, sensorId: string, missing: string): Measurement<T> =>
     value === null ? unavailable<T>(missing) : measurement(value, base, src(sensorId), at);
 
-  const packVoltage = m(num(p.pack_voltage), 'INA226', 'INA226 voltage missing in packet');
-  const packCurrent = m(num(p.pack_current), 'INA226', 'INA226 current missing in packet');
+  // Which sensor each value comes from follows the build (shared/hardware.json): without an
+  // INA226 / ADS1115 / DS18B20 the pack values, group voltages and temperatures are the DALY's.
+  const sources = measurementSources(hw);
+  const packVoltage = m(num(p.pack_voltage), sources.pack, `${sources.pack} voltage missing in packet`);
+  const packCurrent = m(num(p.pack_current), sources.pack, `${sources.pack} current missing in packet`);
 
   let powerValue = num(p.power);
   if (powerValue === null && packVoltage.value !== null && packCurrent.value !== null) {
@@ -247,7 +260,7 @@ export function snapshotFromBackendPacket(
   const power: Measurement =
     powerValue === null
       ? unavailable('Needs pack voltage and current')
-      : measurement(powerValue, base, `${via}V × I of ${sensorSource(hw, 'INA226')}`, at);
+      : measurement(powerValue, base, `${via}V × I of ${sensorSource(hw, sources.pack)}`, at);
 
   const socValue = num(p.state_of_charge);
   const soc: Measurement =
@@ -256,7 +269,7 @@ export function snapshotFromBackendPacket(
       : measurement(
           socValue,
           isBackendSim ? 'SIMULATED' : 'ESTIMATED',
-          `${via}Backend coulomb counting on INA226 current`,
+          `${via}Backend coulomb counting on ${sources.pack} current`,
           at
         );
 
@@ -264,14 +277,14 @@ export function snapshotFromBackendPacket(
   const groupsOk = Array.isArray(rawGroups) && rawGroups.length === hw.pack.seriesCount;
   const groupVoltages: Measurement[] = Array.from({ length: hw.pack.seriesCount }, (_, i) =>
     groupsOk
-      ? m(num(rawGroups[i]), 'ADS1115', `Group S${i + 1} voltage missing in packet`)
+      ? m(num(rawGroups[i]), sources.groups, `Group S${i + 1} voltage missing in packet`)
       : unavailable('Packet carries no series-group voltages')
   );
 
   const temperatures: ProbeMeasurement[] = hw.probes.map((probe) => {
     const value = num(p.temperatures?.[probe.packetKey]);
     return {
-      ...m(value, 'DS18B20', `${probe.id} missing in packet`),
+      ...m(value, sources.temperatures, `${probe.id} missing in packet`),
       probeId: probe.id,
     };
   });
@@ -284,17 +297,13 @@ export function snapshotFromBackendPacket(
   const accel = vec(p.accelerometer, 'MPU6050 acceleration missing in packet');
   const gyro = vec(p.gyroscope, 'MPU6050 rotation missing in packet');
 
-  // Vibration RMS needs all three axes; gravity is removed from Z.
-  let vibrationRmsG: Measurement = unavailable('Needs all three acceleration axes');
-  if (accel.x.value !== null && accel.y.value !== null && accel.z.value !== null) {
-    const dz = accel.z.value - 1;
-    vibrationRmsG = measurement(
-      roundTo(Math.sqrt((accel.x.value ** 2 + accel.y.value ** 2 + dz ** 2) / 3), 4),
-      base,
-      `${via}RMS of ${sensorSource(hw, 'MPU6050')}`,
-      at
-    );
-  }
+  // Vibration RMS and peak as the firmware computed them over its last 1 s window
+  // (adc_channels.VIB_RMS_G / VIB_PEAK_G; the backend also returns them as `vibration`).
+  const vibRms = num(p.vibration?.rms_g ?? p.adc_channels?.VIB_RMS_G);
+  const vibPeak = num(p.vibration?.peak_g ?? p.adc_channels?.VIB_PEAK_G);
+  const vibSrc = `${via}${sensorSource(hw, 'MPU6050')}, 1 s window`;
+  const vibrationRmsG: Measurement = vibRms === null ? unavailable('Vibration RMS not in packet') : measurement(vibRms, base, vibSrc, at);
+  const vibrationPeakG: Measurement = vibPeak === null ? unavailable('Vibration peak not in packet') : measurement(vibPeak, base, vibSrc, at);
 
   // DALY data arrives in the optional `bms` block (packet schema 1.1).
   const bmsCells = p.bms && Array.isArray(p.bms.cell_voltages) ? p.bms.cell_voltages : null;
@@ -307,6 +316,7 @@ export function snapshotFromBackendPacket(
         chargeMosOn: m(bool(p.bms?.chg_mos), 'DALY', 'DALY MOSFET state missing'),
         dischargeMosOn: m(bool(p.bms?.dsg_mos), 'DALY', 'DALY MOSFET state missing'),
         cycleCount: m(num(p.bms?.cycles), 'DALY', 'DALY cycle count missing'),
+        state: m(bmsState(p.bms?.state), 'DALY', 'DALY state missing'),
         lastFrameAt: ctx.receivedAt,
       }
     : {
@@ -315,6 +325,7 @@ export function snapshotFromBackendPacket(
         chargeMosOn: unavailable<boolean>(bmsMissing),
         dischargeMosOn: unavailable<boolean>(bmsMissing),
         cycleCount: unavailable(bmsMissing),
+        state: unavailable(bmsMissing),
         lastFrameAt: ctx.prevBmsLastFrameAt,
       };
   const bmsAge = bms.lastFrameAt === null ? Infinity : ctx.receivedAt - bms.lastFrameAt;
@@ -340,13 +351,17 @@ export function snapshotFromBackendPacket(
     soc,
     groupVoltages,
     imbalanceMv: deriveImbalanceMv(groupVoltages, bms.cellVoltages, at),
-    acsCurrent: m(num(p.current_acs758), 'ACS758-50B', 'ACS758 cross-check not in packet'),
+    acsCurrent: sources.currentCrossCheck
+      ? m(num(p.current_acs758), sources.currentCrossCheck, 'ACS758 cross-check not in packet')
+      : unavailable('ACS758 not fitted in this build'),
     temperatures,
     accel,
     gyro,
     vibrationRmsG,
-    loadOn: m(bool(p.load_on), 'ADS1115', 'Load state not in packet'),
+    vibrationPeakG,
+    loadOn: hw.loadBank.fitted ? m(bool(p.load_on), 'ADS1115', 'Load state not in packet') : unavailable<boolean>('No load switching in this build'),
     bms,
+    sensorStatus: p.sensor_status && typeof p.sensor_status === 'object' ? { ...p.sensor_status } : {},
     soh: unavailable('Model not deployed'),
     rulCycles: unavailable('Model not deployed'),
     links: {
@@ -523,6 +538,8 @@ export interface PiSystemInfo {
   backendUptimeS: number | null;
   dbSizeMb: number | null;
   timeSync: { offsetMs: number | null; applied: boolean; syncedAt: string | null; thresholdS: number | null } | null;
+  /** The ESP32's last status line ({"type":"status","firmware":...}); null when none arrived. */
+  device: { firmware: string | null; event: string | null; deviceId: string | null; receivedAt: string | null } | null;
 }
 
 /** GET /api/v1/system: real /proc and sysfs values from the Pi (null where unreadable). */
@@ -535,6 +552,7 @@ export async function fetchSystem(): Promise<PiSystemInfo | null> {
     const mem = o(b.memory);
     const disk = o(b.disk);
     const ts = b.time_sync && typeof b.time_sync === 'object' ? o(b.time_sync) : null;
+    const dev = b.device_status && typeof b.device_status === 'object' ? o(b.device_status) : null;
     return {
       isLinux: b.is_linux === true,
       platform: str(b.platform),
@@ -550,6 +568,7 @@ export async function fetchSystem(): Promise<PiSystemInfo | null> {
       backendUptimeS: num(b.backend_uptime_s),
       dbSizeMb: num(o(b.database).size_mb),
       timeSync: ts ? { offsetMs: num(ts.offset_ms), applied: ts.offset_applied === true, syncedAt: str(ts.synced_at), thresholdS: num(ts.threshold_s) } : null,
+      device: dev ? { firmware: str(dev.firmware), event: str(dev.event), deviceId: str(dev.device_id), receivedAt: str(dev.received_at) } : null,
     };
   } catch {
     return null;
