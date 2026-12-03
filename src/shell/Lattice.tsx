@@ -11,6 +11,7 @@
  */
 import { recordCost } from '../dev/frameCost';
 import { useEffect, useRef } from 'react';
+import { isPackProbe } from '../config/hardware';
 import { isValidNumber, safeMean } from '../lib/format';
 import { getHardwareConfig } from '../stores/metaStore';
 import { usePrefsStore } from '../stores/prefsStore';
@@ -49,7 +50,7 @@ function readDrive(): Drive {
   const i = s.packCurrent.value;
   const ref = hw.thresholds.dischargeOverCurrentA.warning;
   const magnitude = flow === 'none' || !isValidNumber(i) ? 0 : Math.min(1, Math.abs(i) / ref);
-  const cellTemps = hw.probes.map((p, k) => (p.role === 'CELL' ? s.temperatures[k]?.value ?? null : null));
+  const cellTemps = hw.probes.map((p, k) => (isPackProbe(p) ? s.temperatures[k]?.value ?? null : null));
   const t = safeMean(cellTemps);
   const thermal = t === null ? 0 : Math.max(0, Math.min(1, (t - 15) / 40));
   return { flow, magnitude, thermal };

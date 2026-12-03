@@ -11,11 +11,11 @@ import { RouteGlyph } from './glyphs';
 import { ROUTES } from './routes';
 
 function ChargeBar() {
-  const soc = useTelemetryStore((s) => (isValidNumber(s.snapshot.soc.value) ? Math.round(s.snapshot.soc.value * 2) / 2 : null));
-  const prov = useTelemetryStore((s) => s.snapshot.soc.provenance);
+  const soc = useTelemetryStore((s) => (isValidNumber(s.snapshot.bms.soc.value) ? Math.round(s.snapshot.bms.soc.value * 2) / 2 : null));
+  const prov = useTelemetryStore((s) => s.snapshot.bms.soc.provenance);
   if (soc === null) return null;
   return (
-    <div className="o-dock__charge" data-prov={prov} aria-hidden="true" title={`State of charge ${fmt(soc, '%', 1)} (${prov.toLowerCase()})`}>
+    <div className="o-dock__charge" data-prov={prov} aria-hidden="true" title={`BMS SOC ${fmt(soc, '%', 1)} (${prov.toLowerCase()})`}>
       <b style={{ transform: `scaleX(${Math.max(0, Math.min(100, soc)) / 100})` }} />
     </div>
   );
