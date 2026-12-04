@@ -59,7 +59,7 @@ describe('DEMO capacity test on the simulator', () => {
 
   it('aborts on a critical alert other than under-voltage', () => {
     const { record } = drive({ accel: 1, steps: 200, scenarioAt: { step: 3, scenario: 'HEATSINK_HOT' } });
-    // Heatsink hot reaches ~75 C: a WARNING only, so the test keeps running
+    // Heatsink hot (no heatsink probe in this build: nothing heats) is not critical, so the test keeps running
     expect(record.status).toBe('RUNNING');
     const run2 = drive({ accel: 1, steps: 3 }).run;
     const snap = simSnapshot(
@@ -69,7 +69,7 @@ describe('DEMO capacity test on the simulator', () => {
     const hot = { ...snap, temperatures: snap.temperatures.map((t, i) => (i === 0 ? { ...t, value: 56 } : t)) };
     const ended = run2.onSnapshot(hot, evaluateRules(hot, hw, { nowMs: T0 + 5000 }));
     expect(ended.status).toBe('ABORTED');
-    expect(ended.stopReason).toMatch(/TEMP_T1/);
+    expect(ended.stopReason).toMatch(/TEMP_PACK/); // the hottest BMS probe at 56 °C
     expect(ended.sohPct).toBeNull();
   });
 

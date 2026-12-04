@@ -9,8 +9,8 @@ import { hw, runSim, simSnapshot, T0 } from './helpers';
 function point(t: number, over: Partial<HistoryPoint> = {}): HistoryPoint {
   return {
     epochMs: t, timeLabel: '', provenance: 'SIMULATED', simTimeS: null, packVoltage: 13, packCurrent: 5, power: 65,
-    stateOfCharge: 80, temperature: 30, temps: [30, 31, 50, 26], groupVoltages: [3.25, 3.25, 3.25, 3.25], cellDeltaMv: 0,
-    vibrationRms: 0.003, accXG: 0, accYG: 0, accZG: 1, gyroXDps: 0, gyroYDps: 0, gyroZDps: 0, temp1: 30, temp2: 31, temp3: 50, temp4: 26,
+    stateOfCharge: 80, bmsSoc: 80, temperature: 30, temps: [30, 31, 50, 26], groupVoltages: [3.25, 3.25, 3.25, 3.25], cellDeltaMv: 0,
+    vibrationRms: 0.003, vibrationPeak: 0.009, accXG: 0, accYG: 0, accZG: 1, gyroXDps: 0, gyroYDps: 0, gyroZDps: 0, temp1: 30, temp2: 31, temp3: 50, temp4: 26,
     ...over,
   };
 }
