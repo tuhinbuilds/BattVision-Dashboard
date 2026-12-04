@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { evaluateRules } from '../rules/ruleEngine';
 import { meanCellTemperature, toHistoryPoint } from '../services/snapshotBuilders';
 import { createInitialSimState } from '../sim/simulationEngine';
-import { hw, runSim, simSnapshot } from './helpers';
+import { DEMO_SCENARIO_ORDER } from '../config/systemConfig';
+import { designHw, hw, runSim, simSnapshot } from './helpers';
 
 const sum = (xs: number[]): number => xs.reduce((a, b) => a + b, 0);
 const ruleState = (rules: ReturnType<typeof evaluateRules>, id: string): string =>
@@ -36,10 +37,11 @@ describe('simulator profiles (4S3P)', () => {
     expect(last.loadOn).toBe(false);
   });
 
-  it('Load-bank discharge follows I = V / 2.5 Ω + idle', () => {
+  it('Discharge follows I = V / 2.5 Ω + idle; as built it is an external load, never "load on"', () => {
     const { last } = runSim({ profile: 'LOAD_DISCHARGE', steps: 30 });
     const expected = last.packVoltage / hw.loadBank.resistanceOhm + hw.loadBank.idleCurrentA;
-    expect(last.loadOn).toBe(true);
+    expect(last.loadOn).toBe(false); // nothing in this build switches a load
+    expect(runSim({ profile: 'LOAD_DISCHARGE', steps: 3, hw: designHw }).last.loadOn).toBe(true); // the design does
     expect(Math.abs(last.packCurrent - expected)).toBeLessThan(0.05);
     expect(last.packCurrent).toBeGreaterThan(4.8);
     expect(last.packCurrent).toBeLessThan(5.8);
@@ -92,16 +94,28 @@ describe('simulator profiles (4S3P)', () => {
     expect(frames.some((f) => f.phase === 'DISCHARGE')).toBe(true);
   });
 
-  it('T3 heats with load-bank power and stays cool without it', () => {
+  it('as built: no probe sits on a heatsink, so a discharge never looks like an over-temperature', () => {
     const cold = createInitialSimState(hw, 'REST');
     const rest = runSim({ profile: 'REST', steps: 600, timeAccel: 10, state: cold });
     const load = runSim({ profile: 'LOAD_DISCHARGE', steps: 600, timeAccel: 10, state: cold });
-    const t3 = hw.probes.findIndex((p) => p.role === 'LOAD_HEATSINK');
-    const t4 = hw.probes.findIndex((p) => p.role === 'AMBIENT');
+    expect(hw.probes.every((p) => p.role === 'BMS_NTC')).toBe(true);
+    // all four probes are in the pack: they warm a little with the cells, far below 45 °C
+    for (let k = 0; k < hw.probes.length; k++) {
+      expect(load.last.temps[k] as number).toBeGreaterThanOrEqual(rest.last.temps[k] as number);
+      expect(load.last.temps[k] as number).toBeLessThan(hw.thresholds.cellOverTemperatureC.warning - 10);
+    }
+  });
+
+  it('design config: T3 heats with load-bank power and stays cool without it', () => {
+    const cold = createInitialSimState(designHw, 'REST');
+    const rest = runSim({ profile: 'REST', steps: 600, timeAccel: 10, state: cold, hw: designHw });
+    const load = runSim({ profile: 'LOAD_DISCHARGE', steps: 600, timeAccel: 10, state: cold, hw: designHw });
+    const t3 = designHw.probes.findIndex((p) => p.role === 'LOAD_HEATSINK');
+    const t4 = designHw.probes.findIndex((p) => p.role === 'AMBIENT');
     expect((load.last.temps[t3] as number) - (rest.last.temps[t3] as number)).toBeGreaterThan(15);
     expect(Math.abs((rest.last.temps[t3] as number) - (rest.last.temps[t4] as number))).toBeLessThan(1);
     // normal load-bank heating stays below the heatsink warning
-    expect(load.last.temps[t3] as number).toBeLessThan(hw.thresholds.heatsinkOverTemperatureC.warning);
+    expect(load.last.temps[t3] as number).toBeLessThan(designHw.thresholds.heatsinkOverTemperatureC.warning);
   });
 
   it('MPU6050 vibration is small and Z sits at about 1 g', () => {
@@ -121,19 +135,19 @@ describe('simulator profiles (4S3P)', () => {
 });
 
 describe('demo scenarios change what they should, consistently', () => {
-  const settle = (scenario: Parameters<typeof runSim>[0]['scenario']) => {
-    const base = runSim({ profile: 'LOAD_DISCHARGE', steps: 20 });
-    const normal = runSim({ profile: 'LOAD_DISCHARGE', steps: 60, state: base.state, startMs: base.last.atMs + 1000 });
-    const faulted = runSim({ profile: 'LOAD_DISCHARGE', scenario, steps: 60, state: base.state, startMs: base.last.atMs + 1000 });
-    const snapN = simSnapshot(normal.last, 'LOAD_DISCHARGE', 'NORMAL', normal.last.atMs);
-    const snapF = simSnapshot(faulted.last, 'LOAD_DISCHARGE', scenario, base.last.atMs);
+  const settle = (scenario: Parameters<typeof runSim>[0]['scenario'], cfg = hw) => {
+    const base = runSim({ profile: 'LOAD_DISCHARGE', steps: 20, hw: cfg });
+    const normal = runSim({ profile: 'LOAD_DISCHARGE', steps: 60, state: base.state, startMs: base.last.atMs + 1000, hw: cfg });
+    const faulted = runSim({ profile: 'LOAD_DISCHARGE', scenario, steps: 60, state: base.state, startMs: base.last.atMs + 1000, hw: cfg });
+    const snapN = simSnapshot(normal.last, 'LOAD_DISCHARGE', 'NORMAL', normal.last.atMs, cfg);
+    const snapF = simSnapshot(faulted.last, 'LOAD_DISCHARGE', scenario, base.last.atMs, cfg);
     return {
       normal: normal.last,
       faulted: faulted.last,
       snapN,
       snapF,
-      rulesN: evaluateRules(snapN, hw, { nowMs: normal.last.atMs }),
-      rulesF: evaluateRules(snapF, hw, { nowMs: faulted.last.atMs }),
+      rulesN: evaluateRules(snapN, cfg, { nowMs: normal.last.atMs }),
+      rulesF: evaluateRules(snapF, cfg, { nowMs: faulted.last.atMs }),
     };
   };
 
@@ -147,12 +161,14 @@ describe('demo scenarios change what they should, consistently', () => {
     expect(faulted.temps[0]).toBeGreaterThan(47);
     expect(faulted.temps[0]).toBeLessThan(49);
     expect(Math.abs((faulted.temps[1] as number) - (normal.temps[1] as number))).toBeLessThan(0.5);
-    expect(meanCellTemperature(snapF, hw)!).toBeGreaterThan(meanCellTemperature(snapN, hw)! + 8);
-    expect(toHistoryPoint(snapF, hw, faulted.atMs).temp1).toBe(faulted.temps[0]);
-    expect(snapF.temperatures[0].value).toBe(faulted.temps[0]);
-    expect(ruleState(rulesF, 'TEMP_T1')).toBe('WARNING');
-    expect(ruleState(rulesF, 'TEMP_T2')).toBe('PASS');
-    expect(ruleState(rulesF, 'TEMP_T3')).toBe('PASS');
+    // one of the four pack probes is about 20 °C hotter, so their mean rises by about 5 °C
+    expect(meanCellTemperature(snapF, hw)!).toBeGreaterThan(meanCellTemperature(snapN, hw)! + 4);
+    // as built the probes are the DALY's NTCs: whole degrees, as the DALY reports them
+    expect(snapF.temperatures[0].value).toBe(Math.round(faulted.temps[0] as number));
+    expect(toHistoryPoint(snapF, hw, faulted.atMs).temp1).toBe(snapF.temperatures[0].value);
+    const pack = rulesF.find((r) => r.id === 'TEMP_PACK')!;
+    expect(pack.state).toBe('WARNING');
+    expect(pack.target).toEqual({ kind: 'PROBE', id: 'T1' }); // the hottest probe
   });
 
   it('Probe disconnected: T2 is null everywhere, never 0 and never the mean', () => {
@@ -162,11 +178,12 @@ describe('demo scenarios change what they should, consistently', () => {
     expect(snapF.temperatures[1].provenance).toBe('UNAVAILABLE');
     const point = toHistoryPoint(snapF, hw, faulted.atMs);
     expect(point.temp2).toBeNull();
-    expect(point.temperature).toBe(snapF.temperatures[0].value); // mean of the one remaining cell probe
+    const remaining = [0, 2, 3].map((k) => snapF.temperatures[k].value as number);
+    expect(point.temperature).toBeCloseTo(sum(remaining) / 3, 1); // mean of the three probes still reporting
     expect(snapF.temperatures[1]).toMatchObject({ value: null, provenance: 'UNAVAILABLE' });
-    expect(ruleState(rulesF, 'TEMP_T2')).toBe('NOT_EVALUATED');
+    expect(snapF.temperatures[1].source).toBe('T2 not reported by the DALY');
+    expect(ruleState(rulesF, 'TEMP_PACK')).toBe('PASS'); // judged on the three probes that report
     expect(ruleState(rulesF, 'SENSOR_FAULT')).toBe('WARNING');
-    expect(ruleState(rulesF, 'TEMP_T1')).toBe('PASS');
   });
 
   it('Cell imbalance: G3 sits 70 mV low; pack voltage, DALY cell, imbalance and rule follow', () => {
@@ -188,16 +205,37 @@ describe('demo scenarios change what they should, consistently', () => {
     expect((groups[2] - mean) * 1000).toBeLessThan(-45);
   });
 
-  it('Heatsink hot: T3 rises to about 75 °C and uses its own limits', () => {
-    const { faulted, rulesF } = settle('HEATSINK_HOT');
+  it('Heatsink hot is not offered as built: no probe sits on a heatsink', () => {
+    expect(DEMO_SCENARIO_ORDER).not.toContain('HEATSINK_HOT');
+    const { faulted, normal, rulesF } = settle('HEATSINK_HOT');
+    expect(Math.abs((faulted.temps[2] as number) - (normal.temps[2] as number))).toBeLessThan(0.5); // nothing to heat
+    expect(rulesF.every((r) => r.state === 'PASS')).toBe(true);
+  });
+
+  it('design config, Heatsink hot: T3 rises to about 75 °C and uses its own limits', () => {
+    const { faulted, rulesF } = settle('HEATSINK_HOT', designHw);
     expect(faulted.temps[2]).toBeGreaterThan(73);
     expect(faulted.temps[2]).toBeLessThan(77);
     expect(ruleState(rulesF, 'TEMP_T3')).toBe('WARNING');
     expect(ruleState(rulesF, 'TEMP_T1')).toBe('PASS');
   });
 
-  it('BMS link lost: no DALY frames, BMS values null, electrical values keep flowing', () => {
+  it('BMS link lost as built: every value read from the DALY goes, vibration keeps flowing', () => {
     const { faulted, snapF, rulesF } = settle('BMS_LINK_LOST');
+    expect(faulted.bms).toBeNull();
+    expect(snapF.bms.soc.value).toBeNull();
+    for (const m of [snapF.packVoltage, snapF.packCurrent, snapF.power, ...snapF.groupVoltages, ...snapF.temperatures]) {
+      expect(m).toMatchObject({ value: null, provenance: 'UNAVAILABLE' });
+    }
+    expect(snapF.packVoltage.source).toMatch(/BMS link lost/);
+    expect(snapF.vibrationRmsG.value).not.toBeNull();
+    expect(snapF.sensorStatus.BMS_CAN).toBe('NO_DATA');
+    expect(ruleState(rulesF, 'BMS_LINK')).toBe('WARNING');
+    expect(ruleState(rulesF, 'CELL_IMBALANCE')).toBe('NOT_EVALUATED');
+  });
+
+  it('design config, BMS link lost: no DALY frames, BMS values null, electrical values keep flowing', () => {
+    const { faulted, snapF, rulesF } = settle('BMS_LINK_LOST', designHw);
     expect(faulted.bms).toBeNull();
     expect(snapF.bms.cellVoltages.every((c) => c.value === null && c.provenance === 'UNAVAILABLE')).toBe(true);
     expect(snapF.bms.soc.value).toBeNull();

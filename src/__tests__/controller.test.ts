@@ -185,14 +185,15 @@ describe('DEMO mode', () => {
     expect(st.snapshot.stale).toBe(false);
   });
 
-  it('BMS link lost: only the BMS values go missing and the BMS link rule fires after 5 s', async () => {
+  it('BMS link lost: the DALY values go missing (as built that is every pack value) and the BMS link rule fires after 5 s', async () => {
     start();
     await vi.advanceTimersByTimeAsync(2000);
     useMetaStore.getState().setScenario('BMS_LINK_LOST');
     await vi.advanceTimersByTimeAsync(2000);
     let st = useTelemetryStore.getState();
     expect(st.snapshot.bms.cellVoltages.every((c) => c.value === null)).toBe(true);
-    expect(st.snapshot.packVoltage.value).not.toBeNull();
+    expect(st.snapshot.packVoltage.value).toBeNull(); // read from the DALY in this build
+    expect(st.snapshot.vibrationRmsG.value).not.toBeNull(); // the MPU6050 keeps reporting
     expect(st.rules.find((r) => r.id === 'BMS_LINK')?.state).toBe('PASS'); // not yet 5 s
     await vi.advanceTimersByTimeAsync(5000);
     st = useTelemetryStore.getState();
@@ -454,7 +455,7 @@ describe('backend link, time sync and capacity tests', () => {
     expect(done.curve[done.curve.length - 1].v).toBeLessThanOrEqual(10.0);
     expect(useMetaStore.getState().timeAccel).toBe(10); // back to what it was
     expect(useMetaStore.getState().profile).toBe('BENCH_IDLE'); // load off
-  });
+  }, 20_000); // simulates hours of discharge step by step: allow more than the default 5 s on a busy machine
 
   it('a DEMO test that does not start full gives no SoH', async () => {
     start();
