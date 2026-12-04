@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { laneDirection } from '../pack/geometry';
 import { choosePackRenderer, meanFrameMs, SLOW_FRAME_MS } from '../pack/renderer';
 import { currentWords } from '../ui/flow';
 import type { Measurement } from '../types/measurement';
@@ -26,15 +27,29 @@ describe('pack renderer choice', () => {
   });
 });
 
+describe('current direction in the pack views', () => {
+  it('runs B- -> B+ along the lanes on discharge, back on charge, and stands still otherwise', () => {
+    expect(laneDirection('discharge')).toBe(1);
+    expect(laneDirection('charge')).toBe(-1);
+    expect(laneDirection('rest')).toBe(0);
+    expect(laneDirection('none')).toBe(0);
+  });
+});
+
 describe('current words', () => {
   const m = (value: number | null): Measurement => ({ value, provenance: 'MEASURED', source: 'x', at: 1, stale: false });
-  const opts = { loadOn: true, packVoltage: 13.0, chargerVoltage: 14.6 };
-  it('describes discharge, CC and CV charge, and rest', () => {
-    expect(currentWords(m(5.12), opts)).toBe('Discharging into load bank · 5.12\u00a0A');
+  const opts = { packVoltage: 13.0, chargerVoltage: 14.6 };
+  it('says Discharging / Charging / Idle from the current sign, never naming a load', () => {
+    expect(currentWords(m(5.12), opts)).toBe('Discharging · 5.12\u00a0A');
     expect(currentWords(m(-5.0), { ...opts, packVoltage: 13.9 })).toBe('Charging · CC 5.00\u00a0A');
     expect(currentWords(m(-1.2), { ...opts, packVoltage: 14.6 })).toBe('Charging · CV taper 1.20\u00a0A');
     expect(currentWords(m(-1.2), { ...opts, simPhase: 'CHARGE_CC' })).toBe('Charging · CC 1.20\u00a0A');
-    expect(currentWords(m(0), opts)).toBe('Resting');
+    expect(currentWords(m(0), opts)).toBe('Idle');
+    expect(currentWords(m(-0.2), opts)).toBe('Idle'); // the real packet's -0.20 A is within the dead band
     expect(currentWords(m(null), opts)).toBe('No current reading');
+    // no current reading: the BMS's own state says which way
+    expect(currentWords(m(null), { ...opts, bmsState: 'DISCHARGE' })).toBe('Discharging (BMS state)');
+    expect(currentWords(m(null), { ...opts, bmsState: 'CHARGE' })).toBe('Charging (BMS state)');
+    expect(currentWords(m(null), { ...opts, bmsState: 'IDLE' })).toBe('Idle (BMS state)');
   });
 });
