@@ -74,15 +74,17 @@ describe('backend packet -> snapshot', () => {
     expect(s.temperatures[2].value).toBeNull();
     const point = toHistoryPoint(s, hw, T0);
     expect(point.temp3).toBeNull();
-    expect(point.temperature).toBe(31); // mean of the cell probes T1 and T2 only
+    expect(point.temperature).toBeCloseTo((30 + 32 + 26) / 3, 1); // mean of the pack probes that have a value
   });
 
   it('real packets are MEASURED, SoC is ESTIMATED, derived power is V x I', () => {
     const s = snapshotFromBackendPacket(base, hw, ctx);
     expect(s.provenance).toBe('MEASURED');
     expect(s.packVoltage).toMatchObject({ value: 13.21, provenance: 'MEASURED', stale: false });
-    expect(s.packVoltage.source).toContain('INA226');
-    expect(s.packVoltage.source).toContain('0x40');
+    // as built there is no INA226: the pack values are the DALY's own, read over CAN
+    expect(s.packVoltage.source).toContain('DALY');
+    expect(s.packVoltage.source).not.toContain('INA226');
+    expect(s.soc.source).toContain('DALY current');
     expect(s.soc.provenance).toBe('ESTIMATED');
     expect(s.power.value).toBeCloseTo(13.21 * 5.12, 2);
     expect(s.imbalanceMv.value).toBe(6);
