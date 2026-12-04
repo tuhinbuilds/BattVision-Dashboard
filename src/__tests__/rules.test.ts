@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { activeAlerts, evaluateRules, overallRuleState, RuleResult } from '../rules/ruleEngine';
 import { snapshotFromBackendPacket, BackendTelemetryPayload } from '../services/backendApiService';
 import { buildUnavailableSnapshot } from '../services/snapshotBuilders';
-import { hw, T0 } from './helpers';
+import { designHw, hw, T0 } from './helpers';
 
 const packet = (over: Partial<BackendTelemetryPayload> = {}): BackendTelemetryPayload => ({
   schema_version: '1.0',
@@ -13,16 +13,16 @@ const packet = (over: Partial<BackendTelemetryPayload> = {}): BackendTelemetryPa
   pack_voltage: 13.2,
   pack_current: 5.1,
   state_of_charge: 80,
-  temperatures: { 'TEMP-01': 30, 'TEMP-02': 31, 'TEMP-03': 55, 'TEMP-04': 26 },
+  temperatures: { 'TEMP-01': 30, 'TEMP-02': 31, 'TEMP-03': 29, 'TEMP-04': 26 },
   accelerometer: { x: 0.001, y: 0.002, z: 1.001 },
   gyroscope: { x: 0.1, y: 0.1, z: 0.1 },
   cell_voltages: [3.3, 3.3, 3.3, 3.3],
   ...over,
 });
 
-const evaluate = (over: Partial<BackendTelemetryPayload> = {}): RuleResult[] => {
-  const snap = snapshotFromBackendPacket(packet(over), hw, { receivedAt: T0, prevBmsLastFrameAt: null });
-  return evaluateRules(snap, hw, { nowMs: T0 });
+const evaluate = (over: Partial<BackendTelemetryPayload> = {}, cfg = hw): RuleResult[] => {
+  const snap = snapshotFromBackendPacket(packet(over), cfg, { receivedAt: T0, prevBmsLastFrameAt: null });
+  return evaluateRules(snap, cfg, { nowMs: T0 });
 };
 const state = (rules: RuleResult[], id: string): string => rules.find((r) => r.id === id)?.state ?? 'MISSING';
 
@@ -63,20 +63,37 @@ describe('alert rules use the shared thresholds', () => {
     expect(state(evaluate({ pack_current: -7.5 }), 'DISCHARGE_OVER_CURRENT')).toBe('PASS');
   });
 
-  it('the heatsink probe T3 uses 70 / 85 °C; the 45 °C cell limit never applies to it', () => {
-    const at60 = evaluate({ temperatures: { 'TEMP-01': 30, 'TEMP-02': 31, 'TEMP-03': 60, 'TEMP-04': 26 } });
-    expect(state(at60, 'TEMP_T3')).toBe('PASS');
-    const at72 = evaluate({ temperatures: { 'TEMP-01': 30, 'TEMP-02': 31, 'TEMP-03': 72, 'TEMP-04': 26 } });
-    expect(state(at72, 'TEMP_T3')).toBe('WARNING');
-    const at86 = evaluate({ temperatures: { 'TEMP-01': 30, 'TEMP-02': 31, 'TEMP-03': 86, 'TEMP-04': 26 } });
-    expect(state(at86, 'TEMP_T3')).toBe('CRITICAL');
+  it('as built, one pack rule judges the hottest of the four BMS probes on the 45 / 55 °C limits', () => {
+    const rules = evaluate({ temperatures: { 'TEMP-01': 46, 'TEMP-02': 56, 'TEMP-03': 50, 'TEMP-04': 45 } });
+    expect(rules.filter((r) => r.id.startsWith('TEMP_')).map((r) => r.id)).toEqual(['TEMP_PACK']);
+    const pack = rules.find((r) => r.id === 'TEMP_PACK')!;
+    expect(pack).toMatchObject({ state: 'CRITICAL', name: 'Pack temperature (hottest BMS probe)', target: { kind: 'PROBE', id: 'T2' }, observed: 56 });
+    expect(pack.observedLabel).toBe('56.0\u00a0°C on T2');
+    expect(pack.thresholdLabel).toContain('45');
+    expect(state(evaluate({ temperatures: { 'TEMP-01': 44, 'TEMP-02': 45, 'TEMP-03': 30, 'TEMP-04': 26 } }), 'TEMP_PACK')).toBe('PASS'); // at the limit
   });
 
-  it('cell and ambient probes use 45 / 55 °C', () => {
-    const rules = evaluate({ temperatures: { 'TEMP-01': 46, 'TEMP-02': 56, 'TEMP-03': 50, 'TEMP-04': 45 } });
-    expect(state(rules, 'TEMP_T1')).toBe('WARNING');
-    expect(state(rules, 'TEMP_T2')).toBe('CRITICAL');
-    expect(state(rules, 'TEMP_T4')).toBe('PASS');
+  it('readings and faults are named after the DALY, the only source in this build', () => {
+    const over = evaluate({ cell_voltages: [3.3, 3.71, 3.3, 3.3] }).find((r) => r.id === 'CELL_OVER_VOLTAGE')!;
+    expect(over.observedLabel).toContain('on S2 (DALY)');
+    const fault = evaluate({ pack_current: null, temperatures: { 'TEMP-01': null, 'TEMP-02': 31, 'TEMP-03': 29, 'TEMP-04': 26 } })
+      .find((r) => r.id === 'SENSOR_FAULT')!;
+    expect(fault.state).toBe('WARNING');
+    expect(fault.observedLabel).toContain('DALY current');
+    expect(fault.observedLabel).toContain('DALY probe T1');
+    expect(fault.observedLabel).not.toMatch(/INA226|ADS1115|DS18B20/);
+    // the gyroscope is not read by this firmware: a null gyroscope is not a sensor fault
+    expect(state(evaluate({ gyroscope: { x: null, y: null, z: null } }), 'SENSOR_FAULT')).toBe('PASS');
+  });
+
+  it('with a heatsink probe fitted (design config), T3 uses 70 / 85 °C and never the cell limit', () => {
+    const at = (t3: number) => evaluate({ temperatures: { 'TEMP-01': 30, 'TEMP-02': 31, 'TEMP-03': t3, 'TEMP-04': 26 } }, designHw);
+    expect(state(at(60), 'TEMP_T3')).toBe('PASS');
+    expect(state(at(72), 'TEMP_T3')).toBe('WARNING');
+    expect(state(at(86), 'TEMP_T3')).toBe('CRITICAL');
+    expect(at(72).find((r) => r.id === 'TEMP_T3')!.name).toBe('Heatsink temperature (T3)');
+    const over = evaluate({ cell_voltages: [3.3, 3.71, 3.3, 3.3] }, designHw).find((r) => r.id === 'CELL_OVER_VOLTAGE')!;
+    expect(over.observedLabel).toContain('ADS1115 tap');
   });
 
   it('missing inputs are NOT_EVALUATED, never PASS', () => {
@@ -90,9 +107,11 @@ describe('alert rules use the shared thresholds', () => {
     expect(state(rules, 'CELL_IMBALANCE')).toBe('NOT_EVALUATED');
     expect(state(rules, 'DISCHARGE_OVER_CURRENT')).toBe('NOT_EVALUATED');
     expect(state(rules, 'CHARGE_OVER_CURRENT')).toBe('NOT_EVALUATED');
-    expect(state(rules, 'TEMP_T1')).toBe('NOT_EVALUATED');
-    expect(state(rules, 'TEMP_T2')).toBe('PASS');
+    // T1 missing: the pack rule judges the three probes that report (T3 at 50 °C warns), and
+    // the missing probe is a sensor fault
+    expect(state(rules, 'TEMP_PACK')).toBe('WARNING');
     expect(state(rules, 'SENSOR_FAULT')).toBe('WARNING');
+    expect(rules.find((r) => r.id === 'SENSOR_FAULT')!.observedLabel).toContain('DALY probe T1');
   });
 
   it('with no data at all nothing passes', () => {

@@ -51,7 +51,7 @@ describe('the shared rule cases (the backend runs the same file)', () => {
   it('reports the same rule ids in the same order as the backend', () => {
     expect(evaluateRules(snapshotOf({}), hw, { nowMs: T0 }).map((r) => r.id)).toEqual([
       'CELL_OVER_VOLTAGE', 'CELL_UNDER_VOLTAGE', 'CELL_IMBALANCE', 'DISCHARGE_OVER_CURRENT', 'CHARGE_OVER_CURRENT',
-      'TEMP_T1', 'TEMP_T2', 'TEMP_T3', 'TEMP_T4', 'PI_LINK', 'BMS_LINK', 'SENSOR_FAULT',
+      'TEMP_PACK', 'PI_LINK', 'BMS_LINK', 'SENSOR_FAULT',
     ]);
     expect(unevaluatedRules(hw, 'x').map((r) => r.id)).toEqual(evaluateRules(snapshotOf({}), hw, { nowMs: T0 }).map((r) => r.id));
   });
@@ -89,16 +89,16 @@ describe('required alert behaviour', () => {
   });
 
   it('ack + clear + re-trigger gives a new ACTIVE alert; the old one stays cleared', () => {
-    const hot = (t: number) => evaluateRules(snapshotOf({ temps: { T1: t, T2: 31, T3: 52, T4: 26 } }), hw, { nowMs: T0 });
+    const hot = (t: number) => evaluateRules(snapshotOf({ temps: { T1: t, T2: 31, T3: 29, T4: 26 } }), hw, { nowMs: T0 });
     let alerts = advanceAlerts([], hot(48), T0, 'DEMO');
-    const first = alerts.find((a) => a.ruleId === 'TEMP_T1')!;
+    const first = alerts.find((a) => a.ruleId === 'TEMP_PACK')!;
     expect(first.state).toBe('ACTIVE');
     alerts = acknowledgeAlert(alerts, first.id, T0 + 1000);
     expect(alerts.find((a) => a.id === first.id)!.state).toBe('ACKNOWLEDGED');
     alerts = advanceAlerts(alerts, hot(30), T0 + 2000, 'DEMO');
     expect(alerts.find((a) => a.id === first.id)).toMatchObject({ state: 'CLEARED', clearedAt: T0 + 2000, detectedAt: T0 });
     alerts = advanceAlerts(alerts, hot(49), T0 + 3000, 'DEMO');
-    const t1 = alerts.filter((a) => a.ruleId === 'TEMP_T1');
+    const t1 = alerts.filter((a) => a.ruleId === 'TEMP_PACK');
     expect(t1).toHaveLength(2);
     const again = t1.find((a) => a.id !== first.id)!;
     expect(again).toMatchObject({ state: 'ACTIVE', detectedAt: T0 + 3000 });
@@ -106,25 +106,25 @@ describe('required alert behaviour', () => {
   });
 
   it('missing input gives NOT_EVALUATED, never PASS, and does not clear an open alert', () => {
-    const missing = evaluateRules(snapshotOf({ temps: { T1: null, T2: 31, T3: 52, T4: 26 } }), hw, { nowMs: T0 });
-    const t1 = missing.find((r) => r.id === 'TEMP_T1')!;
-    expect(t1.state).toBe('NOT_EVALUATED');
-    expect(t1.observed).toBeNull();
-    let alerts = advanceAlerts([], evaluateRules(snapshotOf({ temps: { T1: 50, T2: 31, T3: 52, T4: 26 } }), hw, { nowMs: T0 }), T0, 'DEMO');
+    const missing = evaluateRules(snapshotOf({ temps: { T1: null, T2: null, T3: null, T4: null } }), hw, { nowMs: T0 });
+    const pack = missing.find((r) => r.id === 'TEMP_PACK')!;
+    expect(pack.state).toBe('NOT_EVALUATED');
+    expect(pack.observed).toBeNull();
+    let alerts = advanceAlerts([], evaluateRules(snapshotOf({ temps: { T1: 50, T2: 31, T3: 29, T4: 26 } }), hw, { nowMs: T0 }), T0, 'DEMO');
     alerts = advanceAlerts(alerts, missing, T0 + 1000, 'DEMO');
-    expect(alerts.find((a) => a.ruleId === 'TEMP_T1')!.state).toBe('ACTIVE');
+    expect(alerts.find((a) => a.ruleId === 'TEMP_PACK')!.state).toBe('ACTIVE');
   });
 });
 
 describe('alert lifecycle details', () => {
   it('an escalation to critical needs a new acknowledgement; nothing changes when nothing changed', () => {
     const at = (v: number, prev?: RuleResult[]) => evaluateRules(snapshotOf({ temps: { T1: 30, T2: 31, T3: v, T4: 26 } }), hw, { nowMs: T0, prev });
-    let rules = at(72);
+    let rules = at(47); // above the 45 °C warning of a BMS probe
     let alerts = advanceAlerts([], rules, T0, 'DEMO');
-    const id = alerts.find((a) => a.ruleId === 'TEMP_T3')!.id;
+    const id = alerts.find((a) => a.ruleId === 'TEMP_PACK')!.id;
     alerts = acknowledgeAlert(alerts, id, T0 + 1);
     expect(advanceAlerts(alerts, rules, T0 + 2, 'DEMO')).toBe(alerts); // same values: same array
-    rules = at(86, rules);
+    rules = at(57, rules); // above its 55 °C critical
     alerts = advanceAlerts(alerts, rules, T0 + 3, 'DEMO');
     expect(alerts.find((a) => a.id === id)).toMatchObject({ state: 'ACTIVE', severity: 'CRITICAL', peak: 'CRITICAL', detectedAt: T0 });
     expect(summariseAlerts(alerts)).toMatchObject({ open: 1, critical: true, unacknowledgedCritical: true });
