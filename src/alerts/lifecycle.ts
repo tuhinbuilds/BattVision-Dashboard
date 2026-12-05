@@ -3,11 +3,11 @@
  *
  *   rule fires            -> a new ACTIVE alert, with its detection time fixed for good
  *   operator acknowledges -> ACKNOWLEDGED (an escalation to CRITICAL makes it ACTIVE again)
- *   rule passes           -> CLEARED
+ *   rule passes           -> CLEARED (INFO counts as passing: it is a note, not an alert)
  *   rule fires again      -> a NEW ACTIVE alert (the cleared one stays in the timeline)
  *   rule NOT_EVALUATED    -> unchanged: the condition is unknown, so nothing is cleared
  *
- * Hysteresis lives in the rule engine, so a value hovering at a limit keeps one alert.
+ * Debounce and hysteresis live in the rule engine, so a value hovering at a limit keeps one alert.
  * Called from store subscriptions, never inside a React state updater (audit M-3).
  */
 import type { RuleResult, RuleTargetKind } from '../rules/ruleEngine';
@@ -39,6 +39,10 @@ export interface AlertInstance {
   peakValue: number | null;
   lastValue: number | null;
   thresholdLabel: string;
+  /** The DALY setting this rule warns ahead of ("3.65 V"), "" when the BMS has none. */
+  bmsTripLabel: string;
+  /** The hardware.json threshold the rule used last (state-dependent); null for rules without one. */
+  limitKey: string | null;
   explanation: string;
   provenance: Provenance;
   mode: DataSourceMode;
@@ -46,9 +50,10 @@ export interface AlertInstance {
 
 export const ALERT_HISTORY_LIMIT = 300;
 
-/** Lower is worse only for under-voltage; for every other rule higher is worse. */
+/** Rules where a lower value is worse; for every other rule higher is worse. */
+const LOWER_IS_WORSE = new Set(['CELL_UNDER_VOLTAGE', 'PACK_UNDER_VOLTAGE', 'BMS_SOC', 'SOH_LEVEL']);
 const worseValue = (ruleId: string, next: number | null, peak: number | null): boolean =>
-  next !== null && (peak === null || (ruleId === 'CELL_UNDER_VOLTAGE' ? next < peak : next > peak));
+  next !== null && (peak === null || (LOWER_IS_WORSE.has(ruleId) ? next < peak : next > peak));
 
 const firing = (r: RuleResult): r is RuleResult & { state: AlertSeverity } => r.state === 'WARNING' || r.state === 'CRITICAL';
 
@@ -100,6 +105,8 @@ export function advanceAlerts(
           peakValue: r.observed,
           lastValue: r.observed,
           thresholdLabel: r.thresholdLabel,
+          bmsTripLabel: r.bmsTripLabel ?? '',
+          limitKey: r.limitKey ?? null,
           explanation: r.explanation,
           provenance: r.provenance,
           mode,
@@ -109,7 +116,7 @@ export function advanceAlerts(
       }
       const escalated = r.state === 'CRITICAL' && open.peak === 'WARNING';
       const severityChanged = r.state !== open.severity;
-      const valueChanged = r.observedLabel !== open.lastObserved;
+      const valueChanged = r.observedLabel !== open.lastObserved || r.thresholdLabel !== open.thresholdLabel;
       if (!escalated && !severityChanged && !valueChanged) continue;
       const newPeak = escalated || worseValue(r.id, r.observed, open.peakValue ?? null);
       next[idx] = {
@@ -125,10 +132,13 @@ export function advanceAlerts(
         lastObserved: r.observedLabel,
         lastValue: r.observed,
         target: r.target,
+        thresholdLabel: r.thresholdLabel,
+        bmsTripLabel: r.bmsTripLabel ?? '',
+        limitKey: r.limitKey ?? null,
         explanation: r.explanation,
       };
       changed = true;
-    } else if (r.state === 'PASS' && open) {
+    } else if ((r.state === 'PASS' || r.state === 'INFO') && open) {
       next[idx] = { ...open, state: 'CLEARED', clearedAt: nowMs, clearReason: 'Back within limits', lastSeenAt: nowMs };
       changed = true;
     }
