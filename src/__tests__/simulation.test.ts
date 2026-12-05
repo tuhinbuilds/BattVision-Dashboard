@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateRules } from '../rules/ruleEngine';
+import { EMPTY_RULE_MEMORY, evaluateRules, runRules } from '../rules/ruleEngine';
 import { meanCellTemperature, toHistoryPoint } from '../services/snapshotBuilders';
 import { createInitialSimState } from '../sim/simulationEngine';
 import { DEMO_SCENARIO_ORDER } from '../config/systemConfig';
@@ -76,14 +76,40 @@ describe('simulator profiles (4S3P)', () => {
     expect(Math.max(...frames.map((f) => f.packVoltage))).toBeLessThanOrEqual(hw.charger.voltageV + 0.001);
   });
 
-  it('a complete normal charge never raises a cell over-voltage alert', () => {
+  it('a normal 14.6 V CC-CV charge (3.65 V per cell, the DALY trip) raises no warning or critical: it is the normal end of charge', () => {
+    // The charger in shared/hardware.json holds 14.6 V, which is the DALY's configured 3.65 V
+    // cell / 14.6 V pack trip. Reaching it is the end of charge, not a fault: the charging
+    // over-voltage rules note it as info and only warn above it (3.67 V / 14.7 V).
     const { frames } = runSim({ profile: 'CC_CV_CHARGE', steps: 1500, timeAccel: 60 });
     expect(Math.max(...frames.flatMap((f) => f.groupVoltages))).toBeLessThanOrEqual(3.65);
+    expect(frames.some((f) => f.phase === 'CHARGE_CV')).toBe(true);
+    let memory = EMPTY_RULE_MEMORY;
+    const worst: Record<string, Set<string>> = {};
+    const raised: string[] = [];
     for (const f of frames) {
-      const rules = evaluateRules(simSnapshot(f, 'CC_CV_CHARGE'), hw, { nowMs: f.atMs });
-      expect(ruleState(rules, 'CELL_OVER_VOLTAGE')).toBe('PASS');
-      expect(ruleState(rules, 'CHARGE_OVER_CURRENT')).toBe('PASS');
+      const out = runRules(simSnapshot(f, 'CC_CV_CHARGE'), hw, { nowMs: f.atMs, memory });
+      memory = out.memory;
+      for (const r of out.results) {
+        (worst[`${r.id}@${f.phase}`] ??= new Set()).add(r.state);
+        if (r.state === 'WARNING' || r.state === 'CRITICAL') raised.push(`${f.phase} ${r.id} ${r.state}: ${r.observedLabel}`);
+      }
     }
+    expect(raised).toEqual([]);
+    expect([...worst['CELL_OVER_VOLTAGE@CHARGE_CC']]).toEqual(['PASS']);
+    expect(worst['CELL_OVER_VOLTAGE@CHARGE_CV'].has('INFO')).toBe(true);
+    expect(worst['PACK_OVER_VOLTAGE@CHARGE_CV'].has('INFO')).toBe(true);
+  });
+
+  it('a charger above its 14.6 V setting (14.8 V) is critical', () => {
+    const { frames } = runSim({ profile: 'CC_CV_CHARGE', steps: 1500, timeAccel: 60 });
+    const cv = frames.filter((f) => f.phase === 'CHARGE_CV').at(0)!;
+    const snap = simSnapshot(cv, 'CC_CV_CHARGE');
+    const over = { ...snap, packVoltage: { ...snap.packVoltage, value: 14.8 } };
+    const first = runRules(over, hw, { nowMs: cv.atMs, memory: EMPTY_RULE_MEMORY });
+    const held = runRules(over, hw, { nowMs: cv.atMs + 6000, memory: first.memory });
+    const pack = held.results.find((r) => r.id === 'PACK_OVER_VOLTAGE')!;
+    expect(pack).toMatchObject({ state: 'CRITICAL', packState: 'CHARGE', limitKey: 'pack_over_voltage_charging_v' });
+    expect(pack.explanation).toBe('The charger has gone above its 14.6 V setting.');
   });
 
   it('discharge stops at the cut-off instead of going below it', () => {
@@ -151,9 +177,11 @@ describe('demo scenarios change what they should, consistently', () => {
     };
   };
 
-  it('Normal: every rule passes', () => {
+  it('Normal: no rule raises; only the rules that need history or health inputs wait', () => {
     const { rulesN } = settle('NORMAL');
-    expect(rulesN.every((r) => r.state === 'PASS')).toBe(true);
+    expect(rulesN.filter((r) => r.state !== 'PASS').map((r) => `${r.id}:${r.state}`)).toEqual([
+      'TEMP_RISE:NOT_EVALUATED', 'SOH_LEVEL:NOT_EVALUATED', 'IR_RISE:NOT_EVALUATED', 'VIBRATION:NOT_EVALUATED',
+    ]);
   });
 
   it('Cell overheating: T1 rises to about 48 °C; mean, history and rule follow', () => {
@@ -197,9 +225,12 @@ describe('demo scenarios change what they should, consistently', () => {
     expect(Math.abs((faulted.bms!.cellVoltages[2]) - faulted.groupVoltages[2])).toBeLessThan(0.005);
     expect(snapF.imbalanceMv.value!).toBeGreaterThan(hw.thresholds.cellImbalanceMv.warning);
     expect(snapF.imbalanceMv.value!).toBeLessThan(hw.thresholds.cellImbalanceMv.critical);
+    // under load the with-current limits apply: 60-100 mV is a watch note (info); at rest it warns
     const rule = rulesF.find((r) => r.id === 'CELL_IMBALANCE')!;
-    expect(rule.state).toBe('WARNING');
+    expect(rule).toMatchObject({ state: 'INFO', packState: 'DISCHARGE', limitKey: 'cell_imbalance_load_mv' });
     expect(rule.target).toEqual({ kind: 'GROUP', id: 'S3' });
+    const atRest = evaluateRules({ ...snapF, packCurrent: { ...snapF.packCurrent, value: 0.1 } }, hw, { nowMs: faulted.atMs });
+    expect(atRest.find((r) => r.id === 'CELL_IMBALANCE')!.state).toBe('WARNING');
     const groups = snapF.groupVoltages.map((g) => g.value as number);
     const mean = groups.reduce((a, b) => a + b, 0) / groups.length;
     expect((groups[2] - mean) * 1000).toBeLessThan(-45);
@@ -209,7 +240,7 @@ describe('demo scenarios change what they should, consistently', () => {
     expect(DEMO_SCENARIO_ORDER).not.toContain('HEATSINK_HOT');
     const { faulted, normal, rulesF } = settle('HEATSINK_HOT');
     expect(Math.abs((faulted.temps[2] as number) - (normal.temps[2] as number))).toBeLessThan(0.5); // nothing to heat
-    expect(rulesF.every((r) => r.state === 'PASS')).toBe(true);
+    expect(rulesF.some((r) => r.state === 'WARNING' || r.state === 'CRITICAL')).toBe(false);
   });
 
   it('design config, Heatsink hot: T3 rises to about 75 °C and uses its own limits', () => {
@@ -217,7 +248,7 @@ describe('demo scenarios change what they should, consistently', () => {
     expect(faulted.temps[2]).toBeGreaterThan(73);
     expect(faulted.temps[2]).toBeLessThan(77);
     expect(ruleState(rulesF, 'TEMP_T3')).toBe('WARNING');
-    expect(ruleState(rulesF, 'TEMP_T1')).toBe('PASS');
+    expect(ruleState(rulesF, 'TEMP_PACK')).toBe('PASS'); // the cell probes keep the pack limits
   });
 
   it('BMS link lost as built: every value read from the DALY goes, vibration keeps flowing', () => {

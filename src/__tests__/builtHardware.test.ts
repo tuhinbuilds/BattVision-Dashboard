@@ -54,11 +54,15 @@ describe('a real packet from firmware bv-can-imu-1.2', () => {
     expect(s.loadOn).toMatchObject({ value: null, provenance: 'UNAVAILABLE', source: 'No load switching in this build' });
   });
 
-  it('passes every rule: a null gyroscope and the missing sensors are not faults', () => {
+  it('passes every rule it can judge: a null gyroscope and the missing sensors are not faults', () => {
     const s = snap();
     const rules = evaluateRules(s, hw, { nowMs: T0 });
-    expect(rules.map((r) => [r.id, r.state]).filter(([, state]) => state !== 'PASS')).toEqual([]);
-    expect(rules.find((r) => r.id === 'TEMP_PACK')).toMatchObject({ name: 'Pack temperature (hottest BMS probe)', observed: 26, target: { kind: 'PROBE', id: 'T4' } });
+    // one packet: the rate of rise, the vibration baseline and the health inputs need history
+    expect(rules.map((r) => [r.id, r.state]).filter(([, state]) => state !== 'PASS')).toEqual([
+      ['TEMP_RISE', 'NOT_EVALUATED'], ['SOH_LEVEL', 'NOT_EVALUATED'], ['IR_RISE', 'NOT_EVALUATED'], ['VIBRATION', 'NOT_EVALUATED'],
+    ]);
+    expect(rules.find((r) => r.id === 'TEMP_PACK')).toMatchObject({ name: 'Pack temperature (BMS probes)', observed: 26, target: { kind: 'PROBE', id: 'T4' }, packState: 'REST' });
+    expect(rules.find((r) => r.id === 'CELL_OVER_VOLTAGE')!.bmsTripLabel).toBe('3.65\u00a0V');
     expect(rules.find((r) => r.id === 'CHARGE_OVER_CURRENT')!.observed).toBeCloseTo(0.2, 6);
   });
 

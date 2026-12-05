@@ -83,7 +83,9 @@ let resolveHistory: (() => void) | null = null;
 
 const timeSyncCalls: number[] = [];
 
-function start(opts: { health?: BackendHealthSnapshot | null; deferHistory?: boolean } = {}): TelemetryController {
+type CapacityStart = (notes?: string, manual?: boolean) => Promise<{ ok: boolean; data: unknown; error: string | null }>;
+
+function start(opts: { health?: BackendHealthSnapshot | null; deferHistory?: boolean; capacityStart?: CapacityStart } = {}): TelemetryController {
   controller = startTelemetryController({
     timeSync: async (ms) => {
       timeSyncCalls.push(ms);
@@ -91,7 +93,7 @@ function start(opts: { health?: BackendHealthSnapshot | null; deferHistory?: boo
     },
     capacityApi: {
       list: async () => ({ ok: true, data: { tests: [], running: null }, error: null }),
-      start: async () => ({ ok: false, data: null, error: 'not in this test' }),
+      start: opts.capacityStart ?? (async () => ({ ok: false, data: null, error: 'not in this test' })),
       stop: async () => ({ ok: false, data: null, error: 'not in this test' }),
       get: async () => ({ ok: false, data: null, error: 'not in this test' }),
     },
@@ -154,7 +156,8 @@ describe('DEMO mode', () => {
     expect(st.snapshot.packVoltage.source).toContain('Simulator');
     expect(st.snapshot.stale).toBe(false);
     expect(st.history.every((p) => p.provenance === 'SIMULATED')).toBe(true);
-    expect(st.rules.every((r) => r.state === 'PASS')).toBe(true);
+    // nothing raises; the rules that need minutes of history or the Pi's health inputs wait
+    expect(st.rules.filter((r) => r.state !== 'PASS').map((r) => r.id)).toEqual(['TEMP_RISE', 'SOH_LEVEL', 'IR_RISE', 'VIBRATION']);
     expect(FakeSocket.instances).toHaveLength(0);
   });
 
@@ -185,7 +188,7 @@ describe('DEMO mode', () => {
     expect(st.snapshot.stale).toBe(false);
   });
 
-  it('BMS link lost: the DALY values go missing (as built that is every pack value) and the BMS link rule fires after 5 s', async () => {
+  it('BMS link lost: the DALY values go missing (as built that is every pack value) and the BMS data rule fires after 10 s', async () => {
     start();
     await vi.advanceTimersByTimeAsync(2000);
     useMetaStore.getState().setScenario('BMS_LINK_LOST');
@@ -194,8 +197,8 @@ describe('DEMO mode', () => {
     expect(st.snapshot.bms.cellVoltages.every((c) => c.value === null)).toBe(true);
     expect(st.snapshot.packVoltage.value).toBeNull(); // read from the DALY in this build
     expect(st.snapshot.vibrationRmsG.value).not.toBeNull(); // the MPU6050 keeps reporting
-    expect(st.rules.find((r) => r.id === 'BMS_LINK')?.state).toBe('PASS'); // not yet 5 s
-    await vi.advanceTimersByTimeAsync(5000);
+    expect(st.rules.find((r) => r.id === 'BMS_LINK')?.state).toBe('PASS'); // not yet 10 s
+    await vi.advanceTimersByTimeAsync(9000);
     st = useTelemetryStore.getState();
     expect(st.rules.find((r) => r.id === 'BMS_LINK')?.state).toBe('WARNING');
     expect(st.snapshot.links.bms).toBe('DOWN');
@@ -412,6 +415,23 @@ describe('backend link, time sync and capacity tests', () => {
     expect(useCapacityStore.getState().current).toMatchObject({ testId: 'CAP-9', status: 'RUNNING', provenance: 'MEASURED' });
     FakeSocket.latest().send('capacity_test', { test_id: 'CAP-9', status: 'ABORTED', started_at: new Date().toISOString(), stop_reason: 'Link lost', data_source: 'SERIAL_HARDWARE' });
     expect(useCapacityStore.getState().history[0]).toMatchObject({ testId: 'CAP-9', status: 'ABORTED' });
+  });
+
+  it('starts a MANUAL test on the real pack when the build has no load switching (no LOAD ON)', async () => {
+    useMetaStore.setState({ mode: 'HARDWARE' });
+    const calls: [string | undefined, boolean | undefined][] = [];
+    start({
+      health: healthUp,
+      capacityStart: async (notes, manual) => {
+        calls.push([notes, manual]);
+        return { ok: true, data: { test_id: 'CAP-M', status: 'RUNNING', started_at: new Date().toISOString(), kind: 'MANUAL', load_commanded: false, data_source: 'SERIAL_HARDWARE' }, error: null };
+      },
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(BUNDLED_HARDWARE.loadBank.fitted).toBe(false);
+    await useCapacityStore.getState().start();
+    expect(calls).toEqual([['', true]]);
+    expect(useCapacityStore.getState().current).toMatchObject({ testId: 'CAP-M', status: 'RUNNING', loadCommanded: false });
   });
 
   it('runs a DEMO capacity test on the simulator: load on, then aborted when the Pi link is lost', async () => {
