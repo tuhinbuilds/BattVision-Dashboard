@@ -23,6 +23,10 @@ const rule = (id: string, state: RuleResult['state'], observed = 50): RuleResult
   thresholdLabel: 'warning > 45 °C',
   provenance: 'SIMULATED',
   explanation: '',
+  bmsTripLabel: '',
+  limitKey: null,
+  packState: null,
+  pendingLabel: '',
 });
 
 const record = (testId: string, status: CapacityTestRecord['status']): CapacityTestRecord =>
@@ -140,7 +144,7 @@ describe('telemetry store: where the rules come from', () => {
     expect(useTelemetryStore.getState().rules[0].state).toBe('WARNING');
     useTelemetryStore.getState().setBackendRules(null);
     expect(useTelemetryStore.getState().rules.every((r) => r.state === 'NOT_EVALUATED')).toBe(true);
-    expect(useTelemetryStore.getState().rules).toHaveLength(9); // 5 electrical, 1 pack temperature, 3 link / sensor
+    expect(useTelemetryStore.getState().rules).toHaveLength(20); // the full rule set, every one NOT_EVALUATED
 
     // ESP32 unplugged: no frames, values unavailable, but the backend still reports the lost link
     useTelemetryStore.getState().setUnavailable('HARDWARE', 'No telemetry frame for more than 10 s (Pi link lost).', { backend: 'UP', stream: 'DOWN', bms: 'DOWN' }, T0 + 12_000);

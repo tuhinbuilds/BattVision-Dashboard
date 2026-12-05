@@ -44,8 +44,11 @@ describe('current words', () => {
     expect(currentWords(m(-5.0), { ...opts, packVoltage: 13.9 })).toBe('Charging · CC 5.00\u00a0A');
     expect(currentWords(m(-1.2), { ...opts, packVoltage: 14.6 })).toBe('Charging · CV taper 1.20\u00a0A');
     expect(currentWords(m(-1.2), { ...opts, simPhase: 'CHARGE_CC' })).toBe('Charging · CC 1.20\u00a0A');
-    expect(currentWords(m(0), opts)).toBe('Idle');
-    expect(currentWords(m(-0.2), opts)).toBe('Idle'); // the real packet's -0.20 A is within the dead band
+    expect(currentWords(m(0), opts)).toBe('~0 A idle');
+    expect(currentWords(m(-0.2), opts)).toBe('~0 A idle'); // the real packet's -0.20 A is within the dead band
+    expect(currentWords(m(0.29), opts)).toBe('~0 A idle'); // usage_tracking.current_dead_band_a = 0.3 A
+    expect(currentWords(m(0.3), opts)).toMatch(/^Discharging · 0\.30\sA$/);
+    expect(currentWords(m(-0.3), opts)).toMatch(/^Charging/);
     expect(currentWords(m(null), opts)).toBe('No current reading');
     // no current reading: the BMS's own state says which way
     expect(currentWords(m(null), { ...opts, bmsState: 'DISCHARGE' })).toBe('Discharging (BMS state)');

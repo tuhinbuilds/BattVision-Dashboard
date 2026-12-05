@@ -50,7 +50,7 @@ describe('signal path', () => {
         mode: 'HARDWARE',
         socketStatus: 'OPEN',
         backendHealth: { reachable: true, databaseConnected: true } as SignalInput['backendHealth'],
-        backendLink: { esp32Link: 'DISCONNECTED', transport: 'SERIAL', lastFrameAgeS: 30, framesPerS: 0, badFrames: 2, piLinkLost: true, receivedAt: T0 },
+        backendLink: { esp32Link: 'DISCONNECTED', transport: 'SERIAL', lastFrameAgeS: 30, framesPerS: 0, badFrames: 2, piLinkLost: true, serialPort: '/dev/ttyACM0', portOpen: true, receivedAt: T0 },
       })
     );
     expect(p.nodes.esp32.state).toBe('down');

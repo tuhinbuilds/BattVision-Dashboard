@@ -34,7 +34,8 @@ describe('pack view model', () => {
 
   it('as built: an overheating BMS probe alerts on the probe, never on a group', () => {
     const { view } = settled('CELL_OVERHEAT');
-    expect(view.probes.find((p) => p.id === 'T1')!.alert).toBe('warning');
+    // 48 °C warns on the pack limit; 20 °C above the other probes is also a critical spread
+    expect(view.probes.find((p) => p.id === 'T1')!.alert).toBe('critical');
     expect(view.groups.every((g) => g.alert === 'none' && g.alertNames.length === 0)).toBe(true);
   });
 
@@ -45,7 +46,7 @@ describe('pack view model', () => {
     expect(view.heatsink?.id).toBe('T3');
     expect(view.ambient?.id).toBe('T4');
     expect(view.flow).toBe('discharge');
-    expect(view.magnitude).toBeGreaterThan(0.5);
+    expect(view.magnitude).toBeGreaterThan(0.3); // about 5.5 A against the 15 A discharge warning
     expect(view.live).toBe(true);
     expect(view.groups.every((g) => g.alert === 'none')).toBe(true);
   });
@@ -59,19 +60,23 @@ describe('pack view model', () => {
   it('design config: cell overheating pulses T1 and the groups next to it, not the others', () => {
     const { view } = designed('CELL_OVERHEAT');
     const t1 = view.probes.find((p) => p.id === 'T1')!;
-    expect(t1.alert).toBe('warning');
+    expect(t1.alert).toBe('critical'); // pack limit warning + probe spread critical
     expect(t1.heat!).toBeGreaterThan(1);
     expect(view.groups[0].alertNames.length).toBeGreaterThan(0);
     expect(view.groups[2].alertNames).toEqual([]);
   });
 
-  it('cell imbalance pulses S3 and reports its deviation in mV', () => {
+  it('cell imbalance under load: S3 reports its deviation in mV; at rest it pulses', () => {
     const built = settled('CELL_IMBALANCE').view;
-    expect(built.groups[2].alert).toBe('warning');
+    // under load 70 mV is a watch note (info), not an alert: the group is not pulsed
+    expect(built.groups[2].alert).toBe('none');
     expect(built.groups[2].deviationMv!).toBeLessThan(-40);
     expect(groupTooltip(built.groups[2])).not.toMatch(/interpolated/); // no probe is mapped to S3
     const { view } = designed('CELL_IMBALANCE');
     expect(groupTooltip(view.groups[2])).toMatch(/S3 · 3\.\d{3} V · -\d+ mV vs mean · .*interpolated from T2/);
+    const r = runSim({ profile: 'REST', scenario: 'CELL_IMBALANCE', steps: 60 });
+    const s = simSnapshot(r.last, 'REST', 'CELL_IMBALANCE', r.last.atMs);
+    expect(buildPackView(s, hw, evaluateRules(s, hw, { nowMs: r.last.atMs })).groups[2].alert).toBe('warning');
   });
 
   it('design config: heatsink hot pulses the heatsink, never a cell', () => {
