@@ -162,3 +162,25 @@
   .o-rulesx__obs { grid-column: 1 / -1; }
   .o-rulesx__state { grid-column: 2; grid-row: 1; text-align: right; }
 }
+
+/* ---- BMS trip line, info notes, rule table extras ---- */
+.o-acard__trip { font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
+.o-notes { list-style: none; display: grid; gap: 6px; margin: 0 0 var(--s-3); padding: 0; }
+.o-notes li {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--s-3); padding: 8px var(--s-4);
+  border: 1px solid var(--line); border-left: 3px solid var(--ion); border-radius: var(--r-3); background: var(--ink-1);
+}
+.o-notes b { font-size: var(--text-13); font-weight: 600; color: var(--fg-0); }
+.o-notes span { font-size: var(--text-13); color: var(--fg-1); min-width: 0; }
+.o-rulesx__trip { font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
+.o-rulesx__state small { display: block; color: var(--fg-2); font-size: var(--text-12); }
+.o-rulesx__row[data-state="INFO"] .o-rulesx__state { color: var(--ion); }
+.o-rulesx__foot { margin-top: var(--s-3); font-size: var(--text-12); color: var(--fg-2); line-height: 1.5; }
+.o-rulesx__row { grid-template-columns: minmax(0, 1.2fr) 80px minmax(0, 1.4fr) minmax(0, 1.6fr) 80px 110px; }
+@media (max-width: 1100px) {
+  .o-rulesx__row { grid-template-columns: minmax(0, 1.3fr) 70px minmax(0, 1.4fr) 76px 100px; }
+}
+@media (max-width: 720px) {
+  .o-rulesx__row { grid-template-columns: minmax(0, 1fr) auto; }
+  .o-rulesx__trip { display: none; }
+}
