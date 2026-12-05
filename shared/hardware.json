@@ -1,5 +1,5 @@
 {
-  "config_version": "5.0.0",
+  "config_version": "5.3.0",
   "prd_version": "4.0",
   "build": {
     "name": "As built: DALY over CAN + MPU6050",
@@ -219,15 +219,58 @@
     "connectors": "XT60 load and charge ports",
     "authority": "DALY BMS is the only protection authority; the dashboard only monitors."
   },
-  "soc_method": "Coulomb counting on the pack current, started from the DALY SoC; reset to 100% at 14.6 V with taper current. In this build the pack current is the DALY's own reading (0.1 A steps, sign unverified); the DALY's own SoC is shown beside it. No OCV correction.",
+  "soc_method": "Coulomb counting on the pack current, started from the DALY SoC; reset to 100% at 14.6 V with taper current. In this build the pack current is the DALY's own reading (0.1 A steps, sign unverified); the DALY's own SoC is shown beside it. Currents inside current_dead_band_a count as 0. No OCV correction.",
+  "usage_tracking": {
+    "current_dead_band_a": 0.3,
+    "current_dead_band_note": "|I| below this counts as 0 A for equivalent full cycles, charge / discharge sessions and the coulomb-counting SoC (the DALY reads about -0.2 A at rest). The dashboard shows it as ~0 A idle.",
+    "efc_note": "Equivalent full cycles = discharge Ah only (charging does not add) / pack nominal capacity, integrated by the Pi from stored hardware telemetry and kept in the database.",
+    "observation_min_load_step_a": 1.0,
+    "observation_note": "Each time the equivalent full cycles pass the next whole number, one cycle observation is stored: internal resistance = median of the load steps in that window (pack voltage = sum of the 4 group voltages, |dI| >= observation_min_load_step_a), mean and max of the BMS probes while current flows, average depth of discharge.",
+    "label_full_pack_v": 14.4,
+    "label_end_cell_v": 3.0,
+    "label_note": "Automatic capacity label: a full charge (pack >= label_full_pack_v with |I| below charger.taper_stop_current_a) followed, without charging, by a discharge that brings the lowest group to label_end_cell_v or below under load. Capacity = Ah from full to that point. Never taken from the BMS SoC.",
+    "manual_test_end_cell_v": 2.9,
+    "manual_test_note": "Manual capacity test: no LOAD ON command; the operator connects a resistor load. It ends at the lowest group <= manual_test_end_cell_v or when the BMS switches discharge off."
+  },
+  "bms_protection": {
+    "source": "As configured in the DALY app, verify",
+    "verified": false,
+    "note": "The DALY's own protection settings, typed in from the DALY app. The dashboard only shows them next to its alerts; read them back from the BMS and set verified to true.",
+    "cell_over_voltage_v": 3.65,
+    "cell_under_voltage_v": 2.5,
+    "pack_over_voltage_v": 14.6,
+    "pack_under_voltage_v": 10.0,
+    "charge_over_current_a": 10.0,
+    "discharge_over_current_a": 20.0,
+    "charge_under_temperature_c": 0.0,
+    "charge_over_temperature_c": 50.0,
+    "discharge_over_temperature_c": 60.0,
+    "cell_imbalance_mv": 300
+  },
   "thresholds": {
-    "cell_over_voltage_v": { "warning": 3.65, "critical": 3.70, "direction": "above", "unit": "V", "note": "Charger CV ends at 3.65 V per cell, so the warning is strictly above 3.65 V. Both must sit below the DALY trip setting." },
-    "cell_under_voltage_v": { "warning": 2.80, "critical": 2.60, "direction": "below", "unit": "V", "note": "Check against the DALY under-voltage trip." },
-    "cell_imbalance_mv": { "warning": 50, "critical": 100, "direction": "above", "unit": "mV", "note": "Max - min of the 4 series-group voltages (the DALY cell voltages in this build)." },
-    "discharge_over_current_a": { "warning": 8.0, "critical": 10.0, "direction": "above", "unit": "A", "note": "The load bank (not switched in this build) would draw about 5.1 A." },
-    "charge_over_current_a": { "warning": 6.0, "critical": 7.0, "direction": "above", "unit": "A", "note": "Charger is 5 A." },
-    "cell_over_temperature_c": { "warning": 45.0, "critical": 55.0, "direction": "above", "unit": "C", "note": "Applies to every fitted probe: the DALY NTC probes T1-T4 (location not mapped)." },
-    "heatsink_over_temperature_c": { "warning": 70.0, "critical": 85.0, "direction": "above", "unit": "C", "note": "Not used in this build: no probe sits on the load heatsink. Kept for a heatsink probe fitted later; confirm with the RX24 datasheet." }
+    "cell_over_voltage_v": { "warning": 3.6, "critical": 3.62, "ops": {"warning": ">=", "critical": ">="}, "unit": "V", "clear_margin": 0.05, "bms_trip": "cell_over_voltage_v", "debounce": "default", "note": "Highest of the 4 group voltages at rest or discharging." },
+    "cell_over_voltage_charging_v": { "info": 3.6, "warning": 3.67, "critical": 3.7, "ops": {"info": ">=", "warning": ">=", "critical": ">="}, "unit": "V", "clear_margin": 0.05, "bms_trip": "cell_over_voltage_v", "debounce": "default", "note": "While charging and for alerts.post_charge_settle_s after: 3.60-3.67 V is the top of charge (info); reaching the DALY's 3.65 V trip is the normal end of charge, not a fault. 3.67 V held for the debounce = the BMS is slow to cut off; 3.70 V = the BMS did not cut off. These sit above the trip on purpose." },
+    "cell_under_voltage_v": { "warning": 3.0, "critical": 2.8, "ops": {"warning": "<=", "critical": "<="}, "unit": "V", "clear_margin": 0.05, "bms_trip": "cell_under_voltage_v", "debounce": "default", "note": "Lowest of the 4 group voltages." },
+    "pack_over_voltage_v": { "warning": 14.4, "critical": 14.5, "ops": {"warning": ">=", "critical": ">="}, "unit": "V", "clear_margin": 0.2, "bms_trip": "pack_over_voltage_v", "debounce": "default", "note": "Pack voltage at rest or discharging." },
+    "pack_over_voltage_charging_v": { "info": 14.4, "warning": 14.7, "critical": 14.8, "ops": {"info": ">=", "warning": ">=", "critical": ">="}, "unit": "V", "clear_margin": 0.2, "bms_trip": "pack_over_voltage_v", "debounce": "default", "note": "Pack voltage while charging and for alerts.post_charge_settle_s after. The charger's CV is 14.6 V: reaching it is the normal end of charge (info from 14.4 V). 14.7 V = above the charger setting; 14.8 V critical = the charger has gone above its 14.6 V setting." },
+    "pack_under_voltage_v": { "warning": 12.0, "critical": 11.2, "ops": {"warning": "<=", "critical": "<="}, "unit": "V", "clear_margin": 0.2, "bms_trip": "pack_under_voltage_v", "debounce": "default", "note": "Pack voltage." },
+    "cell_imbalance_mv": { "info": 20, "warning": 50, "critical": 100, "ops": {"info": ">=", "warning": ">=", "critical": ">"}, "unit": "mV", "clear_margin": 10, "bms_trip": "cell_imbalance_mv", "debounce": "default", "note": "Max - min of the 4 group voltages at rest (|I| below alerts.rest_current_a)." },
+    "cell_imbalance_load_mv": { "info": 60, "warning": 100, "critical": 150, "ops": {"info": ">=", "warning": ">=", "critical": ">"}, "unit": "mV", "clear_margin": 10, "bms_trip": "cell_imbalance_mv", "debounce": "default", "note": "Max - min of the 4 group voltages with current flowing (sag spreads the groups)." },
+    "charge_over_current_a": { "warning": 5.0, "critical": 8.0, "ops": {"warning": ">", "critical": ">="}, "unit": "A", "clear_margin": 0.5, "bms_trip": "charge_over_current_a", "debounce": "current", "note": "Charge current (negative pack current). The charger gives 5 A." },
+    "discharge_over_current_a": { "warning": 15.0, "critical": 18.0, "ops": {"warning": ">", "critical": ">="}, "unit": "A", "clear_margin": 0.5, "bms_trip": "discharge_over_current_a", "debounce": "current", "note": "Discharge current (positive pack current). The fuse is 15 A." },
+    "cell_over_temperature_c": { "warning": 45.0, "critical": 55.0, "ops": {"warning": ">", "critical": ">="}, "unit": "C", "clear_margin": 3.0, "bms_trip": "discharge_over_temperature_c", "debounce": "temperature", "note": "Hottest BMS probe at rest or discharging." },
+    "charge_over_temperature_c": { "warning": 40.0, "critical": 45.0, "ops": {"warning": ">", "critical": ">="}, "unit": "C", "clear_margin": 3.0, "bms_trip": "charge_over_temperature_c", "debounce": "temperature", "note": "Hottest BMS probe while charging." },
+    "charge_under_temperature_c": { "warning": 5.0, "critical": 0.0, "ops": {"warning": "<", "critical": "<"}, "unit": "C", "clear_margin": 3.0, "bms_trip": "charge_under_temperature_c", "debounce": "temperature", "note": "Coldest BMS probe while charging (LiFePO4 must not be charged below 0 degC)." },
+    "temperature_spread_c": { "warning": 5.0, "critical": 10.0, "ops": {"warning": ">", "critical": ">"}, "unit": "C", "clear_margin": 3.0, "bms_trip": null, "debounce": "temperature", "note": "Hottest minus coldest BMS probe." },
+    "temperature_rise_c_per_min": { "warning": 1.0, "ops": {"warning": ">"}, "unit": "C/min", "clear_margin": 0.0, "bms_trip": null, "debounce": "temperature", "note": "Rise of the hottest BMS probe over alerts.temperature_rise_window_s. No hysteresis was specified for it." },
+    "soc_low_pct": { "warning": 20.0, "critical": 10.0, "ops": {"warning": "<", "critical": "<"}, "unit": "%", "clear_margin": 2.0, "bms_trip": null, "debounce": "default", "note": "The DALY's own SOC." },
+    "soc_full_pct": { "info": 100.0, "ops": {"info": ">="}, "unit": "%", "clear_margin": 2.0, "bms_trip": null, "debounce": "default", "note": "The DALY's own SOC at 100 %: charge complete." },
+    "soh_pct": { "info": 90.0, "warning": 85.0, "critical": 80.0, "ops": {"info": "<", "warning": "<", "critical": "<"}, "unit": "%", "clear_margin": 0.0, "bms_trip": null, "debounce": "default", "note": "Only a MEASURED SoH (capacity label) or a model estimate with medium or better confidence. No hysteresis was specified for it." },
+    "ir_rise_pct": { "info": 15.0, "warning": 25.0, "critical": 50.0, "ops": {"info": ">=", "warning": ">=", "critical": ">="}, "unit": "%", "clear_margin": 0.0, "bms_trip": null, "debounce": "default", "note": "Internal resistance against new: (ir_rel - 1) x 100, ir_rel as in ml/battvision_ml/features.py. No hysteresis was specified for it." },
+    "vibration_ratio": { "warning": 2.0, "ops": {"warning": ">"}, "unit": "x", "clear_margin": 0.0, "bms_trip": null, "debounce": "vibration", "note": "VIB_RMS_G divided by the learned resting baseline. No hysteresis was specified for it." },
+    "esp32_frame_age_s": { "warning": 10.0, "critical": 60.0, "ops": {"warning": ">", "critical": ">"}, "unit": "s", "clear_margin": 0.0, "bms_trip": null, "debounce": "links", "note": "Time since the last frame from the ESP32." },
+    "bms_frame_age_s": { "warning": 10.0, "critical": 60.0, "ops": {"warning": ">", "critical": ">"}, "unit": "s", "clear_margin": 0.0, "bms_trip": null, "debounce": "links", "note": "Time since the last valid DALY frame." },
+    "heatsink_over_temperature_c": { "warning": 70.0, "critical": 85.0, "ops": {"warning": ">", "critical": ">"}, "unit": "C", "clear_margin": 3.0, "bms_trip": null, "debounce": "temperature", "note": "Not used in this build: no probe sits on the load heatsink. Kept for a heatsink probe fitted later; confirm with the RX24 datasheet." }
   },
   "timeouts": {
     "stream_stale_seconds": 3,
@@ -236,9 +279,25 @@
     "sensor_stuck_seconds": 60
   },
   "alerts": {
-    "hysteresis_relative": 0.01,
-    "hysteresis_temperature_c": 0.5,
-    "note": "A firing rule clears (or steps down) only once its value is back past the limit by this margin: 1 % of the limit, or 0.5 degC for temperatures. A value hovering at a limit fires once, it does not flap."
+    "debounce_s": {
+      "default": 5,
+      "current": 10,
+      "temperature": 10,
+      "vibration": 10,
+      "links": 0
+    },
+    "state_dead_band_a": 0.3,
+    "rest_current_a": 0.5,
+    "temperature_rise_window_s": 120,
+    "small_current_band_a": [0.3, 0.5],
+    "small_current_hold_s": 600,
+    "vibration_baseline_window_h": 24,
+    "vibration_baseline_min_h": 1,
+    "soh_min_confidence": ["normal", "medium"],
+    "post_charge_settle_s": 1800,
+    "charge_end_flags": ["CELL_OV_L1", "CELL_OV_L2"],
+    "charge_end_max_cell_v": 3.67,
+    "note": "A condition must hold for its debounce time before it raises (or raises a level); it drops at once. Hysteresis: a raised level clears only once the value is back past that level's limit by the threshold's clear_margin. State: charging when the pack current is below -state_dead_band_a, discharging above +state_dead_band_a, otherwise the DALY's own state (bms.state) or rest. Monitoring only: the DALY BMS is the only protection authority. Charge-aware: for post_charge_settle_s after the state leaves CHARGE the charging cell / pack over-voltage limits stay in force and the at-rest imbalance rule is skipped (cells relax from about 3.6 V to 3.4 V and spread out at the top of charge); it is skipped while charging below rest_current_a too. A DALY protection report made only of charge_end_flags (its cell over-voltage bits, names from the firmware table, unverified) while the highest cell is at or below charge_end_max_cell_v is the BMS ending a charge: INFO, not critical."
   },
   "validation_bounds": {
     "pack_voltage_v": [0.0, 20.0],
