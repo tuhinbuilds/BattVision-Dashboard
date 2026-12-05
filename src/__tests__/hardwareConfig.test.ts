@@ -31,15 +31,60 @@ describe('hardware config (single source of truth)', () => {
     expect(BUNDLED_HARDWARE_RAW).toEqual(onDisk);
   });
 
-  it('carries the corrected thresholds', () => {
+  it('carries the alert thresholds: levels, comparisons, clear margins and the BMS setting they sit under', () => {
     const t = BUNDLED_HARDWARE.thresholds;
-    expect(t.cellOverVoltageV).toMatchObject({ warning: 3.65, critical: 3.7, direction: 'above' });
-    expect(t.cellUnderVoltageV).toMatchObject({ warning: 2.8, critical: 2.6, direction: 'below' });
-    expect(t.cellImbalanceMv).toMatchObject({ warning: 50, critical: 100 });
-    expect(t.dischargeOverCurrentA).toMatchObject({ warning: 8, critical: 10 });
-    expect(t.chargeOverCurrentA).toMatchObject({ warning: 6, critical: 7 });
-    expect(t.cellOverTemperatureC).toMatchObject({ warning: 45, critical: 55 });
+    expect(t.cellOverVoltageV).toMatchObject({ warning: 3.6, critical: 3.62, ops: { WARNING: '>=', CRITICAL: '>=' }, direction: 'above', clearMargin: 0.05, bmsTrip: 'cell_over_voltage_v' });
+    expect(t.cellOverVoltageChargingV).toMatchObject({ info: 3.6, warning: 3.67, critical: 3.7, bmsTrip: 'cell_over_voltage_v' });
+    expect(t.cellUnderVoltageV).toMatchObject({ warning: 3.0, critical: 2.8, ops: { WARNING: '<=', CRITICAL: '<=' }, direction: 'below' });
+    expect(t.packOverVoltageV).toMatchObject({ warning: 14.4, critical: 14.5, clearMargin: 0.2 });
+    expect(t.packOverVoltageChargingV).toMatchObject({ info: 14.4, warning: 14.7, critical: 14.8, bmsTrip: 'pack_over_voltage_v' });
+    expect(t.packUnderVoltageV).toMatchObject({ warning: 12.0, critical: 11.2 });
+    expect(t.cellImbalanceMv).toMatchObject({ info: 20, warning: 50, critical: 100, ops: { CRITICAL: '>' }, clearMargin: 10 });
+    expect(t.cellImbalanceLoadMv).toMatchObject({ info: 60, warning: 100, critical: 150 });
+    expect(t.dischargeOverCurrentA).toMatchObject({ warning: 15, critical: 18, ops: { WARNING: '>', CRITICAL: '>=' }, debounce: 'current' });
+    expect(t.chargeOverCurrentA).toMatchObject({ warning: 5, critical: 8, clearMargin: 0.5 });
+    expect(t.cellOverTemperatureC).toMatchObject({ warning: 45, critical: 55, clearMargin: 3, debounce: 'temperature' });
+    expect(t.chargeOverTemperatureC).toMatchObject({ warning: 40, critical: 45 });
+    expect(t.chargeUnderTemperatureC).toMatchObject({ warning: 5, critical: 0, direction: 'below' });
+    expect(t.temperatureSpreadC).toMatchObject({ warning: 5, critical: 10 });
+    expect(t.temperatureRiseCPerMin).toMatchObject({ warning: 1, critical: null });
+    expect(t.socLowPct).toMatchObject({ warning: 20, critical: 10, clearMargin: 2 });
+    expect(t.socFullPct).toMatchObject({ info: 100 });
+    expect(t.sohPct).toMatchObject({ info: 90, warning: 85, critical: 80 });
+    expect(t.irRisePct).toMatchObject({ info: 15, warning: 25, critical: 50 });
+    expect(t.esp32FrameAgeS).toMatchObject({ warning: 10, critical: 60 });
+    expect(t.bmsFrameAgeS).toMatchObject({ warning: 10, critical: 60 });
+    expect(t.vibrationRatio).toMatchObject({ warning: 2, debounce: 'vibration' });
     expect(t.heatsinkOverTemperatureC).toMatchObject({ warning: 70, critical: 85 });
+  });
+
+  it('carries the DALY protection settings, marked unverified, and the alert parameters', () => {
+    const b = BUNDLED_HARDWARE.bmsProtection;
+    expect(b.verified).toBe(false);
+    expect(b.source).toMatch(/DALY app, verify/);
+    expect(b.values).toEqual({
+      cell_over_voltage_v: 3.65, cell_under_voltage_v: 2.5, pack_over_voltage_v: 14.6, pack_under_voltage_v: 10.0,
+      charge_over_current_a: 10.0, discharge_over_current_a: 20.0, charge_under_temperature_c: 0.0,
+      charge_over_temperature_c: 50.0, discharge_over_temperature_c: 60.0, cell_imbalance_mv: 300,
+    });
+    const a = BUNDLED_HARDWARE.alerts;
+    expect(a.debounceS).toEqual({ default: 5, current: 10, temperature: 10, vibration: 10, links: 0 });
+    expect(a).toMatchObject({ stateDeadBandA: 0.3, restCurrentA: 0.5, temperatureRiseWindowS: 120, smallCurrentBandA: [0.3, 0.5], smallCurrentHoldS: 600 });
+    expect(a).toMatchObject({ postChargeSettleS: 1800, chargeEndFlags: ['CELL_OV_L1', 'CELL_OV_L2'], chargeEndMaxCellV: 3.67 });
+  });
+
+  it('every warning sits before the BMS trip it warns ahead of, except the charging over-voltage limits', () => {
+    const vals = BUNDLED_HARDWARE.bmsProtection.values;
+    for (const l of Object.values(BUNDLED_HARDWARE.thresholds)) {
+      if (!l.bmsTrip || l.warning === null) continue;
+      const trip = vals[l.bmsTrip];
+      if (l.key.endsWith('_charging_v')) {
+        // reaching the trip is the normal end of charge: warning (BMS slow) and critical (BMS did not cut off) sit above it
+        expect(l.warning > trip && (l.critical ?? 0) > l.warning && (l.info ?? trip) <= trip, `${l.key} vs ${l.bmsTrip}`).toBe(true);
+        continue;
+      }
+      expect(l.direction === 'above' ? l.warning < trip : l.warning > trip, `${l.key} vs ${l.bmsTrip}`).toBe(true);
+    }
   });
 
   it('as built: T1-T4 are the DALY NTC probes, on the cell limits, placed on no group', () => {
@@ -167,8 +212,8 @@ describe('hardware config (single source of truth)', () => {
 
   it('gauge limits come from the same thresholds as the rules', () => {
     const g = gaugeRanges(BUNDLED_HARDWARE);
-    expect(g.cellVoltage.warning).toBe(3.65);
-    expect(g.packVoltage.warning).toBe(14.6);
+    expect(g.cellVoltage).toMatchObject({ warning: 3.6, critical: 3.62, max: 3.65 });
+    expect(g.packVoltage).toMatchObject({ warning: 14.4, critical: 14.5, max: 14.6 });
     expect(g.heatsinkTemperature.warning).toBe(70);
     expect(g.cellTemperature.warning).toBe(45);
   });
