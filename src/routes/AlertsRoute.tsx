@@ -3,7 +3,7 @@
  * Dominant element: the open alerts beside a plan view of the bench that lights their source.
  */
 import { memo, useMemo, useState } from 'react';
-import { adviceFor, CATEGORY_LABEL, categoryOf, limitsFor, type AlertCategory } from '../alerts/catalog';
+import { adviceFor, bmsTripText, CATEGORY_LABEL, categoryOf, limitsFor, type AlertCategory } from '../alerts/catalog';
 import type { AlertInstance } from '../alerts/lifecycle';
 import { MiniPack, sourceKey } from '../alerts/MiniPack';
 import type { HardwareConfig } from '../config/hardware';
@@ -12,7 +12,7 @@ import { useAlertSummary } from '../shell/alerts';
 import { useAlertStore } from '../stores/alertStore';
 import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
-import type { RuleResult } from '../rules/ruleEngine';
+import { infoNotes, type RuleResult } from '../rules/ruleEngine';
 import { useUiStore, type AlertFilter } from '../stores/uiStore';
 import { EmptyState } from '../ui/EmptyState';
 import { Faceplate } from '../ui/Faceplate';
@@ -36,25 +36,30 @@ function when(ms: number, now: number): string {
   return today ? formatTimeShort(ms) : `${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} ${formatTimeShort(ms)}`;
 }
 
-/** The value against its warning and critical limits. */
+/** The value against its warning and critical limits (the ones the rule used last). */
 function ValueBar({ a, hw }: { a: AlertInstance; hw: HardwareConfig }) {
-  const lim = limitsFor(a.ruleId, hw);
+  const lim = limitsFor(a.limitKey, hw);
   if (!lim || !isValidNumber(a.lastValue)) return null;
-  const { pair, unit, decimals } = lim;
-  const gap = Math.abs(pair.critical - pair.warning);
-  const lo = Math.min(pair.warning, pair.critical) - gap * 1.5;
-  const hi = Math.max(pair.warning, pair.critical) + gap * 0.8;
+  const { limit, unit, decimals } = lim;
+  if (limit.warning === null || limit.critical === null) return null;
+  const warning = limit.warning;
+  const critical = limit.critical;
+  const above = limit.direction === 'above';
+  const gap = Math.abs(critical - warning) || Math.abs(warning) * 0.1 || 1;
+  const lo = Math.min(warning, critical) - gap * 1.5;
+  const hi = Math.max(warning, critical) + gap * 0.8;
   const x = (v: number) => `${Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100))}%`;
+  const d = decimals > 2 ? 2 : decimals;
   return (
-    <div className="o-vbar" aria-label={`${fmt(a.lastValue, unit, decimals)}; warning ${fmt(pair.warning, unit, decimals)}, critical ${fmt(pair.critical, unit, decimals)}`}>
+    <div className="o-vbar" aria-label={`${fmt(a.lastValue, unit, decimals)}; warning ${fmt(warning, unit, d)}, critical ${fmt(critical, unit, d)}`}>
       <div className="o-vbar__track">
-        <i className="o-vbar__zone o-vbar__zone--warn" style={pair.direction === 'above' ? { left: x(pair.warning), right: `calc(100% - ${x(pair.critical)})` } : { left: x(pair.critical), right: `calc(100% - ${x(pair.warning)})` }} />
-        <i className="o-vbar__zone o-vbar__zone--crit" style={pair.direction === 'above' ? { left: x(pair.critical), right: 0 } : { left: 0, right: `calc(100% - ${x(pair.critical)})` }} />
+        <i className="o-vbar__zone o-vbar__zone--warn" style={above ? { left: x(warning), right: `calc(100% - ${x(critical)})` } : { left: x(critical), right: `calc(100% - ${x(warning)})` }} />
+        <i className="o-vbar__zone o-vbar__zone--crit" style={above ? { left: x(critical), right: 0 } : { left: 0, right: `calc(100% - ${x(critical)})` }} />
         <b className="o-vbar__dot" style={{ left: x(a.lastValue) }} data-sev={a.severity} />
       </div>
       <div className="o-vbar__scale">
-        <span style={{ left: x(pair.warning) }}>{fmt(pair.warning, '', decimals > 2 ? 2 : decimals)}</span>
-        <span style={{ left: x(pair.critical) }}>{fmt(pair.critical, unit, decimals > 2 ? 2 : decimals)}</span>
+        <span style={{ left: x(warning) }}>{fmt(warning, '', d)}</span>
+        <span style={{ left: x(critical) }}>{fmt(critical, unit, d)}</span>
       </div>
     </div>
   );
@@ -84,6 +89,7 @@ function AlertCard({ a, hw, now, onFocus }: { a: AlertInstance; hw: HardwareConf
         <span>{a.thresholdLabel}</span>
       </div>
       <ValueBar a={a} hw={hw} />
+      {a.bmsTripLabel ? <p className="o-acard__trip">{bmsTripText(a.bmsTripLabel, hw)}</p> : null}
       <p className="o-acard__time">
         Since {when(a.detectedAt, now)} · {ago(now - a.detectedAt)}
         {a.peak === 'CRITICAL' && a.severity === 'WARNING' ? ' · was critical' : ''}
@@ -121,6 +127,7 @@ const TimelineRow = memo(function TimelineRow({ a, hw, now }: { a: AlertInstance
             <div><dt>Worst</dt><dd>{a.peakObserved} (peak level {a.peak.toLowerCase()})</dd></div>
             <div><dt>Last</dt><dd>{a.lastObserved}</dd></div>
             <div><dt>Limits</dt><dd>{a.thresholdLabel}</dd></div>
+            <div><dt>BMS trips at</dt><dd>{a.bmsTripLabel ? bmsTripText(a.bmsTripLabel, hw) : '—'}</dd></div>
             <div><dt>Detected</dt><dd>{new Date(a.detectedAt).toLocaleString()}</dd></div>
             <div><dt>Acknowledged</dt><dd>{a.acknowledgedAt ? new Date(a.acknowledgedAt).toLocaleString() : '—'}</dd></div>
             <div><dt>Cleared</dt><dd>{a.clearedAt ? `${new Date(a.clearedAt).toLocaleString()} · ${a.clearReason ?? ''}` : '—'}</dd></div>
@@ -134,6 +141,15 @@ const TimelineRow = memo(function TimelineRow({ a, hw, now }: { a: AlertInstance
   );
 });
 
+const STATE_TEXT: Record<RuleResult['state'], string> = {
+  PASS: 'pass',
+  INFO: 'info',
+  WARNING: 'warning',
+  CRITICAL: 'critical',
+  NOT_EVALUATED: 'not evaluated',
+};
+const PACK_STATE_TEXT = { CHARGE: 'charging', DISCHARGE: 'discharging', REST: 'at rest' } as const;
+
 /** One rule row; re-renders only when what it shows changes. */
 const RuleRow = memo(
   function RuleRow({ r }: { r: RuleResult }) {
@@ -143,12 +159,35 @@ const RuleRow = memo(
         <span role="cell">{r.target.id}</span>
         <span role="cell" className="o-rulesx__obs"><ProvenanceGlyph provenance={r.provenance} source={r.explanation} />{r.observedLabel}</span>
         <span role="cell" className="o-rulesx__thr">{r.thresholdLabel}</span>
-        <span role="cell" className="o-rulesx__state">{r.state === 'NOT_EVALUATED' ? 'not evaluated' : r.state.toLowerCase()}</span>
+        <span role="cell" className="o-rulesx__trip">{r.bmsTripLabel || '—'}</span>
+        <span role="cell" className="o-rulesx__state">
+          {STATE_TEXT[r.state]}
+          {r.pendingLabel ? <small>{r.pendingLabel}</small> : r.packState ? <small>{PACK_STATE_TEXT[r.packState]}</small> : null}
+        </span>
       </div>
     );
   },
-  (a, b) => a.r.state === b.r.state && a.r.observedLabel === b.r.observedLabel && a.r.provenance === b.r.provenance && a.r.target.id === b.r.target.id && a.r.explanation === b.r.explanation
+  (a, b) =>
+    a.r.state === b.r.state && a.r.observedLabel === b.r.observedLabel && a.r.provenance === b.r.provenance && a.r.target.id === b.r.target.id &&
+    a.r.explanation === b.r.explanation && a.r.thresholdLabel === b.r.thresholdLabel && a.r.pendingLabel === b.r.pendingLabel &&
+    a.r.packState === b.r.packState && a.r.bmsTripLabel === b.r.bmsTripLabel
 );
+
+/** INFO rules: notes, not alerts (no toast, nothing to acknowledge). */
+function InfoNotes({ rules }: { rules: RuleResult[] }) {
+  const notes = infoNotes(rules);
+  if (!notes.length) return null;
+  return (
+    <ul className="o-notes" aria-label="Notes">
+      {notes.map((r) => (
+        <li key={r.id}>
+          <b>{r.name}</b>
+          <span>{r.explanation}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 const SEVERITIES: { id: AlertFilter['severity']; label: string }[] = [
   { id: 'all', label: 'All' },
@@ -177,7 +216,7 @@ function NowSection() {
     [alerts]
   );
   const evaluated = rules.filter((r) => r.state !== 'NOT_EVALUATED').length;
-  const passing = rules.filter((r) => r.state === 'PASS').length;
+  const passing = rules.filter((r) => r.state === 'PASS' || r.state === 'INFO').length;
   const reason = rules.find((r) => r.state === 'NOT_EVALUATED')?.explanation ?? null;
   return (
     <section className="o-now" aria-label="Open alerts" data-critical={summary.critical || undefined}>
@@ -190,6 +229,7 @@ function NowSection() {
         </p>
       </div>
       <div className="o-now__list">
+        <InfoNotes rules={rules} />
         {open.length ? (
           open.map((a) => <AlertCard key={a.id} a={a} hw={hw} now={now} onFocus={setFocus} />)
         ) : (
@@ -243,19 +283,29 @@ function TimelineSection() {
 }
 
 function RulesSection() {
+  const hw = useHardwareConfig();
   const rules = useTelemetryStore((s) => s.rules);
+  const d = hw.alerts.debounceS;
+  const meta =
+    `Read-only · limits from shared/hardware.json · a condition must hold ${d.default ?? 5} s ` +
+    `(current and temperature ${d.current ?? 10} s) before it raises · it clears only past a safer value`;
   return (
-    <Faceplate title="Rules" meta="Read-only · thresholds from shared/hardware.json · a firing rule steps down only 1 % (0.5 °C) past its limit" className="o-rulesx">
+    <Faceplate title="Rules" meta={meta} className="o-rulesx">
       <div className="o-rulesx__table" role="table" aria-label="Alert rules">
         <div className="o-rulesx__row o-rulesx__row--head" role="row">
           <span role="columnheader">Rule</span>
           <span role="columnheader">Looks at</span>
           <span role="columnheader">Now</span>
-          <span role="columnheader">Limits</span>
+          <span role="columnheader" className="o-rulesx__thr">Limits</span>
+          <span role="columnheader" className="o-rulesx__trip">BMS trips at</span>
           <span role="columnheader">State</span>
         </div>
         {rules.map((r) => <RuleRow key={r.id} r={r} />)}
       </div>
+      <p className="o-rulesx__foot">
+        BMS trip values: {hw.bmsProtection.source}{hw.bmsProtection.verified ? '' : ' (not yet verified on this pack)'}. The DALY BMS is the only
+        protection authority; these rules warn before it trips. MOS temperature: not measured in this build, no rule.
+      </p>
     </Faceplate>
   );
 }
@@ -268,7 +318,7 @@ export default function AlertsRoute() {
   const active = useAlertStore((s) => s.alerts.filter((a) => a.state === 'ACTIVE').length);
   const line =
     mode === 'DEMO'
-      ? 'The same rules as the Pi, run here on simulated data. Thresholds and hysteresis from shared/hardware.json.'
+      ? 'The same rules as the Pi, run here on simulated data. Thresholds, debounce and hysteresis from shared/hardware.json.'
       : reachable
       ? 'Results from the Pi’s rule engine, the authority in HARDWARE. Thresholds from shared/hardware.json.'
       : 'Backend not connected: in HARDWARE the Pi evaluates the rules, so none are evaluated now.';
