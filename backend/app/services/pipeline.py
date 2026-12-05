@@ -63,6 +63,7 @@ class TelemetryPipeline:
                 cell_temps=cell_temps,
                 critical_rule_ids=[r.id for r in result.triggered_rules if r.state == "CRITICAL"],
                 source=packet.source.value,
+                dsg_mos=packet.bms.dsg_mos if packet.bms is not None else None,
             )
         )
         return outcome
