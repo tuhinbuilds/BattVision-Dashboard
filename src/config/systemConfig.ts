@@ -102,7 +102,7 @@ export const DEMO_SCENARIOS: Record<DemoScenarioId, DemoScenarioMeta> = {
     label: 'Cell imbalance',
     shortLabel: 'IMBALANCE',
     severityTag: 'WARNING',
-    description: `Series group 3 sits 70\u00a0mV low, above the ${hw.thresholds.cellImbalanceMv.warning}\u00a0mV imbalance warning.`,
+    description: `Series group 3 sits 70\u00a0mV low: a warning at rest (from ${hw.thresholds.cellImbalanceMv.warning}\u00a0mV), a watch note under load (from ${hw.thresholds.cellImbalanceLoadMv.info}\u00a0mV).`,
   },
   HEATSINK_HOT: {
     id: 'HEATSINK_HOT',

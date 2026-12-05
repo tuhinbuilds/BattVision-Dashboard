@@ -18,23 +18,61 @@ import rawBundled from '../../shared/hardware.json';
 export type RawHardwareConfig = typeof rawBundled;
 
 export type ThresholdDirection = 'above' | 'below';
+export type AlertLevel = 'INFO' | 'WARNING' | 'CRITICAL';
+export type CompareOp = '>' | '>=' | '<' | '<=';
 
-export interface ThresholdPair {
-  warning: number;
-  critical: number;
+/**
+ * One entry of shared/hardware.json "thresholds": up to three levels, each with its own
+ * comparison, the margin past which a raised level clears, the debounce class and the
+ * bms_protection setting it sits under.
+ */
+export interface ThresholdLevels {
+  /** The key in shared/hardware.json, e.g. "cell_over_voltage_charging_v". */
+  key: string;
+  info: number | null;
+  warning: number | null;
+  critical: number | null;
+  ops: Partial<Record<AlertLevel, CompareOp>>;
+  /** "above" when larger values are worse. */
   direction: ThresholdDirection;
   unit: string;
+  clearMargin: number;
+  /** Key in bms_protection, or null when the BMS has no setting for it. */
+  bmsTrip: string | null;
+  /** Debounce class: a key of alerts.debounce_s. */
+  debounce: string;
   note: string;
 }
 
+/** An entry that defines both a warning and a critical level. */
+export type ThresholdPair = ThresholdLevels & { warning: number; critical: number };
+
 export type ThresholdKey =
   | 'cellOverVoltageV'
+  | 'cellOverVoltageChargingV'
   | 'cellUnderVoltageV'
+  | 'packOverVoltageV'
+  | 'packOverVoltageChargingV'
+  | 'packUnderVoltageV'
   | 'cellImbalanceMv'
-  | 'dischargeOverCurrentA'
+  | 'cellImbalanceLoadMv'
   | 'chargeOverCurrentA'
+  | 'dischargeOverCurrentA'
   | 'cellOverTemperatureC'
+  | 'chargeOverTemperatureC'
+  | 'chargeUnderTemperatureC'
+  | 'temperatureSpreadC'
+  | 'socLowPct'
+  | 'sohPct'
+  | 'irRisePct'
+  | 'esp32FrameAgeS'
+  | 'bmsFrameAgeS'
   | 'heatsinkOverTemperatureC';
+
+/** Entries with fewer than two levels. */
+export type SingleLevelKey = 'temperatureRiseCPerMin' | 'socFullPct' | 'vibrationRatio';
+
+export type HardwareThresholds = Record<ThresholdKey, ThresholdPair> & Record<SingleLevelKey, ThresholdLevels>;
 
 /**
  * CELL: on a cell group. LOAD_HEATSINK: on the load bank. AMBIENT: bench air.
@@ -192,44 +230,174 @@ export interface HardwareConfig {
     nominalPowerW: number;
   };
   charger: { mode: string; voltageV: number; currentA: number; taperStopCurrentA: number };
+  /**
+   * usage_tracking: |I| below currentDeadBandA counts as 0 A (equivalent full cycles, sessions,
+   * the coulomb-counting SoC, and the "~0 A idle" readout). The rest describes how the Pi
+   * builds cycle observations and capacity labels.
+   */
+  usage: {
+    currentDeadBandA: number;
+    observationMinLoadStepA: number;
+    labelFullPackV: number;
+    labelEndCellV: number;
+    manualTestEndCellV: number;
+  };
   protection: { fuseA: number; connectors: string; authority: string };
   socMethod: string;
-  thresholds: Record<ThresholdKey, ThresholdPair>;
+  thresholds: HardwareThresholds;
+  /** The DALY's own trip settings as typed in from the DALY app ("bms_protection"; unverified). */
+  bmsProtection: {
+    source: string;
+    verified: boolean;
+    note: string;
+    values: Record<string, number>;
+  };
   timeouts: {
     streamStaleMs: number;
     bmsLinkLostMs: number;
     piLinkLostMs: number;
     sensorStuckMs: number;
   };
-  /** Hysteresis for firing rules (see shared/hardware.json "alerts"). */
+  /** Debounce and rule parameters (see shared/hardware.json "alerts"). */
   alerts: {
-    hysteresisRelative: number;
-    hysteresisTemperatureC: number;
+    debounceS: Record<string, number>;
+    stateDeadBandA: number;
+    restCurrentA: number;
+    temperatureRiseWindowS: number;
+    smallCurrentBandA: [number, number];
+    smallCurrentHoldS: number;
+    vibrationBaselineWindowH: number;
+    vibrationBaselineMinH: number;
+    sohMinConfidence: string[];
+    /** After the state leaves CHARGE, the charging over-voltage limits stay this long (s). */
+    postChargeSettleS: number;
+    /** DALY flags that, alone, are the BMS ending a charge (cell over-voltage). */
+    chargeEndFlags: string[];
+    /** Those flags are a charge end (INFO) only while the highest cell is at or below this (V). */
+    chargeEndMaxCellV: number;
   };
 }
 
-const THRESHOLD_KEY_MAP: Record<string, ThresholdKey> = {
+const THRESHOLD_KEY_MAP: Record<string, ThresholdKey | SingleLevelKey> = {
   cell_over_voltage_v: 'cellOverVoltageV',
+  cell_over_voltage_charging_v: 'cellOverVoltageChargingV',
   cell_under_voltage_v: 'cellUnderVoltageV',
+  pack_over_voltage_v: 'packOverVoltageV',
+  pack_over_voltage_charging_v: 'packOverVoltageChargingV',
+  pack_under_voltage_v: 'packUnderVoltageV',
   cell_imbalance_mv: 'cellImbalanceMv',
-  discharge_over_current_a: 'dischargeOverCurrentA',
+  cell_imbalance_load_mv: 'cellImbalanceLoadMv',
   charge_over_current_a: 'chargeOverCurrentA',
+  discharge_over_current_a: 'dischargeOverCurrentA',
   cell_over_temperature_c: 'cellOverTemperatureC',
+  charge_over_temperature_c: 'chargeOverTemperatureC',
+  charge_under_temperature_c: 'chargeUnderTemperatureC',
+  temperature_spread_c: 'temperatureSpreadC',
+  temperature_rise_c_per_min: 'temperatureRiseCPerMin',
+  soc_low_pct: 'socLowPct',
+  soc_full_pct: 'socFullPct',
+  soh_pct: 'sohPct',
+  ir_rise_pct: 'irRisePct',
+  vibration_ratio: 'vibrationRatio',
+  esp32_frame_age_s: 'esp32FrameAgeS',
+  bms_frame_age_s: 'bmsFrameAgeS',
   heatsink_over_temperature_c: 'heatsinkOverTemperatureC',
 };
+
+/** Entries an older backend document must already have (the rest fall back to the bundled copy). */
+const LEGACY_THRESHOLD_KEYS = [
+  'cell_over_voltage_v', 'cell_under_voltage_v', 'cell_imbalance_mv', 'discharge_over_current_a',
+  'charge_over_current_a', 'cell_over_temperature_c', 'heatsink_over_temperature_c',
+];
 
 function round(value: number, decimals: number): number {
   const f = 10 ** decimals;
   return Math.round(value * f) / f;
 }
 
-function toThreshold(raw: { warning: number; critical: number; direction: string; unit: string; note: string }): ThresholdPair {
+const LEVELS: AlertLevel[] = ['INFO', 'WARNING', 'CRITICAL'];
+const OPS: CompareOp[] = ['>', '>=', '<', '<='];
+
+interface RawThreshold {
+  info?: number | null;
+  warning?: number | null;
+  critical?: number | null;
+  ops?: Record<string, string>;
+  direction?: string;
+  unit: string;
+  clear_margin?: number;
+  bms_trip?: string | null;
+  debounce?: string;
+  note?: string;
+}
+
+/** One threshold entry; an entry in the older format (warning / critical / direction) gets strict ops. */
+export function toThreshold(key: string, raw: RawThreshold): ThresholdLevels {
+  const ops: Partial<Record<AlertLevel, CompareOp>> = {};
+  const value = (lv: AlertLevel): number | null => {
+    const v = raw[lv.toLowerCase() as 'info' | 'warning' | 'critical'];
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+  };
+  for (const lv of LEVELS) {
+    if (value(lv) === null) continue;
+    const op = raw.ops?.[lv.toLowerCase()];
+    ops[lv] = OPS.includes(op as CompareOp) ? (op as CompareOp) : raw.direction === 'below' ? '<' : '>';
+  }
+  const below = Object.values(ops).length > 0 && Object.values(ops).every((op) => op.startsWith('<'));
   return {
-    warning: raw.warning,
-    critical: raw.critical,
-    direction: raw.direction === 'below' ? 'below' : 'above',
+    key,
+    info: value('INFO'),
+    warning: value('WARNING'),
+    critical: value('CRITICAL'),
+    ops,
+    direction: below ? 'below' : 'above',
     unit: raw.unit,
-    note: raw.note,
+    clearMargin: typeof raw.clear_margin === 'number' ? raw.clear_margin : 0,
+    bmsTrip: typeof raw.bms_trip === 'string' ? raw.bms_trip : null,
+    debounce: typeof raw.debounce === 'string' ? raw.debounce : 'default',
+    note: raw.note ?? '',
+  };
+}
+
+function buildThresholds(raw: RawHardwareConfig): HardwareThresholds {
+  const given = (raw.thresholds ?? {}) as Record<string, RawThreshold>;
+  const bundled = rawBundled.thresholds as Record<string, RawThreshold>;
+  const out = {} as Record<string, ThresholdLevels>;
+  for (const [rawKey, key] of Object.entries(THRESHOLD_KEY_MAP)) {
+    const entry = given[rawKey]?.ops ? given[rawKey] : bundled[rawKey];
+    out[key] = toThreshold(rawKey, entry);
+  }
+  return out as HardwareThresholds;
+}
+
+function buildBmsProtection(raw: RawHardwareConfig): HardwareConfig['bmsProtection'] {
+  const b = ((raw as { bms_protection?: Record<string, unknown> }).bms_protection ?? rawBundled.bms_protection) as Record<string, unknown>;
+  const values: Record<string, number> = {};
+  for (const [k, v] of Object.entries(b)) if (typeof v === 'number' && Number.isFinite(v)) values[k] = v;
+  return {
+    source: typeof b.source === 'string' ? b.source : '',
+    verified: b.verified === true,
+    note: typeof b.note === 'string' ? b.note : '',
+    values,
+  };
+}
+
+function buildAlerts(raw: RawHardwareConfig): HardwareConfig['alerts'] {
+  const given = (raw as { alerts?: Partial<RawHardwareConfig['alerts']> }).alerts;
+  const a = (given && given.debounce_s ? given : rawBundled.alerts) as RawHardwareConfig['alerts'];
+  return {
+    debounceS: { ...a.debounce_s },
+    stateDeadBandA: a.state_dead_band_a,
+    restCurrentA: a.rest_current_a,
+    temperatureRiseWindowS: a.temperature_rise_window_s,
+    smallCurrentBandA: [a.small_current_band_a[0], a.small_current_band_a[1]],
+    smallCurrentHoldS: a.small_current_hold_s,
+    vibrationBaselineWindowH: a.vibration_baseline_window_h,
+    vibrationBaselineMinH: a.vibration_baseline_min_h,
+    sohMinConfidence: [...a.soh_min_confidence],
+    postChargeSettleS: a.post_charge_settle_s ?? rawBundled.alerts.post_charge_settle_s,
+    chargeEndFlags: [...(a.charge_end_flags ?? rawBundled.alerts.charge_end_flags)],
+    chargeEndMaxCellV: a.charge_end_max_cell_v ?? rawBundled.alerts.charge_end_max_cell_v,
   };
 }
 
@@ -304,10 +472,7 @@ export function buildHardwareConfig(
   const nominalVoltageV = round(s * cell.nominal_voltage_v, 2);
   const capacityAh = round(p * cell.capacity_ah, 2);
 
-  const thresholds = {} as Record<ThresholdKey, ThresholdPair>;
-  for (const [rawKey, key] of Object.entries(THRESHOLD_KEY_MAP)) {
-    thresholds[key] = toThreshold(raw.thresholds[rawKey as keyof typeof raw.thresholds]);
-  }
+  const thresholds = buildThresholds(raw);
 
   return {
     configVersion: raw.config_version,
@@ -411,7 +576,7 @@ export function buildHardwareConfig(
       role: pr.role as ProbeRole,
       label: pr.label,
       nearestGroups: [...pr.nearest_groups],
-      threshold: THRESHOLD_KEY_MAP[pr.threshold] ?? 'cellOverTemperatureC',
+      threshold: (THRESHOLD_KEY_MAP[pr.threshold] as ThresholdKey | undefined) ?? 'cellOverTemperatureC',
     })),
     packLayout: buildPackLayout(raw.pack_layout),
     loadBank: {
@@ -430,6 +595,7 @@ export function buildHardwareConfig(
       currentA: raw.charger.current_a,
       taperStopCurrentA: raw.charger.taper_stop_current_a,
     },
+    usage: buildUsage(raw),
     protection: {
       fuseA: raw.protection.fuse_a,
       connectors: raw.protection.connectors,
@@ -437,16 +603,14 @@ export function buildHardwareConfig(
     },
     socMethod: raw.soc_method,
     thresholds,
+    bmsProtection: buildBmsProtection(raw),
     timeouts: {
       streamStaleMs: raw.timeouts.stream_stale_seconds * 1000,
       bmsLinkLostMs: raw.timeouts.bms_link_lost_seconds * 1000,
       piLinkLostMs: raw.timeouts.pi_link_lost_seconds * 1000,
       sensorStuckMs: raw.timeouts.sensor_stuck_seconds * 1000,
     },
-    alerts: {
-      hysteresisRelative: raw.alerts?.hysteresis_relative ?? 0.01,
-      hysteresisTemperatureC: raw.alerts?.hysteresis_temperature_c ?? 0.5,
-    },
+    alerts: buildAlerts(raw),
   };
 }
 
@@ -469,7 +633,7 @@ export function parseBackendHardwareConfig(body: unknown): HardwareConfig | null
     !!pack.cell &&
     typeof pack.cell.nominal_voltage_v === 'number' &&
     !!raw.thresholds &&
-    Object.keys(THRESHOLD_KEY_MAP).every((k) => {
+    LEGACY_THRESHOLD_KEYS.every((k) => {
       const t = (raw.thresholds as Record<string, { warning?: unknown; critical?: unknown }>)[k];
       return !!t && typeof t.warning === 'number' && typeof t.critical === 'number';
     }) &&
@@ -491,6 +655,19 @@ export function parseBackendHardwareConfig(body: unknown): HardwareConfig | null
   } catch {
     return null;
   }
+}
+
+/** usage_tracking, with the documented defaults for a document written before it existed. */
+function buildUsage(raw: RawHardwareConfig): HardwareConfig['usage'] {
+  const u = (raw as { usage_tracking?: Partial<RawHardwareConfig['usage_tracking']> }).usage_tracking ?? {};
+  const num = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+  return {
+    currentDeadBandA: num(u.current_dead_band_a, 0.3),
+    observationMinLoadStepA: num(u.observation_min_load_step_a, 1.0),
+    labelFullPackV: num(u.label_full_pack_v, 14.4),
+    labelEndCellV: num(u.label_end_cell_v, 3.0),
+    manualTestEndCellV: num(u.manual_test_end_cell_v, 2.9),
+  };
 }
 
 /** The copy bundled with the dashboard (used whenever the backend is not connected). */
@@ -584,17 +761,18 @@ export function gaugeRanges(hw: HardwareConfig): {
   imbalanceMv: GaugeRange;
 } {
   const t = hw.thresholds;
-  const s = hw.pack.seriesCount;
+  const trip = hw.bmsProtection.values;
+  // Rest / discharge limits; the scale reaches the DALY's own trip so a full charge stays on it.
   return {
     packVoltage: {
       min: hw.pack.cutoffVoltageV,
-      max: round(s * t.cellOverVoltageV.critical, 2),
-      warning: round(s * t.cellOverVoltageV.warning, 2),
-      critical: round(s * t.cellOverVoltageV.critical, 2),
+      max: Math.max(t.packOverVoltageV.critical, trip.pack_over_voltage_v ?? 0),
+      warning: t.packOverVoltageV.warning,
+      critical: t.packOverVoltageV.critical,
     },
     cellVoltage: {
       min: hw.pack.cellCutoffVoltageV,
-      max: t.cellOverVoltageV.critical,
+      max: Math.max(t.cellOverVoltageV.critical, trip.cell_over_voltage_v ?? 0),
       warning: t.cellOverVoltageV.warning,
       critical: t.cellOverVoltageV.critical,
     },
