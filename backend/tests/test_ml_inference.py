@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database.models import CapacityTestRunORM, CycleMeasurementORM
+from app.database.models import CapacityTestRunORM, CycleMeasurementORM, PackCycleObservationORM
 from app.ml.inference_engine import EdgeMLInferenceEngine
 from app.services.state_store import state_store
 
@@ -81,25 +81,43 @@ def test_ml_status_with_and_without_pack_history(client, test_engine, monkeypatc
     assert status["note"].startswith("UNAVAILABLE")
     pack = settings.battery
     start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    tiers = raw["confidence_tiers"]["by_stage"]
+
+    def add_cycles(first, last):
+        """Cycle observations from everyday use (one per equivalent full cycle), no capacity test."""
+        with Session(test_engine) as db:
+            for i in range(first, last):
+                ended = start + timedelta(days=i)
+                db.add(PackCycleObservationORM(
+                    pack_id=pack.pack_id, window=i + 1, cycle=float(i + 1), efc=float(i + 1), bms_cycles=i + 1,
+                    ended_ms=int(ended.timestamp() * 1000), ir_ohm=.025 + i * .0001, ir_steps=3,
+                    tavg=25., tmax=27., avg_dod_pct=60.,
+                ))
+            db.commit()
+
+    # An observation without an internal resistance is kept but is no model input.
     with Session(test_engine) as db:
-        for i in range(20):
-            began = start + timedelta(days=i)
-            test_id = f"physical-{i}"
-            db.add(CapacityTestRunORM(
-                test_id=test_id, pack_id=pack.pack_id, status="COMPLETED",
-                started_at=began.isoformat(), ended_at=(began + timedelta(hours=2)).isoformat(),
-                bms_cycles_at_start=i + 1, ah_integrated=pack.pack_nominal_capacity_ah - i / 20,
-                reference_capacity_ah=pack.pack_nominal_capacity_ah, start_soc_pct=100,
-                data_source="SERIAL_HARDWARE",
-            ))
-            db.add(CycleMeasurementORM(test_id=test_id, ir=.025 + i * .0001, tavg=25., tmax=27.))
+        db.add(PackCycleObservationORM(pack_id=pack.pack_id, window=99, cycle=0.5, efc=0.5,
+                                       ended_ms=int(start.timestamp() * 1000), ir_ohm=None, ir_steps=0,
+                                       ir_note="no step", tavg=25., tmax=27.))
         db.commit()
-    status = client.get("/api/v1/ml/status").json()
-    assert status["soh_pct"] is not None and status["rul_cycles"] is not None
-    assert status["note"].startswith("ESTIMATED")
-    result = client.get("/api/v1/status").json()
-    assert result["rul"]["status"] == "ESTIMATED"
-    assert result["soh"]["reference_capacity_ah"] == pack.pack_nominal_capacity_ah
+    assert client.get("/api/v1/ml/status").json()["soh_pct"] is None
+
+    # model 2.0.0 predicts from the first hardware observation, with its stage and tier
+    for first, last, stage in [(0, 1, "1-4"), (1, 5, "5-19"), (5, 20, "20+")]:
+        add_cycles(first, last)
+        status = client.get("/api/v1/ml/status").json()
+        assert status["soh_pct"] is not None and status["rul_cycles"] is not None
+        assert status["observations_used"] == last
+        assert status["note"].startswith("ESTIMATED")
+        assert status["stage"] == stage
+        assert status["confidence"] == tiers[stage]["tier"]
+        assert status["soh_mae_band_pct"] == tiers[stage]["soh_mae_pct"]
+        assert status["rul_mae_band_cycles"] == tiers[stage]["rul_mae_cycles"]
+        result = client.get("/api/v1/status").json()
+        assert result["rul"]["status"] == "ESTIMATED"
+        assert result["rul"]["stage"] == stage and result["rul"]["confidence"] == tiers[stage]["tier"]
+        assert result["soh"]["reference_capacity_ah"] == pack.pack_nominal_capacity_ah
 
 
 def test_replay_is_off_by_default(client, monkeypatch):
@@ -133,14 +151,16 @@ def test_dataset_replay_is_simulated_and_keeps_live_health_unavailable(client, t
     first = client.get("/api/v1/ml/replay").json()
     assert first["provenance"] == "SIMULATED"
     assert first["source"] == f"Severson dataset replay, cell {trace['cell_id']}"
-    assert first["cycle"] == trace["rows"][19]["cycle"]
+    assert first["cycle"] == trace["rows"][0]["cycle"]  # from the first observation
+    assert first["prediction"]["stage"] == "1-4"
+    assert first["prediction"]["confidence"] == card["confidence_tiers"]["by_stage"]["1-4"]["tier"]
     assert first["actual"]["rul_cycles"] == trace["cycle_life"] - first["cycle"]
     assert first["prediction"]["model_version"] == card["version"]
     assert first["prediction"]["soh_pct"] is not None
 
     monkeypatch.setattr(replay, "clock", lambda: replay.started + 2)
-    assert client.get("/api/v1/ml/replay").json()["cycle"] == trace["rows"][20]["cycle"]
-    loop_after = 2 * (len(trace["rows"]) - 19)
+    assert client.get("/api/v1/ml/replay").json()["cycle"] == trace["rows"][1]["cycle"]
+    loop_after = 2 * len(trace["rows"])
     monkeypatch.setattr(replay, "clock", lambda: replay.started + loop_after + .001)
     assert client.get("/api/v1/ml/replay").json()["cycle"] == first["cycle"]
 
@@ -157,7 +177,8 @@ def test_dataset_replay_is_simulated_and_keeps_live_health_unavailable(client, t
         assert scores["r2"] == card[target]["single_split"]["r2"]
 
     frames = timeline["frames"]
-    assert [frame["cycle"] for frame in frames] == [row["cycle"] for row in trace["rows"][19:]]
+    assert [frame["cycle"] for frame in frames] == [row["cycle"] for row in trace["rows"]]
+    assert [frame["prediction"]["stage"] for frame in frames[:21:4]] == ["1-4", "5-19", "5-19", "5-19", "5-19", "20+"]
     for index in (0, len(frames) // 2, len(frames) - 1):
         expected = frames[index]
         monkeypatch.setattr(replay, "clock", lambda: replay.started + 2 * index + .001)
@@ -170,5 +191,5 @@ def test_dataset_replay_is_simulated_and_keeps_live_health_unavailable(client, t
     assert live["soh_pct"] is None and live["rul_cycles"] is None
     assert live["note"].startswith("UNAVAILABLE")
     with Session(test_engine) as db:
-        for model in (TelemetryRecordORM, CapacityTestRunORM, CycleMeasurementORM, InferenceRecordORM):
+        for model in (TelemetryRecordORM, CapacityTestRunORM, PackCycleObservationORM, InferenceRecordORM):
             assert db.query(model).count() == 0
