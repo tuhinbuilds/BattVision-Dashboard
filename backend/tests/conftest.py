@@ -74,6 +74,28 @@ def client(make_client):
     return make_client()
 
 
+class FakeRuleClock:
+    """Clock of the rules' debounce timers: tests advance it instead of sleeping."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+@pytest.fixture()
+def rule_clock(client):
+    from app.services.state_store import state_store
+
+    clock = FakeRuleClock()
+    state_store.ingestion.rule_clock = clock
+    return clock
+
+
 @pytest.fixture()
 def pty_pair():
     """A pseudo-terminal standing in for the ESP32's USB serial port: (master fd, device path)."""

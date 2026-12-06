@@ -137,12 +137,19 @@ def test_real_packet_is_stored_as_sent_through_parser_and_pipeline(client):
     assert row["state_of_charge"] == 73.5
 
     rules = {r["id"]: r for r in outcome.result.snapshot["rules"]}
-    assert {r["state"] for r in rules.values()} == {"PASS"}
+    # one packet of a healthy pack: everything judged passes; what needs history waits for it
+    waiting = {k for k, r in rules.items() if r["state"] == "NOT_EVALUATED"}
+    assert waiting == {"TEMP_RISE", "SOH_LEVEL", "IR_RISE", "VIBRATION"}
+    assert {r["state"] for k, r in rules.items() if k not in waiting} == {"PASS"}
+    assert rules["TEMP_RISE"]["explanation"] == "Needs 2 min of probe readings."
+    assert rules["VIBRATION"]["explanation"] == "Learning baseline: 0 of 60 min of resting data."
     assert rules["SENSOR_FAULT"]["observed_label"] == "all sensors reporting"  # a null gyroscope is not a fault
-    # one rule on the hottest BMS probe (their place in the pack is not mapped)
-    assert rules["TEMP_PACK"]["name"] == "Pack temperature (hottest BMS probe)"
+    # one rule on the hottest / coldest BMS probe (their place in the pack is not mapped)
+    assert rules["TEMP_PACK"]["name"] == "Pack temperature (BMS probes)"
     assert rules["TEMP_PACK"]["observed"] == 26.0 and rules["TEMP_PACK"]["target_id"] == "T4"
-    assert rules["TEMP_PACK"]["observed_label"] == "26.0 °C on T4"
+    assert rules["TEMP_PACK"]["observed_label"] == "hottest 26.0 °C on T4 · coldest 25.0 °C on T1"
+    # -0.2 A is inside the 0.3 A dead-band: the pack is at rest, so the rest limits apply
+    assert rules["CELL_OVER_VOLTAGE"]["pack_state"] == "REST" and rules["CELL_OVER_VOLTAGE"]["bms_trip_label"] == "3.65 V"
     assert not any(rule_id.startswith("TEMP_T") for rule_id in rules)
     assert rules["CELL_OVER_VOLTAGE"]["observed_label"] == "3.336 V on S2 (DALY)"
     assert rules["CHARGE_OVER_CURRENT"]["observed"] == pytest.approx(0.2)  # negative current = charge
@@ -305,7 +312,7 @@ def test_an_older_database_gets_the_vibration_columns(tmp_path):
             cols = {row[1] for row in conn.execute(text("PRAGMA table_info(telemetry_records)"))}
             assert {"vib_rms_g", "vib_peak_g"} <= cols
             assert conn.execute(text("SELECT vib_rms_g, vib_peak_g FROM telemetry_records")).fetchall() == [(None, None)]
-            assert conn.execute(text("SELECT MAX(version) FROM schema_migrations")).scalar() == DB_SCHEMA_VERSION == 6
+            assert conn.execute(text("SELECT MAX(version) FROM schema_migrations")).scalar() == DB_SCHEMA_VERSION == 8
     finally:
         engine.dispose()
 
