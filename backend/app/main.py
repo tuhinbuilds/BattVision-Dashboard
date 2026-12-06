@@ -16,7 +16,8 @@ from app.config import settings
 from app.database import connection
 from app.database.connection import get_db, init_database
 from app.hardware.serial_bridge import SerialBridge
-from app.services import history
+from app.ml import calibration
+from app.services import history, pack_usage, rule_health
 from starlette.concurrency import run_in_threadpool
 
 from app.services.state_store import state_store
@@ -48,7 +49,40 @@ def _evaluate_rules_once():
 def _maintenance_once() -> Dict[str, Any]:
     db = state_store.session_factory()
     try:
-        return history.run_maintenance(db, state_store.clock.now_ms(), settings.runtime.raw_retention_days)
+        # Pack usage first: equivalent full cycles, observations and labels are built from raw
+        # rows, which the retention step below may delete.
+        usage = pack_usage.update(db)
+        # Per-pack calibration: refit when a label was added or the model changed, and nightly.
+        try:
+            cal = calibration.refresh(db, state_store.ml_engine)
+            if cal.get("changed"):
+                emit_log("ML", f"Calibration: {cal['result']}")
+        except Exception as exc:  # noqa: BLE001 - calibration must never stop retention
+            cal = {"changed": False, "result": f"failed: {exc}"}
+            emit_log("ML", f"Calibration refit failed: {exc}", level="WARNING")
+        _refresh_rule_health(db)
+        return {**history.run_maintenance(db, state_store.clock.now_ms(), settings.runtime.raw_retention_days),
+                "pack_usage": usage, "calibration": cal}
+    finally:
+        db.close()
+
+
+def _refresh_rule_health(db) -> None:
+    """SoH and internal-resistance inputs of the alert rules (slow: not computed per packet)."""
+    try:
+        state_store.ingestion.health_inputs = rule_health.health_inputs(db, state_store.ml_engine)
+    except Exception as exc:  # noqa: BLE001 - the rules then report those two as NOT_EVALUATED
+        emit_log("ALERTS", f"Rule health inputs not refreshed: {exc}", level="WARNING")
+
+
+def _seed_rule_state() -> None:
+    """After a restart: the vibration baseline from the stored resting minutes, and the health inputs."""
+    db = state_store.session_factory()
+    try:
+        state_store.alert_rules.seed_vibration(rule_health.resting_vibration_minutes(db, state_store.clock.now_ms()))
+        _refresh_rule_health(db)
+    except Exception as exc:  # noqa: BLE001 - the baseline is then learned live
+        emit_log("ALERTS", f"Rule state not seeded: {exc}", level="WARNING")
     finally:
         db.close()
 
@@ -113,6 +147,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         init_database(engine)
+        await asyncio.to_thread(_seed_rule_state)
         recovered = state_store.capacity.recover_on_startup()
         if recovered:
             emit_log("CAPACITY_TEST", f"{recovered} interrupted capacity test(s) marked ABORTED")
