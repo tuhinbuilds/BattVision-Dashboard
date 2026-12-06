@@ -1,7 +1,8 @@
 {
   "name": "BattVision SoH/RUL",
-  "version": "1.1.0",
-  "trained_on": "2026-11-26",
+  "version": "2.0.0",
+  "feature_version": 2,
+  "trained_on": "2026-12-07",
   "datasets": [
     "Severson et al. 2019, Nature Energy, A123 APR18650M1A LFP"
   ],
@@ -166,94 +167,94 @@
     "2017-05-12_c13": "authors' unfinished batch-1 exclusion",
     "2017-05-12_c22": "authors' unfinished batch-1 exclusion"
   },
-  "rows": 19398,
+  "rows": 99256,
   "rul_label": "Official MATLAB cycle_life minus full cycle number; continuation descriptors offset by the first segment length.",
-  "split": "GroupShuffleSplit 80/20, seed 42; GroupKFold(5) on train cells only",
+  "split": "The 25 held-out cells of model 1.1.0 (GroupShuffleSplit 80/20, seed 42); GroupKFold(5) on train cells only",
   "sklearn_version": "1.9.1",
   "end_of_life_soh_pct": 80,
   "comparison": {
     "soh": {
       "Linear Regression": {
         "single_split": {
-          "mae": 1.8342070934325263,
-          "rmse": 2.3059021302860816,
-          "r2": 0.7264361371754818
+          "mae": 1.8071738100095165,
+          "rmse": 2.285120127416784,
+          "r2": 0.7293137413969142
         },
         "grouped_cv": {
           "mae": {
-            "mean": 1.8712771404718644,
-            "std": 0.31891077662131834
+            "mean": 1.8340893216989902,
+            "std": 0.38217267648689024
           },
           "rmse": {
-            "mean": 2.536319359554769,
-            "std": 0.718000850231716
+            "mean": 2.4986539603140914,
+            "std": 0.7669942492177361
           },
           "r2": {
-            "mean": 0.610341809270417,
-            "std": 0.26228127426809444
+            "mean": 0.6226559433268559,
+            "std": 0.2564531487834188
           }
         }
       },
       "Random Forest": {
         "single_split": {
-          "mae": 1.179111866866999,
-          "rmse": 1.8191958330222862,
-          "r2": 0.8297308799600186
+          "mae": 1.233769130533594,
+          "rmse": 1.9118880056632488,
+          "r2": 0.8105157856368244
         },
         "grouped_cv": {
           "mae": {
-            "mean": 1.195742768008554,
-            "std": 0.11767089432911017
+            "mean": 1.211333584690448,
+            "std": 0.1655258091189169
           },
           "rmse": {
-            "mean": 1.7475692569239043,
-            "std": 0.19828360178846924
+            "mean": 1.7839355472735363,
+            "std": 0.2545778833380128
           },
           "r2": {
-            "mean": 0.8282001500019132,
-            "std": 0.04629552696592598
+            "mean": 0.8204785451620327,
+            "std": 0.05226464178680664
           }
         }
       },
       "Gradient Boosting": {
         "single_split": {
-          "mae": 1.296341038493835,
-          "rmse": 1.9582284233448082,
-          "r2": 0.8027106298058246
+          "mae": 1.2745515370629217,
+          "rmse": 1.913686056491443,
+          "r2": 0.8101592140639349
         },
         "grouped_cv": {
           "mae": {
-            "mean": 1.2133235479863522,
-            "std": 0.11286343390844089
+            "mean": 1.2096943641015576,
+            "std": 0.13978939160839077
           },
           "rmse": {
-            "mean": 1.7014754937086374,
-            "std": 0.21129505175298488
+            "mean": 1.7021843885475736,
+            "std": 0.19585668274540816
           },
           "r2": {
-            "mean": 0.8366132715636383,
-            "std": 0.04802927160782197
+            "mean": 0.8377081077913934,
+            "std": 0.03634994547605123
           }
         }
       },
       "SVR": {
         "single_split": {
-          "mae": 1.3505039849031875,
-          "rmse": 2.0433373827395482,
-          "r2": 0.7851886881343919
+          "mae": 1.3460450603992637,
+          "rmse": 2.01307149612582,
+          "r2": 0.7899287898781727
         },
         "grouped_cv": {
           "mae": {
-            "mean": 1.3272118526450871,
-            "std": 0.14298692227737964
+            "mean": 1.2675968953518948,
+            "std": 0.03000414050104218
           },
           "rmse": {
-            "mean": 1.9666554417384,
-            "std": 0.2705682601455414
+            "mean": 1.8624367614396014,
+            "std": 0.11272516903146068
           },
           "r2": {
-            "mean": 0.7802853112347566,
-            "std": 0.0626391952439325
+            "mean": 0.8072218209883871,
+            "std": 0.023199664806474857
           }
         }
       }
@@ -261,183 +262,346 @@
     "rul": {
       "Linear Regression": {
         "single_split": {
-          "mae": 220.23970576821645,
-          "rmse": 310.162955563576,
-          "r2": 0.43186765139041894
+          "mae": 255.06208404030718,
+          "rmse": 343.1800365891791,
+          "r2": 0.3150673927323915
         },
         "grouped_cv": {
           "mae": {
-            "mean": 202.4745669313298,
-            "std": 13.019588599391676
+            "mean": 237.15908387956952,
+            "std": 18.833965720717078
           },
           "rmse": {
-            "mean": 292.1485383433913,
-            "std": 30.08531291155902
+            "mean": 331.47767978558284,
+            "std": 40.88455642389739
           },
           "r2": {
-            "mean": 0.401628009212188,
-            "std": 0.03580625974696574
+            "mean": 0.24042895734248723,
+            "std": 0.07948800628860697
           }
         }
       },
       "Random Forest": {
         "single_split": {
-          "mae": 155.54313066502482,
-          "rmse": 292.27833451230725,
-          "r2": 0.49549797581961774
+          "mae": 242.58969864034785,
+          "rmse": 364.96565705138744,
+          "r2": 0.22534592668662878
         },
         "grouped_cv": {
           "mae": {
-            "mean": 104.41700103978033,
-            "std": 6.163375193402368
+            "mean": 192.95407511463685,
+            "std": 8.389214383902424
           },
           "rmse": {
-            "mean": 191.23477625210606,
-            "std": 13.269184625696937
+            "mean": 302.02053459596937,
+            "std": 14.398137079650562
           },
           "r2": {
-            "mean": 0.7296776490983555,
-            "std": 0.08471636531029013
+            "mean": 0.35484874268037486,
+            "std": 0.10506931215274634
           }
         }
       },
       "Gradient Boosting": {
         "single_split": {
-          "mae": 155.79749867651162,
-          "rmse": 265.5389933141849,
-          "r2": 0.5835850873053898
+          "mae": 234.6554447854042,
+          "rmse": 320.84754639818215,
+          "r2": 0.4013110333778096
         },
         "grouped_cv": {
           "mae": {
-            "mean": 108.93057223125079,
-            "std": 7.01510826310919
+            "mean": 196.6965031041071,
+            "std": 12.320846466910057
           },
           "rmse": {
-            "mean": 187.35241292460123,
-            "std": 13.243614264883606
+            "mean": 296.0173387072692,
+            "std": 28.516263183519573
           },
           "r2": {
-            "mean": 0.7520669563837228,
-            "std": 0.021942346311743875
+            "mean": 0.39085036930908484,
+            "std": 0.06446637294904561
           }
         }
       },
       "SVR": {
         "single_split": {
-          "mae": 182.80220423085515,
-          "rmse": 302.14849029936056,
-          "r2": 0.4608488667311803
+          "mae": 247.86036549675,
+          "rmse": 363.3394648922256,
+          "r2": 0.2322338616293771
         },
         "grouped_cv": {
           "mae": {
-            "mean": 153.22768215842646,
-            "std": 13.346786241919382
+            "mean": 208.83965570914944,
+            "std": 13.72647225468901
           },
           "rmse": {
-            "mean": 271.79463418742574,
-            "std": 35.31800206365318
+            "mean": 325.5540777484454,
+            "std": 35.388483928106915
           },
           "r2": {
-            "mean": 0.4841067656839826,
-            "std": 0.045733075769293086
+            "mean": 0.26625136775397706,
+            "std": 0.06256141361816779
           }
         }
       }
     }
   },
   "artifact_bytes": {
-    "battvision_soh.joblib": 3638695,
-    "battvision_rul.joblib": 3608024
+    "battvision_soh.joblib": 122992,
+    "battvision_rul.joblib": 8284035
   },
+  "minimum_rows": 1,
+  "window": 20,
   "notes": "Trained on 18650 LFP lab cells. Validate against measured ageing of the BattVision 32700 pack.",
   "soh": {
-    "algorithm": "Random Forest",
+    "algorithm": "Gradient Boosting",
     "features": [
       "cycle",
       "ir_rel",
       "ir_slope",
       "tavg",
-      "tmax"
+      "tmax",
+      "window_len"
     ],
     "units": "percentage points",
     "cells": {
       "train": 99,
       "test": 25
     },
+    "rows": {
+      "train": 77666,
+      "test": 21590
+    },
     "single_split": {
-      "mae": 1.179111866866999,
-      "rmse": 1.8191958330222862,
-      "r2": 0.8297308799600186
+      "mae": 1.2745515370629217,
+      "rmse": 1.913686056491443,
+      "r2": 0.8101592140639349
     },
     "grouped_cv": {
       "mae": {
-        "mean": 1.195742768008554,
-        "std": 0.11767089432911017
+        "mean": 1.2096943641015576,
+        "std": 0.13978939160839077
       },
       "rmse": {
-        "mean": 1.7475692569239043,
-        "std": 0.19828360178846924
+        "mean": 1.7021843885475736,
+        "std": 0.19585668274540816
       },
       "r2": {
-        "mean": 0.8282001500019132,
-        "std": 0.04629552696592598
+        "mean": 0.8377081077913934,
+        "std": 0.03634994547605123
       }
     }
   },
   "rul": {
     "algorithm": "Random Forest",
     "features": [
-      "soh",
-      "soh_slope",
+      "soh_est",
+      "soh_est_slope",
       "ir_rel",
       "ir_slope",
       "tmax",
-      "cycle"
+      "cycle",
+      "window_len"
     ],
     "units": "cycles",
     "cells": {
       "train": 99,
       "test": 25
     },
+    "rows": {
+      "train": 77666,
+      "test": 21590
+    },
     "single_split": {
-      "mae": 155.54313066502482,
-      "rmse": 292.27833451230725,
-      "r2": 0.49549797581961774
+      "mae": 242.58969864034785,
+      "rmse": 364.96565705138744,
+      "r2": 0.22534592668662878
     },
     "grouped_cv": {
       "mae": {
-        "mean": 104.41700103978033,
-        "std": 6.163375193402368
+        "mean": 192.95407511463685,
+        "std": 8.389214383902424
       },
       "rmse": {
-        "mean": 191.23477625210606,
-        "std": 13.269184625696937
+        "mean": 302.02053459596937,
+        "std": 14.398137079650562
       },
       "r2": {
-        "mean": 0.7296776490983555,
-        "std": 0.08471636531029013
+        "mean": 0.35484874268037486,
+        "std": 0.10506931215274634
       }
     },
+    "inputs_note": "Training rows use out-of-fold SoH estimates (GroupKFold(5) by cell); held-out rows use the final SoH model's estimates. Measured capacity is never an input.",
     "holdout_percentage_errors": {
-      "cycle_life_normalized_mae_pct": 15.32763678027036,
+      "cycle_life_normalized_mae_pct": 34.27390772291902,
       "cycle_life_normalized_mae_aggregation": "For each held-out cell, divide its RUL MAE by its official cycle_life. Average equally across cells and multiply by 100.",
-      "mape_pct": 24.593444860519224,
+      "mape_pct": 63.22136103696935,
       "mape_min_actual_rul_cycles": 50,
       "mape_aggregation": "Average absolute percentage error equally across eligible held-out rows.",
       "cells": 25,
-      "rows": 4225,
-      "mape_rows": 3978
+      "rows": 21590,
+      "mape_rows": 20357
+    }
+  },
+  "stages": [
+    {
+      "id": "1-4",
+      "cycles": [
+        1,
+        4
+      ],
+      "observations": [
+        1,
+        4
+      ],
+      "soh": {
+        "mae": 0.5650687025119933,
+        "rmse": 0.7528180397864247,
+        "r2": -0.010730090032424089,
+        "rows": 90,
+        "cells": 25
+      },
+      "rul": {
+        "mae": 272.1658331748984,
+        "rmse": 363.10373627583544,
+        "r2": 0.3091262361513595,
+        "rows": 90,
+        "cells": 25
+      },
+      "mae_ratio_to_20_plus": 1.1235083588261745,
+      "tier": "normal"
+    },
+    {
+      "id": "5-19",
+      "cycles": [
+        5,
+        19
+      ],
+      "observations": [
+        5,
+        19
+      ],
+      "soh": {
+        "mae": 0.5519197619185747,
+        "rmse": 0.7167098510491613,
+        "r2": 0.12711373587227914,
+        "rows": 373,
+        "cells": 25
+      },
+      "rul": {
+        "mae": 254.8991737986274,
+        "rmse": 361.17016165101035,
+        "r2": 0.30257009860782447,
+        "rows": 373,
+        "cells": 25
+      },
+      "mae_ratio_to_20_plus": 1.0522310941087532,
+      "tier": "normal"
+    },
+    {
+      "id": "20+",
+      "cycles": [
+        20,
+        null
+      ],
+      "observations": [
+        20,
+        null
+      ],
+      "soh": {
+        "mae": 1.2903320599596146,
+        "rmse": 1.9315714828489843,
+        "r2": 0.8077799310995599,
+        "rows": 21127,
+        "cells": 25
+      },
+      "rul": {
+        "mae": 242.24638031109387,
+        "rmse": 365.040222433224,
+        "r2": 0.21395124507635344,
+        "rows": 21127,
+        "cells": 25
+      },
+      "mae_ratio_to_20_plus": 1.0,
+      "tier": "normal"
+    }
+  ],
+  "stage_definition_check": "at inference the stage comes from the number of observations. On the held-out cells the first valid row is cycle 1 to 2, and the two definitions differ on 22 of 21590 rows.",
+  "confidence_tiers": {
+    "rule": "Stage MAE / 20+ stage MAE, the worse of SoH and RUL: <= 1.25 normal, <= 2.0 medium, otherwise low.",
+    "by_stage": {
+      "1-4": {
+        "tier": "normal",
+        "soh_mae_pct": 0.5650687025119933,
+        "rul_mae_cycles": 272.1658331748984
+      },
+      "5-19": {
+        "tier": "normal",
+        "soh_mae_pct": 0.5519197619185747,
+        "rul_mae_cycles": 254.8991737986274
+      },
+      "20+": {
+        "tier": "normal",
+        "soh_mae_pct": 1.2903320599596146,
+        "rul_mae_cycles": 242.24638031109387
+      }
+    }
+  },
+  "comparison_with_1_1_0": {
+    "baseline_version": "1.1.0",
+    "stage": "20+",
+    "rows": "Held-out rows at cycle 20 or later where model 1.1.0 has features (it needs 20 valid rows); both models scored on exactly these rows.",
+    "baseline_published": {
+      "soh": {
+        "mae": 1.179111866866999,
+        "rmse": 1.8191958330222862,
+        "r2": 0.8297308799600186
+      },
+      "rul": {
+        "mae": 155.54313066502482,
+        "rmse": 292.27833451230725,
+        "r2": 0.49549797581961774
+      }
+    },
+    "baseline_published_note": "1.1.0 card: every fifth cycle from its first full 20-row window.",
+    "soh": {
+      "rows": 21115,
+      "cells": 25,
+      "1.1.0": {
+        "mae": 1.1876605462406955,
+        "rmse": 1.8296508208439406,
+        "r2": 0.8275365436066017
+      },
+      "2.0.0": {
+        "mae": 1.290773531708467,
+        "rmse": 1.9320624693988022,
+        "r2": 0.8076895054490487
+      }
+    },
+    "rul": {
+      "rows": 21115,
+      "cells": 25,
+      "1.1.0": {
+        "mae": 155.18263520436957,
+        "rmse": 292.20424492301976,
+        "r2": 0.4956393732564358
+      },
+      "2.0.0": {
+        "mae": 242.15638863927012,
+        "rmse": 364.90174464066496,
+        "r2": 0.21346144893308927
+      }
     }
   },
   "artifact": "battvision_soh.joblib",
-  "algorithm": "SoH: Random Forest / RUL: Random Forest",
+  "algorithm": "SoH: Gradient Boosting / RUL: Random Forest",
   "target": "SoH (%) and RUL (cycles to dataset-labelled EOL)",
   "held_out": {
     "cells": 25,
     "unit": "percentage points",
-    "mae": 1.179111866866999,
-    "rmse": 1.8191958330222862,
-    "r2": 0.8297308799600186
+    "mae": 1.2745515370629217,
+    "rmse": 1.913686056491443,
+    "r2": 0.8101592140639349
   },
-  "inference_ms": 18.828707994543947
+  "inference_ms": 23.736959003144875
 }
