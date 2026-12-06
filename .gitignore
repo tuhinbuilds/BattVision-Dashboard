@@ -36,6 +36,9 @@ backend/data/telemetry/*.db-wal
 data/exports/*.csv
 data/exports/*.json
 data/models/*.pt
+# per-pack calibration versions written by the backend at run time
+data/models/calibration/
+ml/models/calibration/
 data/models/*.onnx
 
 # Environment variables & local secrets
