@@ -18,8 +18,8 @@ class DatasetReplay:
         if trace["cell_id"] not in card["test_cells"] or trace["model_version"] != models[-1]:
             raise ValueError("Replay trace must match a held-out cell and the deployed model version")
         self.history = pd.DataFrame(trace["rows"])
-        if len(self.history) < 20:
-            raise ValueError("Replay trace requires 20 valid observations")
+        if len(self.history) < 1:
+            raise ValueError("Replay trace has no observations")
         self.history.attrs["nominal_ah"] = trace["nominal_ah"]
         self.source = f"Severson dataset replay, cell {trace['cell_id']}"
         self.life = trace["cycle_life"]
@@ -64,8 +64,9 @@ class DatasetReplay:
         features = features_module().features
         predict = predict_module().predict
 
-        offset = int((self.clock() - self.started) // 2) % (len(self.history) - 19)
-        history = self.history.iloc[:20 + offset]
+        # one cycle every 2 s from the first observation (model 2.0.0 predicts from row 1)
+        offset = int((self.clock() - self.started) // 2) % len(self.history)
+        history = self.history.iloc[:1 + offset]
         prediction = predict(history, models=self.models)
         if prediction is None:
             raise ValueError("Replay cycle has insufficient valid features")
