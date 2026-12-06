@@ -208,22 +208,32 @@ def test_health_has_no_database_path_and_a_real_db_check(client, monkeypatch):
 
 
 # ------------------------------------------------------------------- integrity
-def test_events_from_two_devices_do_not_collide(client):
-    hot = {"TEMP-01": 48.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0}
+def test_events_from_two_devices_do_not_collide(client, rule_clock):
+    hot = {"TEMP-01": 48.0, "TEMP-02": 44.0, "TEMP-03": 44.0, "TEMP-04": 44.0}
     assert ingest(client, packet(7, T0, device="ESP-A", temps=hot)).status_code == 200
     assert ingest(client, packet(7, T0, device="ESP-B", temps=hot)).status_code == 200
+    rule_clock.advance(10.0)  # temperature debounce
+    assert ingest(client, packet(8, T0 + timedelta(seconds=10), device="ESP-A", temps=hot)).status_code == 200
+    assert ingest(client, packet(8, T0 + timedelta(seconds=10), device="ESP-B", temps=hot)).status_code == 200
     events = client.get("/api/v1/diagnostics/events").json()["stored_events"]
     ids = [e["event_id"] for e in events if e["rule_id"] == "TEMP_PACK"]
     assert len(ids) == 2 and len(set(ids)) == 2
     assert any("ESP-A" in i for i in ids) and any("ESP-B" in i for i in ids)
 
 
-def test_events_are_stored_on_transitions_only(client):
-    hot = {"TEMP-01": 48.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0}
-    for seq in range(1, 6):
+def test_events_are_stored_on_transitions_only(client, rule_clock):
+    hot = {"TEMP-01": 48.0, "TEMP-02": 44.0, "TEMP-03": 44.0, "TEMP-04": 44.0}
+    seq = 0
+    for _ in range(12):  # 12 s above 45 degC: raised once after the 10 s debounce
+        seq += 1
         ingest(client, packet(seq, T0 + timedelta(seconds=seq), temps=hot))
-    ingest(client, packet(6, T0 + timedelta(seconds=6)))  # clears
-    ingest(client, packet(7, T0 + timedelta(seconds=7), temps=hot))  # fires again
+        rule_clock.advance(1.0)
+    seq += 1
+    ingest(client, packet(seq, T0 + timedelta(seconds=seq)))  # 31 degC: clears (below 42 degC)
+    for _ in range(11):  # and fires again
+        rule_clock.advance(1.0)
+        seq += 1
+        ingest(client, packet(seq, T0 + timedelta(seconds=seq), temps=hot))
     events = client.get("/api/v1/diagnostics/events").json()["stored_events"]
     assert [e["rule_id"] for e in events].count("TEMP_PACK") == 2
 
@@ -438,9 +448,11 @@ def test_lost_link_judges_only_the_link_not_the_last_values():
 
     pkt = TelemetryPacketV1.model_validate(packet(1, None, v=9.9, i=5.0, groups=[2.45, 2.48, 2.5, 2.47], version="1.1"))
     engine = AlertRuleEngine(settings.thresholds, settings.battery)
-    live = {r.id: r.state for r in engine.evaluate(rule_inputs_for(pkt, 1.0, None))}
+    _, state = engine.evaluate(rule_inputs_for(pkt, 1.0, None), None, 0.0)
+    results, state = engine.evaluate(rule_inputs_for(pkt, 1.0, None), state, 6.0)  # past the 5 s debounce
+    live = {r.id: r.state for r in results}
     assert live["CELL_UNDER_VOLTAGE"] == "CRITICAL" and live["PI_LINK"] == "PASS"
-    lost = {r.id: r.state for r in engine.evaluate(rule_inputs_for(pkt, 25.0, None))}
+    lost = {r.id: r.state for r in engine.evaluate(rule_inputs_for(pkt, 25.0, None), state, 30.0)[0]}
     assert lost["PI_LINK"] != "PASS" and lost["PI_LINK"] != "NOT_EVALUATED"
     assert lost["CELL_UNDER_VOLTAGE"] == "NOT_EVALUATED" and lost["TEMP_PACK"] == "NOT_EVALUATED"
 
@@ -569,17 +581,20 @@ def test_capacity_test_stops_on_lowest_cell_and_ignores_under_voltage_critical(c
 
 
 @pytest.mark.usefixtures("as_designed_hardware")
-def test_capacity_test_aborts_on_critical_alert_and_operator_stop(client):
+def test_capacity_test_aborts_on_critical_alert_and_operator_stop(client, rule_clock):
     now = datetime.now(timezone.utc)
     ingest(client, packet(1, now))
     client.post("/api/v1/capacity-tests/start", json={})
-    ingest(client, packet(2, now + timedelta(seconds=1),
-                          temps={"TEMP-01": 56.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0}))
+    hot = {"TEMP-01": 56.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0}
+    ingest(client, packet(2, now + timedelta(seconds=1), temps=hot))
+    assert client.get("/api/v1/capacity-tests").json()["running"] is not None  # not yet: 10 s debounce
+    rule_clock.advance(10.0)
+    ingest(client, packet(3, now + timedelta(seconds=11), temps=hot))
     test = client.get("/api/v1/capacity-tests").json()["tests"][0]
     assert test["status"] == "ABORTED" and "TEMP_PACK" in test["stop_reason"]
     assert test["soh_pct"] is None
 
-    ingest(client, packet(3, now + timedelta(seconds=2)))
+    ingest(client, packet(4, now + timedelta(seconds=12)))
     started = client.post("/api/v1/capacity-tests/start", json={}).json()
     stopped = client.post(f"/api/v1/capacity-tests/{started['test_id']}/stop").json()
     assert stopped["status"] == "ABORTED" and stopped["stop_reason"] == "Stopped by operator"
@@ -792,7 +807,8 @@ def test_capacity_test_keeps_its_curve_and_cycle_position(client):
     ingest(client, packet(1, now, v=13.3, i=0.2, version="1.1", bms={"cycles": 37}))
     started = client.post("/api/v1/capacity-tests/start", json={}).json()
     assert started["bms_cycles_at_start"] == 37
-    assert started["cycles_at_start"] is not None and started["cycles_at_start"] >= 0
+    # Equivalent full cycles count hardware telemetry only: simulated packets add no wear.
+    assert started["cycles_at_start"] is None
     seq = 1
     for s in range(1, 900):
         seq += 1

@@ -15,7 +15,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.config import HARDWARE_CONFIG_PATH, settings
-from app.diagnostics.alert_rules import AlertRuleEngine, RuleInputs
+from app.diagnostics.alert_rules import AlertRuleEngine, HealthInputs, RuleInputs, RuleState
 from app.hardware.bms_adapter import DalySmartBMSAdapter
 from app.hardware.serial_transport import LineFramedTelemetryTransport, PacketParseError
 from app.ml.health_services import RemainingUsefulLifeService, StateOfHealthService
@@ -137,9 +137,12 @@ RULE_CASES = json.loads((BACKEND_DIR.parent / "shared" / "alert_rule_cases.json"
 PROBE_KEYS = {pid: key for key, pid in settings.thresholds.probe_ids.items()}
 
 
-def case_inputs(case: dict) -> RuleInputs:
+def case_inputs(step_input: dict) -> RuleInputs:
     """Builds the rules' inputs from a shared case (the dashboard builds a snapshot from the same case)."""
-    x = {**RULE_CASES["base"], **case["input"]}
+    base = RULE_CASES["base"]
+    x = {**base, **step_input}
+    bms = None if x.get("bms") is None else {**base["bms"], **(step_input.get("bms") or {})}
+    health = {**base["health"], **(step_input.get("health") or {})}
     stale_after = settings.thresholds.pi_link_lost_seconds
     return RuleInputs(
         source=x["source"],
@@ -152,52 +155,130 @@ def case_inputs(case: dict) -> RuleInputs:
         stream_age_s=x["stream_age_s"],
         stream_up=x["stream_age_s"] is not None and x["stream_age_s"] <= stale_after,
         bms_age_s=x["bms_age_s"],
+        bms_present=bms is not None,
+        bms_soc=bms["soc"] if bms else None,
+        bms_state=bms["state"] if bms else None,
+        chg_mos=bms["chg_mos"] if bms else None,
+        dsg_mos=bms["dsg_mos"] if bms else None,
+        protection_flags=bms["protection_flags"] if bms else None,
+        fault_code=bms["fault_code"] if bms else None,
+        vib_rms_g=x["vib_rms_g"],
+        health=HealthInputs(**health),
     )
+
+
+def case_steps(case: dict):
+    """(time, input, expect) per evaluation: a plain case is judged again after hold_s."""
+    if "steps" in case:
+        return [(st["at_s"], st["input"], st["expect"]) for st in case["steps"]]
+    return [(0.0, case["input"], {}), (float(RULE_CASES["hold_s"]), case["input"], case["expect"])]
+
+
+def case_state(case: dict) -> RuleState:
+    vib = case.get("vib_baseline")
+    minutes = tuple((m - vib["minutes"], vib["rms_g"]) for m in range(vib["minutes"])) if vib else ()
+    return RuleState(levels=dict(case.get("prev") or {}), vib_minutes=minutes)
+
+
+def check_expect(by_id: dict, expect: dict, where: str) -> None:
+    for rule_id, state in expect.items():
+        if state == "ABSENT":
+            assert rule_id not in by_id, f"{where}: {rule_id} must not exist"
+            continue
+        assert by_id[rule_id].state == state, f"{where} {rule_id}: {by_id[rule_id].observed_label} · {by_id[rule_id].explanation}"
+        if state == "NOT_EVALUATED":
+            assert by_id[rule_id].observed is None and by_id[rule_id].provenance == "UNAVAILABLE"
 
 
 @pytest.mark.parametrize("case", RULE_CASES["cases"], ids=[c["name"] for c in RULE_CASES["cases"]])
 def test_shared_rule_cases(case):
     engine = AlertRuleEngine(settings.thresholds, settings.battery)
-    results = engine.evaluate(case_inputs(case), case.get("prev"))
-    by_id = {r.id: r for r in results}
-    assert len(by_id) == len(results), "each rule is reported once per evaluation"
-    for rule_id, state in case["expect"].items():
-        assert by_id[rule_id].state == state, f"{rule_id}: {by_id[rule_id].observed_label}"
-        if state == "NOT_EVALUATED":
-            assert by_id[rule_id].observed is None and by_id[rule_id].provenance == "UNAVAILABLE"
+    state = case_state(case)
+    by_id = {}
+    for at_s, step_input, expect in case_steps(case):
+        results, state = engine.evaluate(case_inputs(step_input), state, float(at_s))
+        by_id = {r.id: r for r in results}
+        assert len(by_id) == len(results), "each rule is reported once per evaluation"
+        check_expect(by_id, expect, f"t={at_s}")
     for rule_id, target in case.get("target", {}).items():
         assert by_id[rule_id].target_id == target
 
 
+RULE_IDS = [
+    "CELL_OVER_VOLTAGE", "CELL_UNDER_VOLTAGE", "PACK_OVER_VOLTAGE", "PACK_UNDER_VOLTAGE", "CELL_IMBALANCE",
+    "TEMP_PACK", "TEMP_SPREAD", "TEMP_RISE", "DISCHARGE_OVER_CURRENT", "CHARGE_OVER_CURRENT", "SMALL_CURRENT",
+    "BMS_SOC", "SOH_LEVEL", "IR_RISE", "BMS_PROTECTION", "BMS_MOSFET", "PI_LINK", "BMS_LINK", "VIBRATION", "SENSOR_FAULT",
+]
+
+
 def test_rule_set_matches_the_dashboard_ids():
-    results = AlertRuleEngine(settings.thresholds, settings.battery).evaluate(case_inputs({"input": {}}))
-    assert [r.id for r in results] == [
-        "CELL_OVER_VOLTAGE", "CELL_UNDER_VOLTAGE", "CELL_IMBALANCE", "DISCHARGE_OVER_CURRENT", "CHARGE_OVER_CURRENT",
-        "TEMP_PACK", "PI_LINK", "BMS_LINK", "SENSOR_FAULT",
-    ]
+    results, _ = AlertRuleEngine(settings.thresholds, settings.battery).evaluate(case_inputs({}))
+    assert [r.id for r in results] == RULE_IDS
+
+
+def test_each_rule_shows_its_limits_and_the_bms_trip_setting():
+    engine = AlertRuleEngine(settings.thresholds, settings.battery)
+    results, _ = engine.evaluate(case_inputs({"pack_current": -2.0, "groups": [3.61, 3.55, 3.55, 3.55], "bms_cells": None}), RuleState(), 0.0)
+    results, _ = engine.evaluate(case_inputs({"pack_current": -2.0, "groups": [3.61, 3.55, 3.55, 3.55], "bms_cells": None}), _, 30.0)
+    by_id = {r.id: r for r in results}
+    cell = by_id["CELL_OVER_VOLTAGE"]
+    assert cell.state == "INFO" and cell.pack_state == "CHARGE" and cell.limit_key == "cell_over_voltage_charging_v"
+    assert cell.threshold_label == "charging: info ≥ 3.60 V · warning ≥ 3.67 V · critical ≥ 3.70 V"
+    assert cell.bms_trip_label == "3.65 V" and "Top of charge / balancing" in cell.explanation
+    assert by_id["PACK_UNDER_VOLTAGE"].bms_trip_label == "10.00 V"
+    assert by_id["CHARGE_OVER_CURRENT"].bms_trip_label == "10.0 A" and by_id["DISCHARGE_OVER_CURRENT"].bms_trip_label == "20.0 A"
+    assert by_id["CELL_IMBALANCE"].bms_trip_label == "300 mV"
+    assert by_id["TEMP_PACK"].bms_trip_label == "50 °C"  # charging: the DALY's charge over-temperature
+    assert by_id["SOH_LEVEL"].bms_trip_label == ""  # the BMS has no SoH limit
+    assert by_id["BMS_SOC"].threshold_label == "warning < 20 % · critical < 10 % · info ≥ 100 %"
+
+
+def test_a_pending_raise_says_when_it_will_show():
+    engine = AlertRuleEngine(settings.thresholds, settings.battery)
+    results, state = engine.evaluate(case_inputs({"pack_current": 16.0}), RuleState(), 0.0)
+    results, state = engine.evaluate(case_inputs({"pack_current": 16.0}), state, 6.0)
+    dsg = next(r for r in results if r.id == "DISCHARGE_OVER_CURRENT")
+    assert dsg.state == "PASS" and dsg.pending_label == "warning in 4 s"
+
+
+def test_re_judging_the_last_packet_does_not_add_it_to_the_histories_again():
+    engine = AlertRuleEngine(settings.thresholds, settings.battery)
+    _, state = engine.evaluate(case_inputs({}), RuleState(), 0.0)
+    _, again = engine.evaluate(case_inputs({}), state, 2.0, new_sample=False)
+    assert again.temps == state.temps
 
 
 def test_no_packet_at_all_is_not_evaluated_except_the_pi_link():
     from app.telemetry.ingestion import rule_inputs_for
 
-    results = AlertRuleEngine(settings.thresholds, settings.battery).evaluate(rule_inputs_for(None, None, None))
+    results, _ = AlertRuleEngine(settings.thresholds, settings.battery).evaluate(rule_inputs_for(None, None, None))
     by_id = {r.id: r.state for r in results}
     assert by_id.pop("PI_LINK") == "WARNING"
     assert set(by_id.values()) == {"NOT_EVALUATED"}
 
 
-def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: TestClient):
+def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: TestClient, rule_clock):
+    # 16 A discharge (warning > 15 A) must hold 10 s (the current debounce) before it raises
+    first = build_simulated_packet(seq=6, soc_pct=60.0)
+    first["pack_current"] = 16.0
     pkt = build_simulated_packet(seq=7, soc_pct=60.0)
-    pkt["pack_current"] = 8.5
+    pkt["pack_current"] = 16.2
     with client.websocket_connect("/ws/telemetry") as ws:
         handshake = ws.receive_json()
         assert set(handshake["data"]) >= {"system_id", "active_source", "freshness", "ml_status", "bms_status", "link", "time_sync"}
+        res = client.post("/api/v1/telemetry/ingest", json=first).json()
+        pending = {r["id"]: r for r in ws.receive_json()["data"]["rules"]}["DISCHARGE_OVER_CURRENT"]
+        assert pending["state"] == "PASS" and pending["pending_label"] == "warning in 10 s"  # not yet
+        for _ in range(res["new_alerts"]):
+            assert ws.receive_json()["data"]["rule_id"] != "DISCHARGE_OVER_CURRENT"
+        rule_clock.advance(10.0)
         res = client.post("/api/v1/telemetry/ingest", json=pkt).json()
         assert res["accepted"] is True
         telemetry = ws.receive_json()
         assert telemetry["event"] == "telemetry"
         rules = {r["id"]: r for r in telemetry["data"]["rules"]}
         assert rules["DISCHARGE_OVER_CURRENT"]["state"] == "WARNING"
+        assert rules["DISCHARGE_OVER_CURRENT"]["bms_trip_label"] == "20.0 A"
         hottest_key = max(pkt["temperatures"], key=lambda k: pkt["temperatures"][k])
         assert rules["TEMP_PACK"]["target_kind"] == "PROBE"
         assert rules["TEMP_PACK"]["target_id"] == settings.thresholds.probe_ids[hottest_key]  # the hottest probe
@@ -210,8 +291,9 @@ def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: Te
     assert dsg["severity"] == "WARNING" and dsg["state"] == "WARNING" and dsg["data_source"] == "SIMULATION"
 
     # the same level on the next packet is not a new event (stored on transitions only)
+    rule_clock.advance(1.0)
     pkt2 = build_simulated_packet(seq=8, soc_pct=60.0)
-    pkt2["pack_current"] = 8.4
+    pkt2["pack_current"] = 15.4
     client.post("/api/v1/telemetry/ingest", json=pkt2)
     events = client.get("/api/v1/diagnostics/events").json()
     assert [e["rule_id"] for e in events["stored_events"]].count("DISCHARGE_OVER_CURRENT") == 1
@@ -222,20 +304,33 @@ def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: Te
     # As built: no INA226, so the pack voltage and current are the DALY's own readings, and
     # the four probes are the DALY NTC probes (location not mapped).
     assert sensors["INA226"]["status"] == "NOT_FITTED" and sensors["INA226"]["pack_current_a"] is None
-    assert sensors["DALY"]["pack_current_a"] == 8.4 and sensors["DALY"]["current_sign_verified"] is False
+    assert sensors["DALY"]["pack_current_a"] == 15.4 and sensors["DALY"]["current_sign_verified"] is False
     assert sensors["TEMP-03"]["role"] == "BMS_NTC" and sensors["TEMP-03"]["interface"] == "DALY NTC (CAN)"
     assert sensors["TEMP-03"]["label"] == "BMS probe T3 (location not mapped)"
 
 
-def test_hysteresis_on_the_wire_a_value_hovering_at_the_limit_fires_once(client: TestClient):
+def test_hysteresis_on_the_wire_a_value_hovering_at_the_limit_fires_once(client: TestClient, rule_clock):
     now = datetime.now(timezone.utc)
-    for k, amps in enumerate([8.2, 7.98, 8.1, 7.95, 8.3, 7.97]):  # flapping around the 8 A warning
+    amps = [15.6, 15.6, 14.8, 15.2, 14.6, 15.3, 14.7, 15.1]  # flapping around the 15 A warning
+    for k, a in enumerate(amps):
         pkt = build_simulated_packet(seq=20 + k, soc_pct=60.0)
-        pkt["timestamp"] = (now - timedelta(seconds=10 - k)).isoformat()
-        pkt["pack_current"] = amps
+        pkt["timestamp"] = (now - timedelta(seconds=20 - k)).isoformat()
+        pkt["pack_current"] = a
         assert client.post("/api/v1/telemetry/ingest", json=pkt).status_code == 200
+        rule_clock.advance(10.0 if k == 0 else 1.0)
     events = client.get("/api/v1/diagnostics/events").json()["stored_events"]
+    # raised once after 10 s; it clears only below 14.5 A (0.5 A hysteresis), so it never flaps
     assert [e["rule_id"] for e in events].count("DISCHARGE_OVER_CURRENT") == 1
+
+
+def test_a_short_spike_is_not_stored(client: TestClient, rule_clock):
+    for k, a in enumerate([16.5, 16.5, 5.0]):  # 16.5 A for 5 s only: under the 10 s debounce
+        pkt = build_simulated_packet(seq=40 + k, soc_pct=60.0)
+        pkt["pack_current"] = a
+        client.post("/api/v1/telemetry/ingest", json=pkt)
+        rule_clock.advance(5.0)
+    events = client.get("/api/v1/diagnostics/events").json()["stored_events"]
+    assert "DISCHARGE_OVER_CURRENT" not in [e["rule_id"] for e in events]
 
 
 def test_coulomb_counting_soc_service():
