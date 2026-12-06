@@ -11,7 +11,16 @@ Flow
             Every stop sends "LOAD OFF".
 
 A build without load switching (``load_bank.fitted`` false in shared/hardware.json) cannot
-run a test: start is refused with that reason, and nothing is sent to the ESP32.
+run a LOAD_BANK test: start is refused with that reason, and nothing is sent to the ESP32.
+
+MANUAL tests (``manual=True``) need no load switching: no LOAD ON is sent; the operator
+connects a resistor load. The test ends COMPLETED when the lowest group reaches
+usage_tracking.manual_test_end_cell_v (2.9 V) or the BMS switches discharge off. The measured
+capacity is the Ah from the last detected full charge (app/services/pack_usage.py): Ah already
+discharged since that full charge when the test started, plus the Ah of the test. With no
+full charge detected the Ah is stored but no capacity or SoH is taken.
+
+Currents inside usage_tracking.current_dead_band_a count as 0 A in the integration.
 
 Under-voltage rules are excluded from the abort list on purpose: the critical under-voltage
 level (2.60 V per cell) lies above the 2.5 V cut-off, so a full discharge always crosses it
@@ -30,7 +39,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database.models import CapacityTestRunORM
-from app.diagnostics.alert_rules import CELL_UNDER_VOLTAGE
+from app.diagnostics.alert_rules import BMS_SOC, CELL_UNDER_VOLTAGE, PACK_UNDER_VOLTAGE
 from app.utils.clock import BackendClock, iso_from_ms
 from app.utils.logging_config import emit_log
 
@@ -38,8 +47,9 @@ STATUS_RUNNING = "RUNNING"
 STATUS_COMPLETED = "COMPLETED"
 STATUS_ABORTED = "ABORTED"
 
-# Rules whose CRITICAL level does not abort a test (see module docstring).
-NON_ABORTING_CRITICAL_RULES = frozenset({CELL_UNDER_VOLTAGE})
+# Rules whose CRITICAL level does not abort a test (see module docstring): the end of a
+# discharge test is meant to take the cells, the pack and the BMS SOC low.
+NON_ABORTING_CRITICAL_RULES = frozenset({CELL_UNDER_VOLTAGE, PACK_UNDER_VOLTAGE, BMS_SOC})
 # Samples further apart than this are not integrated (the link-loss abort handles gaps).
 MAX_INTEGRATION_GAP_S = 10.0
 CHECKPOINT_EVERY_S = 30.0
@@ -66,13 +76,30 @@ FIRMWARE_CUTOFF_REASONS = frozenset({"GROUP_CUTOFF", "PACK_CUTOFF"})
 FULL_START_SOC_PCT = 98.0
 
 
-def soh_of(status: str, ah: Optional[float], reference_ah: Optional[float], start_soc_pct: Optional[float]) -> Optional[float]:
-    """SoH only for a completed test that started full (or whose start SoC is unknown)."""
-    if status != STATUS_COMPLETED or not reference_ah or ah is None:
+KIND_LOAD_BANK = "LOAD_BANK"
+KIND_MANUAL = "MANUAL"
+
+
+def measured_capacity(kind: str, status: str, ah: Optional[float], start_soc_pct: Optional[float],
+                      ah_before_start: Optional[float]) -> Optional[float]:
+    """Capacity from full, or None. LOAD_BANK: a completed test that started full (or whose start
+    SoC is unknown). MANUAL: a completed test after a detected full charge."""
+    if status != STATUS_COMPLETED or ah is None:
         return None
+    if kind == KIND_MANUAL:
+        return None if ah_before_start is None else round(ah_before_start + ah, 4)
     if start_soc_pct is not None and start_soc_pct < FULL_START_SOC_PCT:
         return None
-    return round(ah / reference_ah * 100.0, 2)
+    return round(ah, 4)
+
+
+def soh_of(status: str, ah: Optional[float], reference_ah: Optional[float], start_soc_pct: Optional[float],
+           kind: str = KIND_LOAD_BANK, ah_before_start: Optional[float] = None) -> Optional[float]:
+    """SoH = measured capacity / reference, only when the capacity is measured from full."""
+    capacity = measured_capacity(kind, status, ah, start_soc_pct, ah_before_start)
+    if capacity is None or not reference_ah:
+        return None
+    return round(capacity / reference_ah * 100.0, 2)
 
 
 @dataclass
@@ -99,6 +126,9 @@ class _Run:
     cycles_at_start: Optional[float] = None
     bms_cycles_at_start: Optional[int] = None
     start_soc_pct: Optional[float] = None
+    kind: str = KIND_LOAD_BANK
+    ah_before_start: Optional[float] = None
+    last_lowest: Optional[float] = None
 
 
 def downsample_curve(curve: List[Dict[str, float]], limit: int = STORED_CURVE_POINTS) -> List[List[float]]:
@@ -127,6 +157,8 @@ class Sample:
     cell_temps: List[float]
     critical_rule_ids: List[str]
     source: str
+    # DALY discharge MOSFET (False = the BMS has switched discharge off); None when not reported.
+    dsg_mos: Optional[bool] = None
 
 
 class CapacityTestService:
@@ -164,7 +196,7 @@ class CapacityTestService:
 
     def _summary(self, run: _Run, status: str, ended_ms: Optional[int], reason: Optional[str]) -> Dict[str, object]:
         duration_s = ((run.last_ts_ms or run.started_ms) - run.started_ms) / 1000.0
-        soh = soh_of(status, run.ah, run.reference_capacity_ah, run.start_soc_pct)
+        soh = soh_of(status, run.ah, run.reference_capacity_ah, run.start_soc_pct, run.kind, run.ah_before_start)
         return {
             "test_id": run.test_id,
             "pack_id": settings.battery.pack_id,
@@ -188,9 +220,13 @@ class CapacityTestService:
             "cycles_at_start": run.cycles_at_start,
             "start_soc_pct": run.start_soc_pct,
             "bms_cycles_at_start": run.bms_cycles_at_start,
+            "kind": run.kind,
+            "ah_before_start": None if run.ah_before_start is None else round(run.ah_before_start, 4),
+            "measured_capacity_ah": measured_capacity(run.kind, status, run.ah, run.start_soc_pct, run.ah_before_start),
         }
 
-    def _write(self, summary: Dict[str, object], create: bool = False, curve: Optional[List[Dict[str, float]]] = None) -> None:
+    def _write(self, summary: Dict[str, object], create: bool = False, curve: Optional[List[Dict[str, float]]] = None,
+               label: Optional[Dict[str, object]] = None) -> None:
         db = self._session_factory()
         try:
             row = None if create else db.get(CapacityTestRunORM, summary["test_id"])
@@ -202,16 +238,19 @@ class CapacityTestService:
                 "end_voltage", "min_cell_voltage", "ah_integrated", "wh_integrated", "duration_s",
                 "mean_temp_c", "sample_count", "reference_capacity_ah", "data_source",
                 "load_commanded", "notes", "cycles_at_start", "bms_cycles_at_start", "start_soc_pct",
+                "kind", "ah_before_start", "measured_capacity_ah",
             ):
                 setattr(row, key, summary[key])
             if curve is not None:
                 row.curve_json = json.dumps(downsample_curve(curve))
-            if summary["status"] == STATUS_COMPLETED:
-                from app.ml.pack_history import measure_cycle
+            if label is not None and summary["measured_capacity_ah"] is not None:
+                from app.services import pack_usage
 
-                observation = measure_cycle(db, row)
-                if observation is not None:
-                    db.merge(observation)
+                pack_usage.add_label(
+                    db, pack_usage.LABEL_MANUAL if summary["kind"] == KIND_MANUAL else pack_usage.LABEL_LOAD_BANK,
+                    label["at_ms"], float(summary["measured_capacity_ah"]), end_min_cell_v=summary["min_cell_voltage"],
+                    end_current_a=label.get("current_a"), test_id=str(summary["test_id"]), note=str(summary["stop_reason"] or ""),
+                )
             db.commit()
         finally:
             db.close()
@@ -228,19 +267,21 @@ class CapacityTestService:
         cycles_at_start: Optional[float] = None,
         bms_cycles_at_start: Optional[int] = None,
         start_soc_pct: Optional[float] = None,
+        manual: bool = False,
+        ah_before_start: Optional[float] = None,
     ) -> Dict[str, object]:
         with self._lock:
             if self._run is not None:
                 raise CapacityTestError(f"Capacity test {self._run.test_id} is already running.")
-            if not self._load_bank_fitted():
+            if not manual and not self._load_bank_fitted():
                 raise CapacityTestError(LOAD_BANK_NOT_FITTED)
             if not link_connected:
                 raise CapacityTestError("No live telemetry from the ESP32: the test needs a working link.")
             blocking = [r for r in active_critical_rule_ids if r not in NON_ABORTING_CRITICAL_RULES]
             if blocking:
                 raise CapacityTestError(f"Critical alert active ({', '.join(sorted(blocking))}): clear it first.")
-            bridge = self._bridge_connected()
-            if not bridge and active_source != "SIMULATION":
+            bridge = self._bridge_connected() and not manual
+            if not manual and not bridge and active_source != "SIMULATION":
                 raise CapacityTestError(
                     "The load bank can only be switched over the USB serial bridge, which is not connected."
                 )
@@ -259,6 +300,8 @@ class CapacityTestService:
                 cycles_at_start=cycles_at_start,
                 bms_cycles_at_start=bms_cycles_at_start,
                 start_soc_pct=None if start_soc_pct is None else round(float(start_soc_pct), 1),
+                kind=KIND_MANUAL if manual else KIND_LOAD_BANK,
+                ah_before_start=None if ah_before_start is None else float(ah_before_start),
             )
             if bridge:
                 if not self._send_command(f"LOAD ON {test_id}"):
@@ -273,7 +316,7 @@ class CapacityTestService:
                 if run.load_commanded:
                     self._send_command("LOAD OFF")
                 raise
-        emit_log("CAPACITY_TEST", f"Started {test_id} (load commanded: {run.load_commanded})")
+        emit_log("CAPACITY_TEST", f"Started {test_id} ({run.kind}, load commanded: {run.load_commanded})")
         self._notify(summary)
         return summary
 
@@ -285,7 +328,10 @@ class CapacityTestService:
                 return None
             self._run = None
             ended_ms = run.last_ts_ms or self._clock.now_ms()
-            if status == STATUS_COMPLETED and run.start_soc_pct is not None and run.start_soc_pct < FULL_START_SOC_PCT:
+            if status == STATUS_COMPLETED and run.kind == KIND_MANUAL and run.ah_before_start is None:
+                reason = f"{reason} · no full charge was detected before the test, so no capacity or SoH is taken"
+            elif (status == STATUS_COMPLETED and run.kind != KIND_MANUAL and run.start_soc_pct is not None
+                  and run.start_soc_pct < FULL_START_SOC_PCT):
                 reason = (
                     f"{reason} · started at {run.start_soc_pct:.0f} % SoC, so this is not the full capacity "
                     "and no SoH is taken"
@@ -293,8 +339,9 @@ class CapacityTestService:
             if run.load_commanded:
                 self._send_command("LOAD OFF")
             summary = self._summary(run, status, ended_ms, reason)
+            label = {"at_ms": ended_ms, "current_a": run.last_current} if status == STATUS_COMPLETED else None
             try:
-                self._write(summary, curve=run.curve)
+                self._write(summary, curve=run.curve, label=label)
             except Exception as exc:  # noqa: BLE001
                 emit_log("CAPACITY_TEST", f"Could not store result of {run.test_id}: {exc}", level="ERROR")
         emit_log("CAPACITY_TEST", f"{run.test_id} {status}: {reason} ({summary['ah_integrated']} Ah)")
@@ -319,7 +366,7 @@ class CapacityTestService:
             run = self._run
             if run is None:
                 return None
-            v, i = sample.pack_voltage, sample.pack_current
+            v, i = sample.pack_voltage, settings.usage.dead_banded(sample.pack_current)
             if run.last_ts_ms is not None and i is not None and run.last_current is not None:
                 dt_s = (sample.ts_ms - run.last_ts_ms) / 1000.0
                 if 0 < dt_s <= MAX_INTEGRATION_GAP_S:
@@ -350,15 +397,20 @@ class CapacityTestService:
             critical = [r for r in sample.critical_rule_ids if r not in NON_ABORTING_CRITICAL_RULES]
             pack_cut = settings.battery.pack_cutoff_voltage_v
             cell_cut = settings.battery.cell_cutoff_voltage_v
+            if run.kind == KIND_MANUAL:
+                cell_cut = max(cell_cut, settings.usage.manual_test_end_cell_v)
             reached_pack = v is not None and v <= pack_cut
             reached_cell = lowest is not None and lowest <= cell_cut
+            bms_cut = run.kind == KIND_MANUAL and sample.dsg_mos is False
             checkpoint = sample.ts_ms - run.last_checkpoint_ms >= CHECKPOINT_EVERY_S * 1000
             if checkpoint:
                 run.last_checkpoint_ms = sample.ts_ms
-            progress = None if (critical or reached_pack or reached_cell) else self._summary(run, STATUS_RUNNING, None, None)
+            progress = None if (critical or reached_pack or reached_cell or bms_cut) else self._summary(run, STATUS_RUNNING, None, None)
 
         if critical:
             return self._finish(STATUS_ABORTED, f"Critical alert: {', '.join(sorted(set(critical)))}")
+        if bms_cut and not (reached_pack or reached_cell):
+            return self._finish(STATUS_COMPLETED, "Cut-off reached (the BMS switched discharge off)")
         if reached_pack or reached_cell:
             what = f"pack {v:.2f} V <= {pack_cut:.1f} V" if reached_pack else f"lowest cell {lowest:.3f} V <= {cell_cut:.2f} V"
             return self._finish(STATUS_COMPLETED, f"Cut-off reached ({what})")
@@ -423,7 +475,8 @@ class CapacityTestService:
 
     @staticmethod
     def _row_summary(r: CapacityTestRunORM) -> Dict[str, object]:
-        soh = soh_of(r.status, r.ah_integrated, r.reference_capacity_ah, r.start_soc_pct)
+        kind = r.kind or KIND_LOAD_BANK
+        soh = soh_of(r.status, r.ah_integrated, r.reference_capacity_ah, r.start_soc_pct, kind, r.ah_before_start)
         return {
             "test_id": r.test_id,
             "pack_id": r.pack_id,
@@ -447,6 +500,9 @@ class CapacityTestService:
             "cycles_at_start": r.cycles_at_start,
             "bms_cycles_at_start": r.bms_cycles_at_start,
             "start_soc_pct": r.start_soc_pct,
+            "kind": kind,
+            "ah_before_start": r.ah_before_start,
+            "measured_capacity_ah": measured_capacity(kind, r.status, r.ah_integrated, r.start_soc_pct, r.ah_before_start),
         }
 
     def list_runs(self, db: Session, limit: int = 100) -> List[Dict[str, object]]:
