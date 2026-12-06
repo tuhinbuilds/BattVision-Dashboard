@@ -5,6 +5,8 @@ Modular State of Charge (SoC) Estimation Service using Coulomb Counting.
 - Does NOT assume pack voltage alone provides reliable LiFePO4 SoC.
 - Reference capacity, full-charge voltage and charger taper current come from
   shared/hardware.json (18 Ah and 14.6 V for the 4S3P pack).
+- Currents inside usage_tracking.current_dead_band_a (0.3 A) count as 0, so the DALY's
+  -0.2 A reading at rest does not push the estimate upward while the pack is idle.
 """
 from __future__ import annotations
 
@@ -63,7 +65,9 @@ class CoulombCountingSoCService:
         positive_is_discharge: bool = True,
         full_charge_voltage_v: float = settings.battery.pack_full_charge_voltage_v,
         taper_stop_current_a: float = settings.charger.taper_stop_current_a,
+        current_dead_band_a: float = settings.usage.current_dead_band_a,
     ) -> None:
+        self.current_dead_band_a = current_dead_band_a
         self.full_charge_voltage_v = full_charge_voltage_v
         self.taper_stop_current_a = taper_stop_current_a
         self.reference_capacity_ah = reference_capacity_ah
@@ -161,6 +165,8 @@ class CoulombCountingSoCService:
             dt_sec = (ts - st.last_ts).total_seconds()
             if 0 < dt_sec <= 300:
                 corrected_i = pack_current_a - self.current_offset_a
+                if abs(corrected_i) < self.current_dead_band_a:
+                    corrected_i = 0.0  # idle: sensor noise is not charge
                 signed_discharge_a = corrected_i if self.positive_is_discharge else -corrected_i
                 delta_ah = signed_discharge_a * (dt_sec / 3600.0)
                 delta_soc = (delta_ah / self.reference_capacity_ah) * 100.0

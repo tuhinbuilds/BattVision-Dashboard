@@ -19,13 +19,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database.models import DiagnosticEventORM, TelemetryRecordORM
-from app.diagnostics.alert_rules import CRITICAL, WARNING, AlertRuleResult, AlertRuleTracker, RuleInputs
+from app.diagnostics.alert_rules import CRITICAL, WARNING, AlertRuleResult, AlertRuleTracker, HealthInputs, RuleInputs
 from app.schemas.telemetry import DataSourceType, TelemetryPacketV1
 from app.telemetry.soc_service import CoulombCountingSoCService
 from app.utils.clock import MIN_PLAUSIBLE_TIME, BackendClock, epoch_ms, parse_iso_utc
@@ -69,27 +69,42 @@ def rule_inputs_for(
     packet: Optional[TelemetryPacketV1],
     stream_age_s: Optional[float],
     bms_age_s: Optional[float],
+    health: Optional[HealthInputs] = None,
 ) -> RuleInputs:
     """The alert rules' view of a packet (None = no packet ever received)."""
+    health = health or HealthInputs()
     if packet is None:
-        return RuleInputs(None, None, None, [], [], {}, (None, None, None), None, False, None)
+        return RuleInputs(None, None, None, [], [], {}, (None, None, None), None, False, None, health=health)
     stream_up = stream_age_s is not None and stream_age_s <= settings.thresholds.pi_link_lost_seconds
     if not stream_up:
         # Link lost: the last packet is history, not a reading. Only the link rules are judged;
         # the value rules become NOT_EVALUATED, as on the dashboard, whose values show "--".
-        return RuleInputs(packet.source.value, None, None, [], [], {}, (None, None, None), stream_age_s, False, bms_age_s)
+        return RuleInputs(packet.source.value, None, None, [], [], {}, (None, None, None), stream_age_s, False, bms_age_s,
+                          health=health)
     acc = packet.accelerometer
+    bms = packet.bms
+    has_bms = bms is not None and bms.has_frame()
+    vib_rms, _ = vibration_of(packet)
     return RuleInputs(
         source=packet.source.value,
         pack_voltage=packet.pack_voltage,
         pack_current=packet.pack_current,
         group_voltages=list(group_voltages_of(packet) or []),
-        bms_cell_voltages=list(packet.bms.cell_voltages or []) if packet.bms is not None else [],
+        bms_cell_voltages=list(bms.cell_voltages or []) if bms is not None else [],
         temperatures=dict(packet.temperatures),
         accel=(acc.x, acc.y, acc.z),
         stream_age_s=stream_age_s,
         stream_up=True,
         bms_age_s=bms_age_s,
+        bms_present=has_bms,
+        bms_soc=bms.soc if has_bms else None,
+        bms_state=bms.state if has_bms else None,
+        chg_mos=bms.chg_mos if has_bms else None,
+        dsg_mos=bms.dsg_mos if has_bms else None,
+        protection_flags=list(bms.protection_flags) if has_bms else None,
+        fault_code=bms.fault_code if has_bms else None,
+        vib_rms_g=vib_rms,
+        health=health,
     )
 
 
@@ -137,6 +152,10 @@ class TelemetryIngestionService:
         # (device_id, rule_id) -> WARNING / CRITICAL for rules currently firing
         self.active_rules: Dict[Tuple[str, str], str] = {}
         self.last_bms_frame_monotonic: Optional[float] = None
+        # SoH / internal-resistance inputs for the rules, refreshed by the maintenance job
+        self.health_inputs: HealthInputs = HealthInputs()
+        # Clock of the rules' debounce timers and 2-minute windows (tests replace it).
+        self.rule_clock: Callable[[], float] = time.monotonic
         self.accepted_count: int = 0
         self.rejected_count: int = 0
         self.duplicate_count: int = 0
@@ -163,7 +182,9 @@ class TelemetryIngestionService:
         with self._lock:
             packet = self.last_packet
             device = packet.device_id if packet is not None else "NO-DEVICE"
-            results, started = self.rules.preview(device, rule_inputs_for(packet, self.freshness_age_seconds(), self.bms_age_seconds()))
+            results, started, nxt = self.rules.preview(
+                device, rule_inputs_for(packet, self.freshness_age_seconds(), self.bms_age_seconds(), self.health_inputs),
+                self.rule_clock(), new_sample=False)
             if db is not None:
                 now_iso = self.clock.now().isoformat()
                 for tr in started:
@@ -182,7 +203,7 @@ class TelemetryIngestionService:
                         )
                     )
                 db.commit()
-                self.rules.commit(device, results)
+                self.rules.commit(device, results, nxt)
                 for key in [k for k in self.active_rules if k[0] == device]:
                     del self.active_rules[key]
                 self.active_rules.update({(device, r.id): r.state for r in results if r.state in (WARNING, CRITICAL)})
@@ -344,7 +365,8 @@ class TelemetryIngestionService:
         # firing or changes level.
         has_bms_frame = packet.bms is not None and packet.bms.has_frame()
         bms_age = 0.0 if has_bms_frame else self.bms_age_seconds()
-        rule_results, new_alerts = self.rules.preview(packet.device_id, rule_inputs_for(packet, 0.0, bms_age))
+        rule_results, new_alerts, rule_state = self.rules.preview(
+            packet.device_id, rule_inputs_for(packet, 0.0, bms_age, self.health_inputs), self.rule_clock())
         triggered = [r for r in rule_results if r.state in (WARNING, CRITICAL)]
         now_active: Dict[Tuple[str, str], str] = {(packet.device_id, r.id): r.state for r in triggered}
         for tr in new_alerts:
@@ -376,7 +398,7 @@ class TelemetryIngestionService:
         self.soc_service.apply(soc_step)
         self.sequence_gap_count += gap
         self.last_sequence_by_device[packet.device_id] = packet.sequence
-        self.rules.commit(packet.device_id, rule_results)
+        self.rules.commit(packet.device_id, rule_results, rule_state)
         if has_bms_frame:
             self.last_bms_frame_monotonic = time.monotonic()
         for key in [k for k in self.active_rules if k[0] == packet.device_id]:

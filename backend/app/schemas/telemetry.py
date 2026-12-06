@@ -153,6 +153,14 @@ class CapacityTestStartSchema(StrictModel):
         default=settings.battery.pack_nominal_capacity_ah, gt=0, le=1000
     )
     notes: str = Field(default="", max_length=2000)
+    # True: no LOAD ON is sent; the operator connects a resistor load (builds without load
+    # switching). The test ends at usage_tracking.manual_test_end_cell_v or a BMS discharge cut.
+    manual: bool = False
+
+
+class CalibrationRollbackSchema(StrictModel):
+    """POST /api/v1/ml/calibration/rollback: make an earlier calibration version active."""
+    version: int = Field(ge=1)
 
 
 class TimeSyncSchema(StrictModel):

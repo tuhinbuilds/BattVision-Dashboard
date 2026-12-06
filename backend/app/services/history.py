@@ -2,7 +2,7 @@
 Long-running history on a Pi that is never wiped:
 
 - ``run_maintenance``: rolls complete minutes of raw telemetry into ``telemetry_minute``
-  (kept forever) and deletes raw rows older than the retention window (30 days by default).
+  (kept forever) and deletes raw rows older than the retention window (90 days by default).
 - ``aggregate``: min / mean / max per time bucket, from raw rows where they still exist and
   from the minute table for older ranges (buckets that are whole minutes only).
 - ``detect_cycles``: charge / discharge sessions from the sign of the measured current.
@@ -23,7 +23,8 @@ MINUTE_MS = 60_000
 MAX_BUCKETS = 5000
 # Integration and session detection
 MAX_SAMPLE_GAP_S = 10.0          # consecutive samples further apart are not integrated
-SESSION_CURRENT_THRESHOLD_A = 0.5  # |I| below this is "rest" (the 0.3 A electronics draw included)
+# |I| below this is "rest": the dead-band from shared/hardware.json (usage_tracking, 0.3 A)
+SESSION_CURRENT_THRESHOLD_A = settings.usage.current_dead_band_a
 SESSION_BREAK_GAP_S = 60.0       # a data gap this long ends a session
 SESSION_REST_END_S = 30.0        # this much continuous rest ends a session
 
@@ -56,6 +57,7 @@ def _charge_per_minute(rows: Iterable[Tuple[int, Optional[float]]]) -> Dict[int,
         if current is None:
             prev = None
             continue
+        current = settings.usage.dead_banded(current)
         if prev is not None:
             dt_s = (ts_ms - prev[0]) / 1000.0
             if 0 < dt_s <= MAX_SAMPLE_GAP_S:
@@ -417,10 +419,11 @@ def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float =
         temps_hs = [t for t in row[3 + len(cell_cols):] if t is not None]
         if prev is not None and (ts - prev[0]) / 1000.0 > SESSION_BREAK_GAP_S:
             close()
+        i = settings.usage.dead_banded(i)
         kind = None
-        if i is not None and i > SESSION_CURRENT_THRESHOLD_A:
+        if i is not None and i > 0:
             kind = "DISCHARGE"
-        elif i is not None and i < -SESSION_CURRENT_THRESHOLD_A:
+        elif i is not None and i < 0:
             kind = "CHARGE"
 
         if current is not None and kind is not None and kind != current.kind:
