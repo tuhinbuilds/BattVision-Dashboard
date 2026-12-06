@@ -211,10 +211,111 @@ class CapacityTestRunORM(Base):
     bms_cycles_at_start: Mapped[int | None] = mapped_column(Integer, nullable=True)  # DALY's own counter
     start_soc_pct: Mapped[float | None] = mapped_column(Float, nullable=True)  # SoC estimate at start (v5)
     curve_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # [[ah, v], ...] downsampled
+    # v7: LOAD_BANK (the backend switches the load) or MANUAL (the operator connects a resistor;
+    # no LOAD ON is sent). For MANUAL: Ah already discharged since the last detected full charge
+    # when the test started (null = no full charge seen), and the measured capacity from full.
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="LOAD_BANK")
+    ah_before_start: Mapped[float | None] = mapped_column(Float, nullable=True)
+    measured_capacity_ah: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class PackUsageORM(Base):
+    """
+    Running state of one pack's usage, integrated from stored hardware telemetry (schema v7).
+    Equivalent full cycles = discharge_ah / pack nominal capacity; charging never adds.
+    The window_* columns accumulate the open cycle window (until the EFC passes the next whole
+    number), so a restart loses nothing.
+    """
+    __tablename__ = "pack_usage"
+
+    pack_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    first_ts_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_ts_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_record_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_current_a: Mapped[float | None] = mapped_column(Float, nullable=True)  # dead-banded
+    last_raw_current_a: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_group_sum_v: Mapped[float | None] = mapped_column(Float, nullable=True)
+    discharge_ah: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    charge_ah: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    bms_cycles: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bms_cycles_first: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    windows_closed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_started_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    window_ir_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    window_t_sum: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    window_t_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_t_max: Mapped[float | None] = mapped_column(Float, nullable=True)
+    window_dod_sum: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    window_dod_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Resting imbalance of the open window (schema v8): sum / count of max - min group voltage
+    # in mV over samples with |I| below alerts.rest_current_a.
+    window_rest_imb_sum: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    window_rest_imb_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Discharge Ah of the open excursion (since the last charge); it ends at the next charge.
+    excursion_ah: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # Last detected full charge and the discharge Ah since then (null = no full charge, or
+    # charging happened after discharging began, so "from full" no longer holds).
+    full_at_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ah_since_full: Mapped[float | None] = mapped_column(Float, nullable=True)
+    updated_at: Mapped[str] = mapped_column(String(64), nullable=False, default=utc_now_iso)
+
+
+class PackCycleObservationORM(Base):
+    """
+    One model input per equivalent full cycle of everyday use (schema v7). ``ir_ohm`` is null
+    when the window had no valid load step; such a row is kept but not used by the model.
+    """
+    __tablename__ = "pack_cycle_observations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    pack_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    window: Mapped[int] = mapped_column(Integer, nullable=False)  # 1, 2, ... (EFC passed)
+    cycle: Mapped[float] = mapped_column(Float, nullable=False)  # max(EFC, BMS counter)
+    efc: Mapped[float] = mapped_column(Float, nullable=False)
+    bms_cycles: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cycles_while_unmonitored: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    started_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ended_ms: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    ir_ohm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ir_steps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ir_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tavg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tmax: Mapped[float | None] = mapped_column(Float, nullable=True)
+    avg_dod_pct: Mapped[float | None] = mapped_column(Float, nullable=True)  # not a model input
+    dod_excursions: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Mean resting imbalance (max - min group voltage, |I| < alerts.rest_current_a) in the
+    # window, and how many samples it averages (schema v8; null for older rows). Not a model input.
+    rest_imbalance_mv: Mapped[float | None] = mapped_column(Float, nullable=True)
+    rest_imbalance_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    __table_args__ = (Index("uq_pack_cycle_window", "pack_id", "window", unique=True),)
+
+
+class CapacityLabelORM(Base):
+    """
+    A measured capacity (schema v7): from a manual or load-bank capacity test, or automatic
+    (full charge, then discharge to the label end voltage under load). Never from the BMS SoC.
+    """
+    __tablename__ = "capacity_labels"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    pack_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)  # MANUAL_TEST | LOAD_BANK_TEST | AUTO_FULL_TO_CUTOFF
+    at_ms: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    capacity_ah: Mapped[float] = mapped_column(Float, nullable=False)
+    reference_capacity_ah: Mapped[float] = mapped_column(Float, nullable=False)
+    efc: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cycle: Mapped[float | None] = mapped_column(Float, nullable=True)
+    full_at_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    end_min_cell_v: Mapped[float | None] = mapped_column(Float, nullable=True)
+    end_current_a: Mapped[float | None] = mapped_column(Float, nullable=True)
+    test_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="")
 
 
 class CycleMeasurementORM(Base):
-    """Internal ML inputs retained after the raw telemetry expires."""
+    """Per-test ML inputs of schema v4-v6 (completed capacity tests). Kept for old databases;
+    since v7 the model reads pack_cycle_observations instead."""
     __tablename__ = "ml_cycle_measurements"
 
     test_id: Mapped[str] = mapped_column(String(64), primary_key=True)

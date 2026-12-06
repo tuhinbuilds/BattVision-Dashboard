@@ -10,7 +10,7 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from app.config import settings
 from app.utils.logging_config import emit_log
 
-DB_SCHEMA_VERSION = 6
+DB_SCHEMA_VERSION = 8
 
 
 class Base(DeclarativeBase):
@@ -123,6 +123,43 @@ def _migrate_to_v6(conn) -> None:
             conn.execute(text(f"ALTER TABLE telemetry_records ADD COLUMN {name} {sql_type}"))
 
 
+_V7_CAPACITY_COLUMNS = {
+    "kind": "VARCHAR(16) NOT NULL DEFAULT 'LOAD_BANK'",
+    "ah_before_start": "FLOAT",
+    "measured_capacity_ah": "FLOAT",
+}
+
+
+def _migrate_to_v7(conn) -> None:
+    """Manual capacity tests. The new tables (pack_usage, pack_cycle_observations,
+    capacity_labels) come from create_all; old runs are LOAD_BANK runs."""
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(capacity_test_runs)"))}
+    for name, sql_type in _V7_CAPACITY_COLUMNS.items():
+        if columns and name not in columns:
+            conn.execute(text(f"ALTER TABLE capacity_test_runs ADD COLUMN {name} {sql_type}"))
+
+
+_V8_COLUMNS = {
+    "pack_usage": {
+        "window_rest_imb_sum": "FLOAT NOT NULL DEFAULT 0",
+        "window_rest_imb_n": "INTEGER NOT NULL DEFAULT 0",
+    },
+    "pack_cycle_observations": {
+        "rest_imbalance_mv": "FLOAT",
+        "rest_imbalance_n": "INTEGER NOT NULL DEFAULT 0",
+    },
+}
+
+
+def _migrate_to_v8(conn) -> None:
+    """Resting imbalance per cycle observation. Older observations keep null (never 0)."""
+    for table, cols in _V8_COLUMNS.items():
+        columns = {row[1] for row in conn.execute(text(f"PRAGMA table_info({table})"))}
+        for name, sql_type in cols.items():
+            if columns and name not in columns:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))
+
+
 def init_database(target_engine=None) -> None:
     """Creates all SQLite tables, applies migrations and records the schema version idempotently."""
     from app.database import models  # noqa: F401
@@ -145,6 +182,8 @@ def init_database(target_engine=None) -> None:
         _migrate_to_v4(conn)
         _migrate_to_v5(conn)
         _migrate_to_v6(conn)
+        _migrate_to_v7(conn)
+        _migrate_to_v8(conn)
         for version in range(1, DB_SCHEMA_VERSION + 1):
             conn.execute(
                 text(
