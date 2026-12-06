@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import ValidationError
 from sqlalchemy import desc, func
@@ -22,16 +23,18 @@ from app.database.models import (
     TelemetryMinuteORM,
     TelemetryRecordORM,
 )
+from app.ml import calibration
 from app.ml.dataset_replay import dataset_replay_status
-from app.ml.pack_history import completed_pack_tests, cycle_history
+from app.ml.pack_history import cycle_history
 from app.schemas.telemetry import (
+    CalibrationRollbackSchema,
     CapacityTestStartSchema,
     DataSourceType,
     ExperimentCreateSchema,
     TelemetryPacketV1,
     TimeSyncSchema,
 )
-from app.services import history
+from app.services import history, pack_export, pack_usage
 from app.services.capacity_tests import STATUS_COMPLETED, CapacityTestError
 from app.services.state_store import state_store
 from app.telemetry.ingestion import IngestionError
@@ -151,14 +154,16 @@ def get_hardware_config() -> Dict[str, Any]:
 def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
     total_records = db.query(func.count(TelemetryRecordORM.id)).scalar() or 0
     minute_rows = db.query(func.count(TelemetryMinuteORM.minute_ms)).scalar() or 0
-    pack_tests = completed_pack_tests(db)
-    latest_completed = pack_tests[-1] if pack_tests else None
-    ml = _pack_ml_status(db, pack_tests)
+    rows = cycle_history(db)
+    label = pack_usage.latest_label(db)
+    ml = _pack_ml_status(db, rows)
     rul = state_store.rul_service.evaluate(
-        validated_ageing_records=len(pack_tests), model_deployed=bool(ml["deployed"]),
+        validated_ageing_records=len(rows), model_deployed=bool(ml["deployed"]),
     )
     if ml["rul_cycles"] is not None:
-        rul.update(available=True, status="ESTIMATED", remaining_cycles=ml["rul_cycles"], note=ml["note"])
+        rul.update(available=True, status="ESTIMATED", remaining_cycles=ml["rul_cycles"], note=ml["note"],
+                   stage=ml.get("stage"), confidence=ml.get("confidence"),
+                   mae_band_cycles=ml.get("rul_mae_band_cycles"))
     else:
         rul["note"] = ml["note"]
     completed_count = (
@@ -198,11 +203,15 @@ def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
         "bms": state_store.bms_adapter.get_status(),
         "edge_metrics": state_store.edge_metrics.read_metrics(),
         "soc": asdict(state_store.soc_service.snapshot()),
-        "soh": state_store.soh_service.evaluate_from_capacity_test(
-            measured_usable_capacity_ah=latest_completed.ah_integrated if latest_completed else None,
-            reference_capacity_ah=settings.battery.pack_nominal_capacity_ah,
-            validated=False,
-        ),
+        # Measured SoH: the latest capacity label (manual / load-bank test, or full -> cut-off).
+        "soh": {
+            **state_store.soh_service.evaluate_from_capacity_test(
+                measured_usable_capacity_ah=label.capacity_ah if label else None,
+                reference_capacity_ah=settings.battery.pack_nominal_capacity_ah,
+                validated=False,
+            ),
+            "label": pack_usage.label_dict(label) if label else None,
+        },
         "rul": rul,
         "ml": ml,
         "capacity_test_running": state_store.capacity.running_id,
@@ -615,10 +624,13 @@ async def start_capacity_test(
         rule_id for (_dev, rule_id), severity in state_store.ingestion.active_rules.items() if severity == "CRITICAL"
     ]
     last = state_store.ingestion.last_packet
-    # Where the pack is in its life: equivalent full cycles from the stored throughput, and
+    # Where the pack is in its life: equivalent full cycles (app/services/pack_usage.py), and
     # the DALY's own counter when it reports one.
-    efc = await run_in_threadpool(history.equivalent_full_cycles, db)
+    usage = await run_in_threadpool(pack_usage.usage_status, db)
+    efc = usage["efc"]
     bms_cycles = last.bms.cycles if last is not None and last.bms is not None else None
+    # A manual test measures capacity from the last detected full charge.
+    ah_before = await run_in_threadpool(pack_usage.full_charge_state, db) if body.manual else None
     try:
         summary = await run_in_threadpool(
             state_store.capacity.start,
@@ -631,6 +643,8 @@ async def start_capacity_test(
             efc,
             bms_cycles,
             state_store.soc_service.snapshot().soc_pct,
+            body.manual,
+            ah_before,
         )
     except CapacityTestError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
@@ -662,14 +676,65 @@ def get_ml_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
     return _pack_ml_status(db)
 
 
-def _pack_ml_status(db: Session, pack_tests=None) -> Dict[str, Any]:
+@router.get("/api/v1/pack/usage")
+def get_pack_usage(db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """Equivalent full cycles, the DALY counter, cycle observations and capacity labels."""
+    return pack_usage.usage_status(db)
+
+
+def _pack_ml_status(db: Session, rows=None) -> Dict[str, Any]:
+    """The model on this pack's cycle observations, from the first valid one, with this pack's
+    calibration applied when it is ON (app/ml/calibration.py)."""
     engine = state_store.ml_engine
-    if not engine.has_pack_models:
-        return engine.get_status()
-    if pack_tests is None:
-        pack_tests = completed_pack_tests(db)
-    rows = cycle_history(db, pack_tests) if len(pack_tests) >= 20 else []
-    return engine.get_status(rows)
+    if rows is None:
+        rows = cycle_history(db)
+    active = calibration.active(engine) if engine.has_pack_models else None
+    status = engine.get_status(rows if engine.has_pack_models else None, calibration=active)
+    status["observations_used"] = len(rows)
+    status["calibration"] = calibration.summary(engine, labels_available=calibration.label_count(db))
+    return status
+
+
+@router.get("/api/v1/ml/calibration")
+def get_ml_calibration(db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """This pack's calibration: the active version, every stored version and the change log."""
+    return calibration.summary(state_store.ml_engine, labels_available=calibration.label_count(db), full=True)
+
+
+@router.post("/api/v1/ml/calibration/refit")
+def refit_ml_calibration(db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """Refit now from the stored labels (adds a version only if the fit changes)."""
+    engine = state_store.ml_engine
+    pack_usage.update(db)
+    result = calibration.refit(db, engine, reason="manual")
+    return {"result": result, **calibration.summary(engine, labels_available=calibration.label_count(db), full=True)}
+
+
+@router.post("/api/v1/ml/calibration/rollback")
+def rollback_ml_calibration(body: CalibrationRollbackSchema, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    try:
+        calibration.rollback(state_store.ml_engine, body.version)
+    except calibration.CalibrationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    emit_log("ML", f"Calibration rolled back to version {body.version}")
+    return calibration.summary(state_store.ml_engine, labels_available=calibration.label_count(db), full=True)
+
+
+@router.get("/api/v1/ml/export")
+def export_pack_data(format: str = Query(default="json", pattern="^(json|csv)$"),
+                     db: Session = Depends(get_db)) -> Response:
+    """Every pack's cycle observations and capacity labels, for ml/train.py --pack-data."""
+    doc = pack_export.export(db, state_store.ml_engine.deployed_version())
+    stamp = backend_now_stamp()
+    if format == "csv":
+        return Response(pack_export.to_csv(doc), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="battvision-pack-data-{stamp}.csv"'})
+    return Response(json.dumps(doc, indent=1, allow_nan=False), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="battvision-pack-data-{stamp}.json"'})
+
+
+def backend_now_stamp() -> str:
+    return state_store.clock.now().strftime("%Y%m%d-%H%M%S")
 
 
 @router.get("/api/v1/logs")
