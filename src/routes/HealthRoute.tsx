@@ -8,6 +8,8 @@ import { useMemo } from 'react';
 import referenceRaw from '../data/reference_ageing.json';
 import { useDatasetReplay } from '../health/DatasetReplay';
 import { DatasetReplayHealth } from '../health/DatasetReplayHealth';
+import { chooseView, FIRST_OBSERVATION_NOTE, hardwareState, SHOW_LAB, useViewChoice } from '../health/healthView';
+import { HealthViewBar } from '../health/HealthViewBar';
 import { LifeLine } from '../health/LifeLine';
 import { LifeRing } from '../health/LifeRing';
 import { parseReference } from '../health/model';
@@ -15,27 +17,48 @@ import { ModelCardPanel, TestList, WearPanel } from '../health/Panels';
 import { sohTests, useHealthSummary } from '../health/summary';
 import { TestBay } from '../health/TestBay';
 import { useWear } from '../health/useWear';
+import { PackUsagePanel } from '../health/UsagePanel';
+import { usePackUsage } from '../health/usage';
 import { isValidNumber } from '../lib/format';
 import { useCapacityStore } from '../stores/capacityStore';
 import { LOAD_BANK_NOT_FITTED } from '../config/hardware';
 import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { useUiStore } from '../stores/uiStore';
+import { useNowEvery } from '../ui/hooks';
 import { PrintHeader, printReport } from '../ui/PrintHeader';
 
 const REFERENCE = parseReference(referenceRaw);
 
+/**
+ * Two views: "Live pack" (this battery) and "Lab replay (demo)" (a Severson held-out cell,
+ * SIMULATED). The hardware state picks one (src/health/healthView.ts); the person can override it
+ * for this session. The views never share numbers.
+ */
 export default function HealthRoute() {
   const replay = useDatasetReplay();
-  return replay
-    ? <DatasetReplayHealth key={`${replay.source}-${replay.card?.version}`} replay={replay} />
-    : <LiveHealthRoute />;
+  const mode = useMetaStore((s) => s.mode);
+  const link = useMetaStore((s) => s.backendLink);
+  const startedAt = useMetaStore((s) => s.sessionStartMs);
+  const now = useNowEvery(1000);
+  const state = hardwareState({ mode, link, startedAt }, now);
+  const [choice, choose] = useViewChoice(state);
+  const decision = chooseView(state, choice, !!replay);
+  return (
+    <>
+      <HealthViewBar decision={decision} replayAvailable={!!replay} onPick={choose} />
+      {decision.view === 'lab' && replay
+        ? <DatasetReplayHealth key={`${replay.source}-${replay.card?.version}`} replay={replay} />
+        : <LiveHealthRoute onShowLab={replay ? () => choose('lab') : null} />}
+    </>
+  );
 }
 
-function LiveHealthRoute() {
+function LiveHealthRoute({ onShowLab }: { onShowLab: (() => void) | null }) {
   const mode = useMetaStore((s) => s.mode);
   const reachable = useMetaStore((s) => !!s.backendHealth?.reachable);
   const summary = useHealthSummary();
+  const usage = usePackUsage();
   const wear = useWear();
   const current = useCapacityStore((s) => s.current);
   const history = useCapacityStore((s) => s.history);
@@ -47,24 +70,24 @@ function LiveHealthRoute() {
   const running = current?.status === 'RUNNING' ? current : null;
   const ringTests = useMemo(() => sohTests(history, mode), [history, mode]);
   const lineTests = useMemo(() => [...ringTests].sort((a, b) => a.startedAt - b.startedAt), [ringTests]);
-  const nowCycle = wear.cycles?.equivalentFullCycles ?? (isValidNumber(bmsCycles) ? bmsCycles : null);
+  const nowCycle = usage?.cycleNumber ?? wear.cycles?.equivalentFullCycles ?? (isValidNumber(bmsCycles) ? bmsCycles : null);
   const hw = useHardwareConfig();
-  // A capacity test needs a controlled discharge: without load switching in the build it
-  // cannot run, in DEMO either (DEMO simulates this build). Past tests stay listed below.
+  // Without load switching the Pi cannot run a load-bank test; on the real pack it runs a
+  // MANUAL one instead (no LOAD ON: the operator connects the resistor load). DEMO simulates
+  // this build, so it has neither. Past tests stay listed below.
   const noLoadBank = !hw.loadBank.fitted;
-  const canStart = !noLoadBank && (mode === 'DEMO' || reachable);
+  const manual = noLoadBank && mode === 'HARDWARE';
+  const canStart = manual ? reachable : !noLoadBank && (mode === 'DEMO' || reachable);
   const model = summary.model;
 
   const line =
     mode === 'DEMO'
       ? noLoadBank
-        ? 'Simulated pack. SoH needs a capacity test, which this build cannot run (no load switching); RUL needs a model. Both stay empty.'
+        ? 'Simulated pack. SoH needs a capacity test, which DEMO cannot run without load switching; RUL needs a model. Both stay empty.'
         : 'Simulated pack. SoH appears only after a simulated capacity test; RUL needs a model, so it stays empty.'
       : reachable
-      ? noLoadBank
-        ? 'SoH is estimated once a model is deployed; this build cannot run capacity tests. RUL appears only with a model.'
-        : 'SoH is measured by capacity tests, or estimated once a model is deployed. RUL appears only with a model.'
-      : 'Backend not connected: capacity tests, the model and the wear history live on the Raspberry Pi.';
+      ? 'This pack: the model estimates SoH and RUL from the first cycle observation, with its stage and confidence. Measured capacity (manual test or full charge → cut-off) is shown beside it.'
+      : 'Backend not connected: the pack’s cycles, observations, labels and the model live on the Raspberry Pi.';
 
   return (
     <div className="o-health2">
@@ -88,16 +111,27 @@ function LiveHealthRoute() {
               onClick={() => openBay('checklist')}
               disabled={!canStart || !handlers}
               aria-describedby={noLoadBank ? 'o-noload' : undefined}
-              title={noLoadBank ? LOAD_BANK_NOT_FITTED : canStart ? undefined : 'Needs the backend: the Pi runs the test'}
+              title={noLoadBank && !manual ? LOAD_BANK_NOT_FITTED : canStart ? undefined : 'Needs the backend: the Pi runs the test'}
             >
-              Start capacity test
+              {manual ? 'Start manual capacity test' : 'Start capacity test'}
             </button>
           )}
         </div>
         {noLoadBank && !running && (
-          <p className="o-health2__noload" id="o-noload" role="note">{LOAD_BANK_NOT_FITTED}</p>
+          <p className="o-health2__noload" id="o-noload" role="note">
+            {manual
+              ? `No load switching in this build: a manual test sends no LOAD ON. Connect the resistor load yourself; the Pi integrates Ah until the lowest group reaches ${hw.usage.manualTestEndCellV} V or the BMS switches discharge off.`
+              : LOAD_BANK_NOT_FITTED}
+          </p>
         )}
       </header>
+
+      {mode === 'HARDWARE' && usage && usage.observations.modelInputs === 0 && model.sohPct === null && (
+        <div className="o-health2__waiting" role="note">
+          <p>{FIRST_OBSERVATION_NOTE}. Nothing is estimated for this pack until then.</p>
+          {onShowLab && <button type="button" className="o-btn" data-sim onClick={onShowLab}>{SHOW_LAB}</button>}
+        </div>
+      )}
 
       <section className="o-life" aria-label="State of health and capacity over life">
         {running && !bay && (
@@ -127,6 +161,8 @@ function LiveHealthRoute() {
           </ul>
         </div>
       </section>
+
+      <PackUsagePanel usage={usage} />
 
       <WearPanel wear={wear} />
 

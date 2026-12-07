@@ -128,14 +128,3 @@ export function useDatasetReplay() {
 export function replayLabel(replay: Replay) {
   return `SIMULATED · ${(replay.source ?? 'Severson replay').replace('Severson dataset replay', 'Severson replay')}`;
 }
-
-export function DatasetReplayBanner() {
-  const replay = useDatasetReplay();
-  if (!replay) return null;
-  return (
-    <aside className="o-replay-banner" aria-label="Dataset replay mode">
-      <strong>{replayLabel(replay)}</strong>
-      {replay.error && <span> · {replay.error}</span>}
-    </aside>
-  );
-}

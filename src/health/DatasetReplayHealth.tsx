@@ -43,7 +43,7 @@ function ReplayChart({ frames, index, metric, source }: {
     : [low, (low + high) / 2, high];
   return (
     <figure className="o-replay-chart">
-      <figcaption><strong>{title}</strong><small>{source}</small></figcaption>
+      <figcaption><strong>{title} · SIMULATED</strong><small>{source}</small></figcaption>
       <svg ref={svgRef} style={{ '--u': unitsPerPx } as React.CSSProperties} viewBox="0 0 500 192" role="img" aria-label={`${source}. ${title}, actual and predicted through cycle ${current.cycle}`}>
         <text x={LEFT} y={12}>{isSoh ? 'SoH (%)' : 'RUL (cycles)'}</text>
         {ticks.map((value) => (
@@ -87,7 +87,7 @@ export function DatasetReplayHealth({ replay }: { replay: Replay }) {
   const summary = frame ? {
     soh: measurement(frame.prediction.soh_pct, 'SIMULATED', source, null),
     rul: measurement(frame.prediction.rul_cycles, 'SIMULATED', source, null),
-    basis: 'REPLAY' as const, test: null, eol: null, model: NO_MODEL,
+    basis: 'REPLAY' as const, measured: null, test: null, eol: null, model: NO_MODEL,
     errors: parseModelErrors(card?.errors),
   } : null;
   const errors = parseModelErrors(card?.errors);
@@ -97,11 +97,12 @@ export function DatasetReplayHealth({ replay }: { replay: Replay }) {
       <PrintHeader title="Health replay report" />
       <header className="o-health2__head">
         <div>
-          <h1 className="o-pagehead__title">Health</h1>
-          <p className="o-pagehead__line">{source}</p>
+          <h1 className="o-pagehead__title">Lab replay (demo)</h1>
+          <p className="o-pagehead__line">A Severson held-out lab cell replayed through the models, not this pack. Every number and chart here is SIMULATED.</p>
         </div>
         <button type="button" className="o-btn" onClick={printReport}>Print report</button>
       </header>
+      <p className="o-replay-banner" role="note"><b>SIMULATED</b> {source.replace(/^SIMULATED · /, '')} · lab data, not this pack</p>
       {!frame || !summary ? <p className="o-note">{replay.error ?? 'Replay data unavailable.'}</p> : (
         <>
           <Faceplate title={`Replay · cycle ${frame.cycle}`} meta={source} className="o-replay-panel">
@@ -121,7 +122,8 @@ export function DatasetReplayHealth({ replay }: { replay: Replay }) {
                   onChange={(event) => dispatch({ type: 'seek', index: Number(event.currentTarget.value) })} />
               </label>
             </div>
-            <table>
+            <table data-sim>
+              <caption>SIMULATED · predicted against the cell's measured values</caption>
               <thead><tr><th>Metric</th><th>Predicted</th><th>Actual</th><th>Error</th></tr></thead>
               <tbody>
                 <tr><th scope="row">SoH (%)</th><td>{frame.prediction.soh_pct.toFixed(2)}</td><td>{frame.actual.soh_pct.toFixed(2)}</td><td>{(frame.prediction.soh_pct - frame.actual.soh_pct).toFixed(2)} pp</td></tr>
@@ -147,6 +149,7 @@ export function DatasetReplayHealth({ replay }: { replay: Replay }) {
             <div><dt>Trained on</dt><dd>{card.trained_on ?? '—'}</dd></div>
           </dl>
           <table>
+            <caption>Scores on the 25 held-out lab cells (from the model card)</caption>
             <thead><tr><th>Target</th><th>Held-out cells</th><th>MAE</th><th>RMSE</th><th>R²</th><th>CV MAE</th></tr></thead>
             <tbody>
               {(['soh', 'rul'] as const).map((key) => {
