@@ -5,7 +5,7 @@
  */
 import { create } from 'zustand';
 import { BUNDLED_HARDWARE } from '../config/hardware';
-import { evaluateRules, RuleResult, unevaluatedRules } from '../rules/ruleEngine';
+import { EMPTY_RULE_MEMORY, RuleMemory, RuleResult, runRules, unevaluatedRules } from '../rules/ruleEngine';
 import {
   buildUnavailableSnapshot,
   markSnapshotStale,
@@ -31,6 +31,8 @@ export interface TelemetryState {
   stats: SessionStats;
   sampleCount: number;
   rules: RuleResult[];
+  /** DEMO: what the rules remember (levels shown, pending raises, temperature and vibration history). */
+  ruleMemory: RuleMemory;
   /** HARDWARE: the backend's latest rule results (the backend is the authority there). */
   backendRules: RuleResult[] | null;
   /** Frame time of the first live frame since the stream (re)started; null before one arrives. */
@@ -54,28 +56,44 @@ export interface TelemetryState {
   setBackendRules: (rules: RuleResult[] | null) => void;
 }
 
+interface RulesOut {
+  rules: RuleResult[];
+  ruleMemory: RuleMemory;
+}
+
 /**
  * One place decides where the rule results come from:
- *   DEMO      this dashboard's engine on the simulated snapshot, with hysteresis (prev)
+ *   DEMO      this dashboard's engine on the simulated snapshot, with debounce and hysteresis
+ *             (memory); newSample = false re-judges the last frame (link ages, debounce timers)
  *   HARDWARE  the backend's results, also while no frame arrives; with none (socket closed),
  *             every rule is NOT_EVALUATED with the reason
  */
-function rulesFor(snapshot: TelemetrySnapshot, prev: RuleResult[], backendRules: RuleResult[] | null, nowMs: number, framesSeen = 1): RuleResult[] {
+function rulesFor(
+  snapshot: TelemetrySnapshot,
+  memory: RuleMemory,
+  backendRules: RuleResult[] | null,
+  nowMs: number,
+  framesSeen = 1,
+  newSample = false
+): RulesOut {
   const hw = getHardwareConfig();
   // Before the first frame there is nothing to judge (not even a lost link): start-up must
   // not raise and clear alerts.
   if (snapshot.mode === 'DEMO' && framesSeen === 0) {
-    return unevaluatedRules(hw, snapshot.unavailableReason ?? 'Waiting for the first frame.');
+    return { rules: unevaluatedRules(hw, snapshot.unavailableReason ?? 'Waiting for the first frame.'), ruleMemory: memory };
   }
-  if (snapshot.mode === 'DEMO') return evaluateRules(snapshot, hw, { nowMs, prev });
+  if (snapshot.mode === 'DEMO') {
+    const { results, memory: next } = runRules(snapshot, hw, { nowMs, memory, newSample });
+    return { rules: results, ruleMemory: next };
+  }
   // The backend's results stand even when no frame is arriving: then they are exactly what
   // the operator needs (the Pi link rule firing). They are dropped when the socket closes.
-  if (backendRules) return backendRules;
-  return unevaluatedRules(hw, snapshot.unavailableReason ?? 'No rule results from the backend yet.');
+  if (backendRules) return { rules: backendRules, ruleMemory: memory };
+  return { rules: unevaluatedRules(hw, snapshot.unavailableReason ?? 'No rule results from the backend yet.'), ruleMemory: memory };
 }
 
 function sameRuleStates(a: RuleResult[], b: RuleResult[]): boolean {
-  return a.length === b.length && a.every((r, i) => r.id === b[i].id && r.state === b[i].state);
+  return a.length === b.length && a.every((r, i) => r.id === b[i].id && r.state === b[i].state && r.pendingLabel === b[i].pendingLabel);
 }
 
 function foldStats(points: HistoryPoint[]): SessionStats {
@@ -91,6 +109,7 @@ export const useTelemetryStore = create<TelemetryState>()((set, get) => ({
   stats: EMPTY_SESSION_STATS,
   sampleCount: 0,
   rules: [],
+  ruleMemory: EMPTY_RULE_MEMORY,
   backendRules: null,
   firstLiveFrameAt: null,
 
@@ -107,7 +126,7 @@ export const useTelemetryStore = create<TelemetryState>()((set, get) => ({
         history,
         stats: updateSessionStats(s.stats, point),
         sampleCount: s.sampleCount + 1,
-        rules: rulesFor(snapshot, s.rules, s.backendRules, nowMs),
+        ...rulesFor(snapshot, s.ruleMemory, s.backendRules, nowMs, 1, true),
         firstLiveFrameAt: s.firstLiveFrameAt ?? point.epochMs,
       };
     });
@@ -117,7 +136,7 @@ export const useTelemetryStore = create<TelemetryState>()((set, get) => ({
     const current = get().snapshot;
     const stale = markSnapshotStale(current);
     if (stale === current) return;
-    set((s) => ({ snapshot: stale, rules: rulesFor(stale, s.rules, s.backendRules, nowMs, s.sampleCount) }));
+    set((s) => ({ snapshot: stale, ...rulesFor(stale, s.ruleMemory, s.backendRules, nowMs, s.sampleCount) }));
   },
 
   setUnavailable: (mode, reason, links, nowMs) => {
@@ -134,7 +153,7 @@ export const useTelemetryStore = create<TelemetryState>()((set, get) => ({
     }
     const hw = getHardwareConfig();
     const snapshot = buildUnavailableSnapshot(mode, hw, reason, links);
-    set((s) => ({ snapshot, rules: rulesFor(snapshot, s.rules, s.backendRules, nowMs, s.sampleCount) }));
+    set((s) => ({ snapshot, ...rulesFor(snapshot, s.ruleMemory, s.backendRules, nowMs, s.sampleCount) }));
   },
 
   mergeHistory: (points) => {
@@ -157,8 +176,8 @@ export const useTelemetryStore = create<TelemetryState>()((set, get) => ({
 
   refreshRules: (nowMs) => {
     const s = get();
-    const next = rulesFor(s.snapshot, s.rules, s.backendRules, nowMs, s.sampleCount);
-    if (!sameRuleStates(s.rules, next)) set({ rules: next });
+    const next = rulesFor(s.snapshot, s.ruleMemory, s.backendRules, nowMs, s.sampleCount);
+    set(sameRuleStates(s.rules, next.rules) ? { ruleMemory: next.ruleMemory } : next);
   },
 
   resetSession: (snapshot, nowMs) =>
@@ -167,14 +186,14 @@ export const useTelemetryStore = create<TelemetryState>()((set, get) => ({
       history: [],
       stats: EMPTY_SESSION_STATS,
       sampleCount: 0,
-      rules: rulesFor(snapshot, [], null, nowMs, 0),
+      ...rulesFor(snapshot, EMPTY_RULE_MEMORY, null, nowMs, 0),
       backendRules: null,
       firstLiveFrameAt: null,
     }),
 
   setBackendRules: (backendRules) =>
     set((s) => {
-      const rules = rulesFor(s.snapshot, s.rules, backendRules, Date.now(), s.sampleCount);
-      return { backendRules, rules: sameRuleStates(s.rules, rules) && rules === s.rules ? s.rules : rules };
+      const { rules, ruleMemory } = rulesFor(s.snapshot, s.ruleMemory, backendRules, Date.now(), s.sampleCount);
+      return { backendRules, ruleMemory, rules: sameRuleStates(s.rules, rules) && rules === s.rules ? s.rules : rules };
     }),
 }));

@@ -66,6 +66,10 @@ export interface BmsSnapshot {
   cycleCount: Measurement;
   /** The DALY's own charge state: IDLE, CHARGE or DISCHARGE (firmware 1.2 field). */
   state: Measurement<BmsState>;
+  /** Protection flags the DALY reports in this frame ([] = none); null = no DALY frame. */
+  protectionFlags: string[] | null;
+  /** The DALY's fault code, when it reports one. */
+  faultCode: number | null;
   /** Dashboard clock (epoch ms) when the last valid DALY frame arrived, or null if none yet. */
   lastFrameAt: number | null;
 }

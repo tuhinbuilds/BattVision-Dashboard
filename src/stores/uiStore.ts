@@ -22,7 +22,7 @@ const TOAST_LIMIT = 4;
 /** Alerts timeline filters (session only). */
 export interface AlertFilter {
   severity: 'all' | 'WARNING' | 'CRITICAL';
-  category: 'all' | 'cells' | 'current' | 'temperature' | 'links' | 'sensors';
+  category: 'all' | 'cells' | 'current' | 'temperature' | 'bms' | 'health' | 'links' | 'sensors';
   range: '1h' | '24h' | '7d' | 'all';
 }
 
