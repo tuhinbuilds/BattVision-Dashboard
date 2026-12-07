@@ -24,11 +24,12 @@ Raspberry Pi 4 Model B (4 GB) · Python FastAPI Edge Backend (backend/app/, `pyt
   ├─ Ingest Pipeline (app/services/pipeline.py) - one path for the bridge and HTTP ingest
   │    ├─ Telemetry Ingestion & Sequence Validator, received_at stamping (app/telemetry/ingestion.py)
   │    ├─ Coulomb-Counting SoC Service (app/telemetry/soc_service.py)
-  │    ├─ Alert rules: the 12 shared rules with hysteresis (app/diagnostics/alert_rules.py)
-  │    └─ Capacity Test Service (app/services/capacity_tests.py)
+  │    ├─ Alert rules: the shared rule set, state-aware, with debounce and hysteresis (app/diagnostics/alert_rules.py)
+  │    ├─ Capacity Test Service, load-bank or manual (app/services/capacity_tests.py)
+  │    └─ Pack usage: equivalent full cycles, cycle observations, capacity labels (app/services/pack_usage.py)
   ├─ Link Monitor & DALY BMS adapter (app/services/link_monitor.py, app/hardware/bms_adapter.py)
-  ├─ Local SQLite Database (data/telemetry/battvision.db · WAL mode · schema v5)
-  │    └─ Retention job: raw 1 Hz rows kept 30 days, per-minute aggregates kept forever (app/services/history.py)
+  ├─ Local SQLite Database (data/telemetry/battvision.db · WAL mode · schema v8)
+  │    └─ Retention job: raw 1 Hz rows kept 90 days, per-minute aggregates kept forever (app/services/history.py)
   ├─ Offline ML inference (app/ml/inference_engine.py + shared ml/predict.py via BV_ML_DIR; models in BV_MODELS_DIR; scikit-learn pinned in backend/requirements.txt)
   ├─ Local REST API + WebSocket Hub (/api/v1/* & /ws/telemetry; rule results pushed every 2 s)
   └─ Static host for the built dashboard (dist/, SPA fallback) on the same port
@@ -77,19 +78,21 @@ The Pi bundle is built with `VITE_DEFAULT_MODE=HARDWARE`, so a phone opening the
 
 | Component | Status | Notes |
 |---|---|---|
-| React + TS dashboard, six pages | **Implemented** | Checked at 360–2560 px, 125 % and 150 % zoom and print (`npm run qa:layout` checks 360, 768 and 1440 px); keyboard and screen-reader pass; 174 Vitest tests |
-| Python FastAPI backend + WebSocket hub | **Implemented** | API 1.1.0; 90 pytest tests, each on a temporary SQLite file |
+| React + TS dashboard, six pages | **Implemented** | Checked at 360–2560 px, 125 % and 150 % zoom and print (`npm run qa:layout` checks 360, 768 and 1440 px); keyboard and screen-reader pass; 347 Vitest tests |
+| Python FastAPI backend + WebSocket hub | **Implemented** | API 1.1.0; 233 pytest tests, each on a temporary SQLite file |
 | Shared hardware configuration and alert rules | **Implemented** | `shared/hardware.json`, `shared/alert_rule_cases.json` (checked by both test suites) |
-| SQLite persistence (schema v5) | **Implemented** | WAL; older databases migrated in place; raw rows 30 days, minute aggregates forever |
+| SQLite persistence (schema v8) | **Implemented** | WAL; older databases migrated in place; raw rows 90 days, minute aggregates, cycle observations and capacity labels forever |
 | ESP32 → Pi serial bridge | **Implemented** | `app/hardware/serial_bridge.py`, enabled by `BV_SERIAL_PORT`; heartbeat, load commands, link monitoring |
 | Fake serial ESP32 / simulated HTTP sender | **Implemented** | `backend/tools/` |
 | History aggregation, cycle detection, load-step resistance | **Implemented** | `/api/v1/history/aggregate`, `/api/v1/cycles`, `/api/v1/health/load-steps` |
-| Backend-run capacity tests | **Implemented** | Ah / Wh integrated from measured current; cut-off and abort rules in the backend; V-vs-Ah curve stored |
+| Backend-run capacity tests | **Implemented** | Load-bank mode (`LOAD ON`) or manual mode for the BMS-only build (operator connects a resistor; ends at 2.9 V per group or a DALY discharge cut); Ah / Wh integrated from measured current; V-vs-Ah curve stored; a completed test from full stores a capacity label |
+| Per-pack calibration and retraining loop | **Implemented, not run on the pack** | Offset (2+ labels) or offset + scale (5+), on only if leave-one-label-out beats the model; versions in `data/models/calibration/`, rollback via the API; export on the System page → `ml/train.py --pack-data` (writes a new model only if no worse) |
+| Pack usage (EFC, cycle observations, labels) | **Implemented, not run on the pack** | Discharge Ah / 18 Ah with a 0.3 A dead-band; one observation per equivalent full cycle with load-step IR; automatic label from full charge to 3.0 V per group (`/api/v1/pack/usage`) |
 | Coulomb-counting SoC | **Implemented (uncalibrated)** | 18 Ah reference; starts from the DALY's SoC (or the packet's), resets to 100 % at 14.6 V with tapered current; labelled ESTIMATED |
 | Offline Pi install | **Implemented, not run on a Pi yet** | `deploy/build_bundle.sh` (laptop) and `deploy/setup_pi.sh` (Pi): no internet, non-root service, verified start; hotspot via `deploy/setup_hotspot.sh` |
 | ESP32-S3 firmware | **Compiles cleanly (`pio run`), host-tested logic, not bench verified** | Packet v1.1, command protocol, local alarms and load cut, task watchdog; GPIO map provisional |
 | DALY Smart BMS data | **Implemented, scaling unverified** (0x90–0x98 in `lib/bv_core/daly_protocol`, host-tested) | Adapter reports `NOT_CONFIGURED` / `CONNECTED` / `LOST` from the packet v1.1 `bms` block |
-| Edge ML SoH / RUL model | **Implemented, not validated on the pack** | Random Forest models trained on Severson 2019 (`ml/REPORT.md`). Shipped in the Pi bundle and the Docker image, and smoke-tested at install. Pack estimates need 20 full-start hardware capacity tests. SoH is shown with its held-out MAE; RUL is shown as indicative with held-out and cross-validated MAE. The dataset replay demo is off by default. |
+| Edge ML SoH / RUL model | **Implemented, not validated on the pack** | Gradient Boosting (SoH) and Random Forest (RUL) models, version 2.0.0, trained on Severson 2019 (`ml/REPORT.md`). Shipped in the Pi bundle and the Docker image, and smoke-tested at install. Model 2.0.0 estimates the pack from its first cycle observation with an internal resistance, with the stage, confidence tier and MAE band of that stage. SoH is shown with its held-out MAE; RUL is shown as indicative with held-out and cross-validated MAE. The dataset replay demo is off by default. |
 
 ## 5. Safety & Electrical Engineering Boundaries
 

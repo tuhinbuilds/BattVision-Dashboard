@@ -2,7 +2,7 @@
 
 Hardware baseline: PRD v4.0, pack `BV-PACK-4S3P` (4S3P LiFePO4, 12 × HX IFR32700, 12.8 V nominal, 14.6 V full, 10.0 V cut-off, 18 Ah, 230.4 Wh).
 
-Versions: backend API `1.1.0`, newest packet schema `1.1` (`1.0` still accepted), SQLite schema `v5`. `GET /api/v1/health` reports all three (`api_version`, `schema_version`, `db_schema_version`).
+Versions: backend API `1.1.0`, newest packet schema `1.1` (`1.0` still accepted), SQLite schema `v8`. `GET /api/v1/health` reports all three (`api_version`, `schema_version`, `db_schema_version`).
 
 ## 1. Single Source of Truth: `shared/hardware.json`
 
@@ -120,6 +120,7 @@ Ingestion adds `validation_warnings` (the packet is still stored) when a value i
 | `GET` | `/api/v1/telemetry/history?limit=120` | Raw records, newest `limit` (`1..900`) in time order; optional `source` and `since` (ISO-8601 with any offset, or epoch ms; compared as a time on `ts_ms`) |
 | `GET` | `/api/v1/history/aggregate` | Min / mean / max per time bucket (see 3.1) |
 | `GET` | `/api/v1/cycles` | Charge / discharge sessions and lifetime throughput (see 3.2) |
+| `GET` | `/api/v1/pack/usage` | Equivalent full cycles, DALY cycle counter, cycle observations and capacity labels of this pack (see 3.9) |
 | `GET` | `/api/v1/sensors` | Individual statuses for INA226, ACS758-50B, ADS1115, TEMP-01..04, MPU6050, DALY |
 | `GET` | `/api/v1/communication` | ESP32 transport, `serial_bridge`, `link`, DALY BMS adapter, WebSocket clients, last receive time |
 | `POST` | `/api/v1/time/sync` | Browser clock for the Pi's missing RTC (see 3.5) |
@@ -131,6 +132,10 @@ Ingestion adds `validation_warnings` (the packet is still stored) when a value i
 | `GET` | `/api/v1/capacity-tests/{id}` | One run with its V-vs-Ah curve (see 3.3) |
 | `GET` | `/api/v1/health/load-steps` | Load-bank on/off steps with R = −ΔV/ΔI (see 3.6) |
 | `GET` | `/api/v1/ml/status` | Model status and, when present, its model card (see 3.7) |
+| `GET` | `/api/v1/ml/calibration` | This pack's SoH calibration: active version, all versions, change log (see 3.10) |
+| `POST` | `/api/v1/ml/calibration/refit` | Refit the calibration now from the stored labels (see 3.10) |
+| `POST` | `/api/v1/ml/calibration/rollback` | Make an earlier calibration version active, body `{"version": n}` (see 3.10) |
+| `GET` | `/api/v1/ml/export?format=json\|csv` | Every pack's cycle observations and capacity labels, as a download for retraining (see 3.11) |
 | `GET` | `/api/v1/ml/replay` | Dataset replay status and the current frame; `{"enabled": false}` unless `BV_DEMO_REPLAY=1` (see 3.8) |
 | `GET` | `/api/v1/ml/replay/timeline` | Every replay frame plus the model card scores (see 3.8) |
 | `GET` | `/api/v1/alerts/rules` | The shared rule set evaluated now (see section 5) |
@@ -159,7 +164,7 @@ Time parameters (`from`, `to`, `since`) accept ISO-8601 (naive = UTC, any offset
 
 Statuses: `RUNNING`, `COMPLETED`, `ABORTED`. Only the backend sets `COMPLETED`.
 
-- `POST /api/v1/capacity-tests/start`, body optional: `{"reference_capacity_ah": 18.0, "notes": ""}` (`reference_capacity_ah` defaults to the nominal pack capacity). Refused with 409 when a test is already running, when there is no live telemetry (`link.esp32_link` not `CONNECTED`), when a critical alert other than under-voltage is active, or when the serial bridge is not connected and the data is not `SIMULATION` (no load to switch). With the bridge, the backend sends `LOAD ON <test_id>`; 503 if that write fails.
+- `POST /api/v1/capacity-tests/start`, body optional: `{"reference_capacity_ah": 18.0, "notes": "", "manual": false}` (`reference_capacity_ah` defaults to the nominal pack capacity). Refused with 409 when a test is already running, when there is no live telemetry (`link.esp32_link` not `CONNECTED`), when a critical alert other than under-voltage is active, or when the serial bridge is not connected and the data is not `SIMULATION` (no load to switch). With the bridge, the backend sends `LOAD ON <test_id>`; 503 if that write fails.
 - While running, Ah and Wh are integrated from the measured current and voltage of every accepted packet (samples more than 10 s apart are not integrated); start / end voltage, minimum group voltage, duration, mean cell temperature and sample count are tracked and checkpointed to the database every 30 s.
 - `COMPLETED` when pack voltage ≤ 10.0 V or the lowest group ≤ 2.5 V (all four groups present).
 - `ABORTED` on any `CRITICAL` alert except `CELL-UV-001` / `PACK-UV-001` (the 2.60 V critical level lies above the 2.5 V cut-off), on a lost link (no frame for more than 10 s, checked every 2 s), on `POST /api/v1/capacity-tests/{id}/stop` (404 if that test is not running), when the ESP32 refuses `LOAD ON` or reports `LOAD_FORCED_OFF` for a fault (a firmware cut-off, `PACK_CUTOFF` / `GROUP_CUTOFF` with `cutoff: true`, COMPLETES the test instead), on backend shutdown, and at start-up for any run a previous process left `RUNNING`.
@@ -207,9 +212,11 @@ The dashboard shows `held_out_mae` next to every model SoH. Every model RUL is l
 The card is written during training and re-read on every call.
 
 Outputs:
-- With both models loaded, the service estimates `soh_pct` and `rul_cycles` from at least **20** distinct completed, full-start (≥ 98 % SoC) hardware capacity tests for the configured pack. Each test needs matching resistance and temperature observations, stored in `ml_cycle_measurements` (section 6).
+- With both models loaded (model 2.0.0), the service estimates `soh_pct` and `rul_cycles` from the **first** cycle observation of this pack that has an internal resistance (`pack_cycle_observations`, section 3.9). There is no minimum number of observations.
+- When this pack's calibration is ON (section 3.10), `soh_pct` is the calibrated SoH and the RUL is computed from the calibrated SoH series; `soh_pct_model` is always the model's own SoH and `calibrated` says which one `soh_pct` is. `calibration` is the calibration summary of 3.10 (also inside `/api/v1/status` → `ml`).
+- Each estimate also returns `stage` (`1-4`, `5-19` or `20+` observations, from the model card), `confidence` (`normal` / `medium` / `low`, the tier of that stage), `soh_mae_band_pct` and `rul_mae_band_cycles` (the held-out MAE of that stage, shown as ± band) and `observations_used`.
 - Without usable inputs, the fields stay null and `note` says `UNAVAILABLE: …`. With them, `note` starts with `ESTIMATED`.
-- The capacity-test SoH in `/api/v1/status` stays independent and measured.
+- The measured SoH in `/api/v1/status` (`soh`) stays independent: it comes from the latest capacity label (section 3.9) and carries `label`.
 - `projection` stays null until a curve and uncertainty band are available.
 
 ### 3.8 `GET /api/v1/ml/replay` and `GET /api/v1/ml/replay/timeline`
@@ -221,23 +228,60 @@ A read-only demonstration that replays one **held-out** Severson cell (`dataset_
 **Responses:**
 - Off: `{"enabled": false}`.
 - `/ml/replay` when on: `enabled: true`, `provenance: "SIMULATED"`, `source` ("Severson dataset replay, cell …"), and the current `cycle`, `prediction` {`soh_pct`, `rul_cycles`, `model_version`} and `actual` {`soh_pct`, `rul_cycles`}. The frame advances every 2 s and loops.
-- `/ml/replay/timeline`: the same header plus `frames[]` (every cycle from the 20th valid observation) and `card` (`name`, `version`, `algorithm`, `trained_on`, `targets` {soh, rul: `cells`, `unit`, `mae`, `rmse`, `r2`}, `errors` as in 3.7).
+- `/ml/replay/timeline`: the same header plus `frames[]` (every cycle from the first valid observation, each with its `stage` and `confidence`) and `card` (`name`, `version`, `algorithm`, `trained_on`, `targets` {soh, rul: `cells`, `unit`, `mae`, `rmse`, `r2`}, `errors` as in 3.7).
 - If the trace does not match a held-out cell or the deployed model version: `{"enabled": true, "provenance": "SIMULATED", "error": "…"}`.
 
 **Dashboard polling:** the dashboard asks `/ml/replay` once at start. It polls every 10 s only while the replay is on and the backend answers. It asks again when HARDWARE mode sees the backend reconnect. It downloads `/timeline` only when the replay turns on or changes source.
+
+### 3.9 `GET /api/v1/pack/usage` (equivalent full cycles, observations, labels)
+
+The pack is shared and mostly used in partial cycles, so its age is counted by throughput. The backend integrates **stored hardware telemetry** (`SERIAL_HARDWARE` / `NETWORK_HARDWARE`; simulated rows never count) incrementally by row id, from the maintenance job and before each response. The running state is in `pack_usage`, so a restart loses nothing.
+
+- **Dead-band:** `|I|` below `usage_tracking.current_dead_band_a` in `shared/hardware.json` (0.3 A) counts as 0 A for EFC, sessions and the coulomb-counting SoC. Current is signed, + = discharge.
+- **EFC** = discharge Ah / nominal pack capacity (18 Ah). Charging never adds. Example: 100 → 15 %, charge to 60 %, 60 → 20 % = 0.85 + 0.40 = 1.25 EFC.
+- **Cycle number** = max(EFC, DALY `bms.cycles`). `cycles_while_unmonitored` is true when the DALY counter is above our EFC (the pack was used while the Pi was not recording).
+- **Cycle observation:** each time EFC passes the next whole number, the window closes into one row of `pack_cycle_observations`: `cycle`, `ir_ohm` = median of the load-step resistances in the window (R = −ΔV/ΔI, V = the sum of the 4 group voltages, `|ΔI|` ≥ `observation_min_load_step_a` = 1 A, consecutive samples ≤ 2.5 s apart, 0.005-1.0 Ω), `tavg_c` / `tmax_c` from the BMS probes while current flows, `avg_dod_pct` (mean depth of the discharge excursions that ended in the window; recorded, not a model input), `rest_imbalance_mv` / `rest_imbalance_samples` (mean max − min of the 4 groups while the pack rests, \|I\| < `alerts.rest_current_a`; shown as a trend per cycle on the Health page; not a model input). A window with no valid load step is stored with `ir_ohm` null and a `skip_reason`; the model skips it.
+- **Capacity labels** (`capacity_labels`, the measured SoH): `MANUAL_TEST` (manual capacity test, below), `LOAD_BANK_TEST` (a completed load-bank test from full), and `AUTO_FULL_TO_CUTOFF`: a full charge (pack ≥ `label_full_pack_v` = 14.4 V with `|I|` below the 0.25 A taper), then a discharge with no charging in between that takes the lowest group to ≤ `label_end_cell_v` = 3.0 V under load; capacity = Ah from full to that point. An automatic label is not taken while a capacity test covers that discharge. The BMS SoC is never used as a label.
+- **Manual capacity test** (`POST /api/v1/capacity-tests/start` with `"manual": true`; the dashboard uses it when `load_bank.fitted` is false): no `LOAD ON` is sent and the load-bank / bridge checks are skipped; the operator connects a resistor load. The Pi integrates Ah until the lowest group is ≤ `manual_test_end_cell_v` = 2.9 V or the DALY switches discharge off (`dsg_mos` false). Capacity = Ah since the last detected full charge before the start (`ah_before_start`) + test Ah, stored as `measured_capacity_ah`. Without a full charge before the test, no capacity or SoH is taken and `stop_reason` says so.
+
+Response: `pack_id`, `nominal_capacity_ah`, `sources`, `tracking`, `efc`, `discharge_ah`, `charge_ah`, `bms_cycles`, `bms_cycles_first_seen`, `cycle_number`, `cycles_while_unmonitored`, `unmonitored_cycles`, `monitoring_since`, `last_sample_at`, `window` {`next`, `progress_efc`, `started_at`, `load_steps`}, `full_charge` {`at`, `ah_since`} or null, `observations` {`count`, `model_inputs`, `skipped`, `last_at`, `items[]`}, `labels` {`count`, `latest`, `items[]`}, `rules` (the thresholds above, `taper_current_a`, `raw_retention_days`) and `note`. Before the first hardware sample `tracking` is false and the counts are null.
+
+Raw rows are deleted after `BV_RAW_RETENTION_DAYS` (default **90**); the maintenance job updates pack usage before it deletes, so only a window longer than that loses load steps.
+
+### 3.10 Per-pack calibration (`/api/v1/ml/calibration`)
+
+The lab-trained model can be off by a constant (or a scale) for one pack. Each capacity label (section 3.9) is paired with the model's SoH from the cycle observations stored before the label's time (features are causal, so this is what the model said then). Code: `backend/app/ml/calibration.py`.
+
+- **Forms:** from 2 paired labels an offset, `corrected = model + a`, `a = Σr / (n + 2)` (r = measured − model; shrunk toward 0 as if 2 more labels had shown no error). From 5 labels also offset + scale, `corrected = model + a + c (model − mean model)`, `c = Σ r (x − x̄) / (Σ (x − x̄)² + 2 × 5²)`; the form with the lower leave-one-label-out error is used (ties: offset).
+- **Switch-on rule:** the correction is applied only if its **leave-one-label-out MAE** (each label predicted by a correction fitted on the others) is **lower** than the uncorrected model's MAE on the same labels. Otherwise the version is stored with `enabled: false` and the model runs uncorrected (`status: "OFF"`).
+- **Versions:** every fit is a new version in `<BV_MODELS_DIR>/calibration/<pack_id>.json` (on the Pi `/opt/battvision/data/models/calibration/`, kept by a reinstall): `version`, `fitted_at`, `reason`, `model_version`, `kind`, `offset_pp`, `scale`, `n_labels`, `mae_uncorrected_pp`, `mae_loo_pp`, `mae_in_sample_pp`, `enabled`, `decision` and the `pairs` it used. Earlier versions are kept, with an `events` log (fit, rollback).
+- **When it refits:** the maintenance job (every `BV_MAINTENANCE_INTERVAL_S`, default 60 s) refits when a label was added or the deployed model version changed, and once a night (first check from 02:00 local time). A refit whose result equals the latest version adds no version. A version fitted for another model version is never applied (`status: "STALE"` until the refit).
+- `GET /api/v1/ml/calibration`: `pack_id`, `status` (`NOT_CALIBRATED` / `ON` / `OFF` / `STALE`), `note`, `needs_labels` (2), `labels_available`, `active_version`, `deployed_model_version`, `versions_count`, `last_check`, `nightly_date`, `fit` (the active version's figures), `rollback_versions`, plus `versions[]`, `events[]`, `unpaired[]` (labels with no observation before them) and `file`.
+- `POST /api/v1/ml/calibration/refit`: the same, plus `result` (`{"changed", "result", "version"}`).
+- `POST /api/v1/ml/calibration/rollback` `{"version": n}`: makes version n active (404 unknown version, 409 a version fitted for another model, 422 `n < 1`). It stays active until the next label or model change refits.
+
+### 3.11 `GET /api/v1/ml/export` (pack data for retraining)
+
+`format=json` (default) or `csv`, sent as an attachment `battvision-pack-data-<YYYYMMDD-HHMMSS>.<ext>`. Rows are the stored observations and labels, unchanged.
+
+- JSON: `format` (`"battvision-pack-data"`), `format_version` (1), `exported_at`, `system_id`, `model_version` (deployed), `packs[]` with `pack_id`, `nominal_capacity_ah`, `observations[]` (`window`, `cycle`, `efc`, `bms_cycles`, `cycles_while_unmonitored`, `started_ms`, `ended_ms`, `ended_at`, `ir_ohm`, `ir_steps`, `tavg_c`, `tmax_c`, `avg_dod_pct`, `model_input`, `skip_reason`) and `labels[]` (`label_id`, `kind`, `at_ms`, `at`, `capacity_ah`, `reference_capacity_ah`, `soh_pct`, `cycle`, `efc`, `test_id`).
+- CSV: one long table, column `record` = `observation` or `label`, plus `pack_id`, `model_version`, `nominal_capacity_ah` and the fields above (labels: `label_id`, `label_kind`, `at_ms`, `at`, `capacity_ah`, `reference_capacity_ah`, `soh_pct`, `label_cycle`, `label_efc`, `test_id`).
+- Read by `ml/train.py --pack-data <file>` (deployment guide, "Retraining loop").
 
 ### `GET /api/v1/config`
 
 The response body is the JSON document itself. Top-level keys:
 
-`config_version`, `prd_version`, `pack`, `bms`, `controller`, `edge_computer`, `esp32_pi_link`, `sensors`, `ads1115_channels`, `group_voltage_formulas`, `temperature_probes`, `load_bank`, `charger`, `protection`, `soc_method`, `thresholds`, `timeouts`, `validation_bounds`.
+`config_version`, `prd_version`, `pack`, `bms`, `controller`, `edge_computer`, `esp32_pi_link`, `sensors`, `ads1115_channels`, `group_voltage_formulas`, `temperature_probes`, `load_bank`, `charger`, `protection`, `soc_method`, `usage_tracking`, `bms_protection`, `thresholds`, `alerts`, `timeouts`, `validation_bounds`.
 
 ```json
 {
   "config_version": "4.0.0",
   "prd_version": "4.0",
   "pack": { "id": "BV-PACK-4S3P", "series_count": 4, "parallel_count": 3, "cell": { "nominal_voltage_v": 3.2, "full_voltage_v": 3.65, "cutoff_voltage_v": 2.5, "capacity_ah": 6.0 } },
-  "thresholds": { "cell_over_voltage_v": { "warning": 3.65, "critical": 3.7, "direction": "above", "unit": "V" } },
+  "bms_protection": { "source": "As configured in the DALY app, verify", "verified": false, "cell_over_voltage_v": 3.65 },
+  "thresholds": { "cell_over_voltage_v": { "warning": 3.6, "critical": 3.62, "ops": { "warning": ">=", "critical": ">=" }, "unit": "V", "clear_margin": 0.05, "bms_trip": "cell_over_voltage_v" } },
+  "alerts": { "debounce_s": { "default": 5, "current": 10, "temperature": 10, "vibration": 10, "links": 0 } },
   "timeouts": { "stream_stale_seconds": 3 },
   "validation_bounds": { "pack_voltage_v": [0.0, 20.0] }
 }
@@ -267,51 +311,82 @@ The response body is the JSON document itself. Top-level keys:
 | `capacity_test` | On start, after each sample while running (progress), and once with the final record | capacity test run record (section 3.3) |
 | `pong` | Reply to a `ping` text frame | `ok` |
 
-In a `diagnostic_alert`, `severity` (= `state`) is `WARNING` or `CRITICAL`. `observed_value` and `configured_threshold` are display strings (for example `"8.50 A"` and `"warning > 8.0 A · critical > 10.0 A"`).
+In a `diagnostic_alert`, `severity` (= `state`) is `WARNING` or `CRITICAL`. `observed_value` and `configured_threshold` are display strings (for example `"16.20 A"` and `"warning > 15.0 A · critical ≥ 18.0 A"`).
 
 ## 5. Alert Rules (one rule set for the backend and the dashboard)
 
-The backend (`backend/app/diagnostics/alert_rules.py`) and the dashboard (`src/rules/ruleEngine.ts`) run the same rules with the same ids, names and targets. Both are tested against the same cases in `shared/alert_rule_cases.json`. In HARDWARE mode the backend is the authority and the dashboard shows its results; in DEMO mode the dashboard runs the rules on simulated data.
+The backend (`backend/app/diagnostics/alert_rules.py`) and the dashboard (`src/rules/ruleEngine.ts`) run the same rules with the same ids, names, levels, comparisons, debounce and hysteresis. Both are tested against the same cases in `shared/alert_rule_cases.json`. In HARDWARE mode the backend is the authority and the dashboard shows its results; in DEMO mode the dashboard runs the rules on simulated data.
 
-All limits come from `thresholds`, `timeouts` and `alerts` in `shared/hardware.json`. Comparisons are strict (`>` / `<`): a value exactly at a limit does not fire, so a normal end of charge at 3.65 V per group raises nothing. A rule with missing inputs reports `NOT_EVALUATED`, never `PASS`. **Lost link:** once no frame has arrived for longer than `timeouts.pi_link_lost_seconds`, the backend judges only `PI_LINK` (firing); every value rule reports `NOT_EVALUATED` instead of judging the last, stale packet. The dashboard shows the backend's results whenever its WebSocket is open, also while no frame arrives, so a pulled USB cable shows as the Pi-link alert; with the socket closed every rule is `NOT_EVALUATED`. **Hysteresis:** a firing rule keeps its level while its value stays within a margin of that level's limit: 1 % of the limit (`alerts.hysteresis_relative`), or 0.5 °C for temperatures (`alerts.hysteresis_temperature_c`). A value hovering at a limit therefore fires once. These are monitoring alerts only; the DALY BMS is the only protection authority.
+Goal: warn **before** the DALY's own protection trips, without false alarms. These are monitoring alerts only; the DALY BMS is the only protection authority.
 
-State vocabulary: `PASS` | `WARNING` | `CRITICAL` | `NOT_EVALUATED`.
+**Where the numbers live.** Everything is in `shared/hardware.json`:
 
-| `id` | Rule | Looks at | Warning | Critical |
-|---|---|---|---|---|
-| `CELL_OVER_VOLTAGE` | Cell over-voltage | highest group voltage from the ADS1115 taps and the DALY cells | > 3.65 V | > 3.70 V |
-| `CELL_UNDER_VOLTAGE` | Cell under-voltage | lowest group voltage from both sources | < 2.80 V | < 2.60 V |
-| `CELL_IMBALANCE` | Cell imbalance | max − min of the group voltages (else of the DALY cells), target = lowest group | > 50 mV | > 100 mV |
-| `DISCHARGE_OVER_CURRENT` | Discharge over-current | `pack_current` > 0 | > 8 A | > 10 A |
-| `CHARGE_OVER_CURRENT` | Charge over-current | magnitude of `pack_current` < 0 | > 6 A | > 7 A |
-| `TEMP_T1` … `TEMP_T4` | One rule per probe | that probe, against the threshold its `temperature_probes[].threshold` names | T1, T2, T4 > 45 °C · T3 > 70 °C | T1, T2, T4 > 55 °C · T3 > 85 °C |
-| `PI_LINK` | Pi link | age of the last frame | no frame for > 10 s | n/a |
-| `BMS_LINK` | BMS link | age of the last valid DALY frame (`NOT_EVALUATED` with no stream) | > 5 s | n/a |
-| `SENSOR_FAULT` | Sensor fault | INA226 V and I, ADS1115 groups, DS18B20 probes, MPU6050 with no value | any missing | n/a |
+- `thresholds`: one entry per limit with up to three levels (`info`, `warning`, `critical`), a comparison per level (`ops`, e.g. `{"warning": ">=", "critical": ">="}`), the `clear_margin` (hysteresis), the `debounce` class and `bms_trip` (the key in `bms_protection` the limit warns ahead of).
+- `bms_protection`: the DALY's own trip settings, **as configured in the DALY app, verify** (`verified: false` until someone reads them from the BMS): cell OV 3.65 V, cell UV 2.50 V, pack OV 14.6 V, pack UV 10.0 V, charge OC 10 A, discharge OC 20 A, charge temperature 0 / 50 °C, discharge temperature 60 °C, imbalance 300 mV. Each alert shows "BMS configured to trip at …" from here.
+- `alerts`: `debounce_s` (`default` 5 s, `current` 10 s, `temperature` 10 s, `vibration` 10 s, `links` 0 s), `state_dead_band_a` (0.3 A), `rest_current_a` (0.5 A), `temperature_rise_window_s` (120 s), `small_current_band_a` ([0.3, 0.5] A), `small_current_hold_s` (600 s), `vibration_baseline_window_h` (24), `vibration_baseline_min_h` (1), `soh_min_confidence` (`normal`, `medium`), `post_charge_settle_s` (1800 s), `charge_end_flags` (`CELL_OV_L1`, `CELL_OV_L2`), `charge_end_max_cell_v` (3.67 V).
 
-Result fields: `id`, `name`, `state`, `target_kind` (`GROUP` / `PROBE` / `PACK` / `LINK` / `SENSOR`), `target_id` (e.g. `S3`, `T3`, `DALY`), `observed` (number or null), `observed_label`, `threshold_label`, `provenance` (`MEASURED` / `SIMULATED` / `UNAVAILABLE`), `explanation`.
+**State-aware.** The pack is charging when `pack_current` ≤ −0.3 A, discharging when ≥ +0.3 A, otherwise in the DALY's own `bms.state` (`CHARGE` / `DISCHARGE`), otherwise at rest. Cell high, pack high, the pack temperature and imbalance use different limits per state; the result says which (`pack_state`, `limit_key`).
+
+**Charge-aware.** Reaching the charger's normal end of charge is not a fault. The charger holds 14.6 V (3.65 V per cell), which is also the DALY's configured cell over-voltage trip, so the charging over-voltage limits sit *above* the trip on purpose: a cell at 3.60–3.67 V and a pack at 14.4–14.7 V while charging are info (top of charge); a cell at 3.67 V held for the debounce means the BMS is slow to cut off (warning), 3.70 V means it did not cut off (critical); a pack at 14.7 V is above the charger's setting (warning), 14.8 V means the charger has gone above its 14.6 V setting (critical).
+- **Post-charge settle window**: for `post_charge_settle_s` (30 min) after the state leaves `CHARGE`, cell high and pack high keep the charging limits (`threshold_label` starts "after charge (30 min):", `pack_state` is the present state) and the at-rest imbalance rule is `NOT_EVALUATED`, because the cells relax from ~3.6 V to ~3.4 V and spread out at the top of charge. The at-rest imbalance is also not judged while charging with \|I\| < 0.5 A (the CV tail). The rest / discharge limits apply again after the window.
+- **Charge ended by the BMS**: a DALY report whose flags are all in `charge_end_flags` (its cell over-voltage flags) while the highest cell is at or below `charge_end_max_cell_v` (3.67 V) is `BMS_PROTECTION` INFO, "Charge ended by BMS (cell reached 3.65 V)", and the charge MOSFET switched off with it is `BMS_MOSFET` INFO. Any other flag, a higher cell, no cell voltage to check, or the discharge MOSFET off too is judged as before. The DALY flag names come from the firmware's decoding of the DALY failure bits and are not verified on this BMS.
+
+**Debounce.** A level must hold for its debounce time before it is raised (`pending_label` says e.g. "warning in 3 s" meanwhile). A lower level shows at once. A `NOT_EVALUATED` gap restarts a pending raise.
+
+**Hysteresis.** A raised level stays until the value is back past that level's limit by `clear_margin`: 0.05 V per cell, 0.2 V pack, 3 °C, 10 mV imbalance, 0.5 A, 2 % SOC (0 for SoH, internal resistance, rate of rise and vibration). It steps down one level at a time.
+
+**Missing data.** A rule with missing inputs reports `NOT_EVALUATED`, never `PASS`. Once no frame has arrived for longer than `timeouts.pi_link_lost_seconds`, the backend judges only the link rules; every value rule reports `NOT_EVALUATED` instead of judging the last, stale packet. With the dashboard's WebSocket closed every rule is `NOT_EVALUATED`.
+
+State vocabulary: `PASS` | `INFO` | `WARNING` | `CRITICAL` | `NOT_EVALUATED`. `INFO` is a note ("top of charge / balancing", "charge complete", "small load or sensor offset?"): it is shown on the Alerts page, but it is never stored as an event, never toasts and needs no acknowledgement; it clears an open alert like `PASS`.
+
+| `id` | Name | Looks at | Info | Warning | Critical | BMS trips at |
+|---|---|---|---|---|---|---|
+| `CELL_OVER_VOLTAGE` | Cell high | highest of the 4 group voltages (ADS1115 taps and DALY cells) | charging and 30 min after: ≥ 3.60 V "top of charge / balancing" (3.65 V is the normal end of charge) | rest / discharge ≥ 3.60 V · charging and 30 min after ≥ 3.67 V (BMS slow to cut off) | rest / discharge ≥ 3.62 V · charging and 30 min after ≥ 3.70 V (BMS did not cut off) | 3.65 V |
+| `CELL_UNDER_VOLTAGE` | Cell low | lowest group voltage | | ≤ 3.00 V | ≤ 2.80 V | 2.50 V |
+| `PACK_OVER_VOLTAGE` | Pack high | `pack_voltage` | charging and 30 min after: ≥ 14.40 V "top of charge" (the charger's 14.6 V CV) | rest / discharge ≥ 14.40 V · charging and 30 min after ≥ 14.70 V | rest / discharge ≥ 14.50 V · charging and 30 min after ≥ 14.80 V (charger above its 14.6 V setting) | 14.60 V |
+| `PACK_UNDER_VOLTAGE` | Pack low | `pack_voltage` | | ≤ 12.0 V | ≤ 11.2 V | 10.00 V |
+| `CELL_IMBALANCE` | Cell imbalance | max − min of the 4 groups (else of the DALY cells), target = lowest group | at rest (\|I\| < 0.5 A) ≥ 20 mV · with current ≥ 60 mV | at rest ≥ 50 mV · with current ≥ 100 mV | at rest > 100 mV · with current > 150 mV (at rest: `NOT_EVALUATED` while charging and for 30 min after) | 300 mV |
+| `TEMP_PACK` | Pack temperature (BMS probes) | hottest and coldest of the DALY probes T1–T4 | | charging < 5 °C or > 40 °C · rest / discharge > 45 °C | charging < 0 °C or ≥ 45 °C · rest / discharge ≥ 55 °C | 60 °C discharge (charge 0 / 50 °C) |
+| `TEMP_SPREAD` | Probe spread | hottest − coldest probe | | > 5 °C | > 10 °C | |
+| `TEMP_RISE` | Temperature rise | hottest probe over 2 min (`NOT_EVALUATED` until 2 min of readings) | | > 1.0 °C/min | | |
+| `TEMP_<id>` | e.g. Heatsink temperature (T3) | a probe outside the pack (design configuration only), on the threshold its `temperature_probes[].threshold` names | | > 70 °C | > 85 °C | |
+| `DISCHARGE_OVER_CURRENT` | Discharge current | `pack_current` > 0 | | > 15 A | ≥ 18 A | 20.0 A |
+| `CHARGE_OVER_CURRENT` | Charge current | magnitude of `pack_current` < 0 | | > 5 A | ≥ 8 A | 10.0 A |
+| `SMALL_CURRENT` | Small steady current | \|I\| in 0.3–0.5 A for 10 min | "small load or sensor offset?" | | | |
+| `BMS_SOC` | BMS SOC | the DALY's `bms.soc` | 100 % "charge complete" | < 20 % | < 10 % | |
+| `SOH_LEVEL` | State of health | latest measured SoH (capacity label), else the model estimate with confidence `normal` or `medium` | < 90 % | < 85 % | < 80 % | |
+| `IR_RISE` | Internal resistance | latest cycle-observation resistance vs the mean of the first (up to 20) | +15 % | +25 % | +50 % | |
+| `BMS_PROTECTION` | BMS protection | `bms.protection_flags` | only `CELL_OV_L1` / `CELL_OV_L2` with the highest cell ≤ 3.67 V: "Charge ended by BMS (cell reached 3.65 V)" | | any other flag | |
+| `BMS_MOSFET` | BMS MOSFETs | `bms.chg_mos`, `bms.dsg_mos` (reason: the flags, else `fault code N`, else "reason not reported") | charge off at a charge end by the BMS | either off | | |
+| `PI_LINK` | ESP32 frames | age of the last frame | | > 10 s (or no frame yet) | > 60 s | |
+| `BMS_LINK` | BMS data | age of the last valid DALY frame (`NOT_EVALUATED` with no stream) | | > 10 s (or no DALY frame yet) | > 60 s | |
+| `VIBRATION` | Vibration | `VIB_RMS_G` / resting baseline (median of the per-minute medians at rest over the last 24 h; "learning baseline" until 1 h of resting data) | | > 2× for 10 s | | |
+| `SENSOR_FAULT` | Sensor fault | every fitted sensor that should report but has no value | | any missing | | |
+
+Every limit above is the file's value; the table is a reading aid. MOS temperature is not measured in this build, so there is no rule for it.
+
+Result fields: `id`, `name`, `state`, `target_kind` (`GROUP` / `PROBE` / `PACK` / `LINK` / `SENSOR`), `target_id` (e.g. `S3`, `T3`, `DALY`), `observed` (number or null), `observed_label`, `threshold_label` (every level with its comparison, e.g. `"charging: info ≥ 3.60 V · warning ≥ 3.67 V · critical ≥ 3.70 V"`), `provenance` (`MEASURED` / `SIMULATED` / `ESTIMATED` / `UNAVAILABLE`), `explanation`, `bms_trip_label` (e.g. `"3.65 V"`, `""` when the BMS has no setting for it), `limit_key` (the `thresholds` key that applied, or null), `pack_state` (`CHARGE` / `DISCHARGE` / `REST`, or null when the rule is not state-aware) and `pending_label` (`"warning in 3 s"` while a raise waits for its debounce, else `""`).
 
 - Every `telemetry` WebSocket message carries `rules` (the full evaluation for that packet).
-- The WebSocket also pushes `alert_rules` (`{"rules": [...]}`) every 2 s, re-evaluated with the current link ages, because `PI_LINK` and `BMS_LINK` change without a packet.
+- The WebSocket also pushes `alert_rules` (`{"rules": [...]}`) every 2 s, re-evaluated with the current link ages and debounce timers (without adding the old packet to the temperature history or the vibration baseline again), because the link rules change without a packet.
 - `GET /api/v1/alerts/rules` returns the same evaluation on demand; `/api/v1/diagnostics/events` includes it as `current_evaluation`.
-- Events are stored only on transitions (a rule starts firing or changes level): `event_id` = `EVT-<device_id>-<rule id>-<uuid>`. A `diagnostic_alert` message carries the result fields plus the older names `rule_id`, `rule_name`, `severity`, `source_component`, `observed_value`, `configured_threshold` and `data_source`.
-- A capacity test aborts on any `CRITICAL` rule except `CELL_UNDER_VOLTAGE` (its critical level lies above the 2.5 V cut-off).
+- Events are stored only on transitions to `WARNING` or `CRITICAL` (a rule starts firing or changes level): `event_id` = `EVT-<device_id>-<rule id>-<uuid>`. A `diagnostic_alert` message carries the result fields plus the older names `rule_id`, `rule_name`, `severity`, `source_component`, `observed_value`, `configured_threshold` and `data_source`.
+- The SoH and resistance inputs are refreshed by the backend's maintenance job and at start-up; the vibration baseline is seeded at start-up from the stored resting rows of the last 24 h.
+- A capacity test aborts on any `CRITICAL` rule except `CELL_UNDER_VOLTAGE`, `PACK_UNDER_VOLTAGE` and `BMS_SOC` (the end of a discharge test is meant to reach them).
 - The dashboard keeps the alert lifecycle (ACTIVE → ACKNOWLEDGED → CLEARED, then a new ACTIVE alert on a re-trigger) and the acknowledgements in the browser.
 
-## 6. SQLite Schema (`schema_migrations` v5)
+## 6. SQLite Schema (`schema_migrations` v8)
 
-Tables: `ml_cycle_measurements` (internal, see below), `telemetry_records`, `telemetry_minute`, `sensor_status`, `diagnostic_events`, `experiment_sessions`, `capacity_test_runs`, `dataset_metadata`, `model_metadata`, `inference_records`, `system_events`. A v1 database is migrated in place at start-up: the new `telemetry_records` columns are added with `ALTER TABLE` and `ts_ms` is back-filled from `timestamp`. The v1 `capacity_tests` table is no longer used (it is left untouched in migrated databases).
+Tables: `pack_usage`, `pack_cycle_observations`, `capacity_labels` (section 3.9), `ml_cycle_measurements` (legacy, see below), `telemetry_records`, `telemetry_minute`, `sensor_status`, `diagnostic_events`, `experiment_sessions`, `capacity_test_runs`, `dataset_metadata`, `model_metadata`, `inference_records`, `system_events`. A v1 database is migrated in place at start-up: the new `telemetry_records` columns are added with `ALTER TABLE` and `ts_ms` is back-filled from `timestamp`. The v1 `capacity_tests` table is no longer used (it is left untouched in migrated databases).
 
-- `telemetry_records` (one row per accepted packet, about 1 Hz; deleted after `BV_RAW_RETENTION_DAYS`, default 30, once rolled up): `timestamp` (effective sample time, UTC ISO), `received_at`, `source`, measurements, `temp_01..04`, `accel_*`, `gyro_*`, `cell_voltages_json` (group voltages as received, nulls kept), `sensor_status_json`, `validity_json`, plus the v2 columns `ts_ms` (effective time in epoch ms, indexed; used for ordering, range queries and aggregation), `device_timestamp`, `uptime_ms`, `ingest_channel` (`BRIDGE` / `HTTP`), `current_acs758`, `load_on`, `imbalance_mv`, `bms_json`.
+- `telemetry_records` (one row per accepted packet, about 1 Hz; deleted after `BV_RAW_RETENTION_DAYS`, default 90, once rolled up): `timestamp` (effective sample time, UTC ISO), `received_at`, `source`, measurements, `temp_01..04`, `accel_*`, `gyro_*`, `cell_voltages_json` (group voltages as received, nulls kept), `sensor_status_json`, `validity_json`, plus the v2 columns `ts_ms` (effective time in epoch ms, indexed; used for ordering, range queries and aggregation), `device_timestamp`, `uptime_ms`, `ingest_channel` (`BRIDGE` / `HTTP`), `current_acs758`, `load_on`, `imbalance_mv`, `bms_json`.
 - `telemetry_minute` (kept forever, about 525k rows a year): `minute_ms` (primary key, start of the UTC minute), `sample_count`, `ah_discharge`, `ah_charge` (charge moved in that minute), and for each of `v`, `i`, `p`, `soc`, `t1`..`t4`, `imb` the columns `<x>_min`, `<x>_mean`, `<x>_max`, `<x>_n`. Only complete minutes are written; the job runs every `BV_MAINTENANCE_INTERVAL_S` (default 60 s), and raw rows are deleted only when they are both rolled up and older than the retention window.
-- `capacity_test_runs`: `test_id` (primary key), `pack_id`, `status` (`RUNNING` / `COMPLETED` / `ABORTED`), `started_at`, `ended_at`, `stop_reason`, `start_voltage`, `end_voltage`, `min_cell_voltage`, `ah_integrated`, `wh_integrated`, `duration_s`, `mean_temp_c`, `sample_count`, `reference_capacity_ah`, `data_source`, `load_commanded`, `notes`, and since v4 `cycles_at_start`, `bms_cycles_at_start` and `curve_json` (`[[ah, v], ...]`, at most 600 points, written when the run ends). v3 added `telemetry_minute.sim_count`; v4 adds these three columns in place; v5 adds `start_soc_pct`.
+- `capacity_test_runs`: `test_id` (primary key), `pack_id`, `status` (`RUNNING` / `COMPLETED` / `ABORTED`), `started_at`, `ended_at`, `stop_reason`, `start_voltage`, `end_voltage`, `min_cell_voltage`, `ah_integrated`, `wh_integrated`, `duration_s`, `mean_temp_c`, `sample_count`, `reference_capacity_ah`, `data_source`, `load_commanded`, `notes`, and since v4 `cycles_at_start`, `bms_cycles_at_start` and `curve_json` (`[[ah, v], ...]`, at most 600 points, written when the run ends). v3 added `telemetry_minute.sim_count`; v4 adds these three columns in place; v5 adds `start_soc_pct`; v7 adds `kind` (`LOAD_BANK` / `MANUAL`), `ah_before_start` and `measured_capacity_ah`.
 - `experiment_sessions.pack_id` and `capacity_test_runs.pack_id` default to the pack ID of `shared/hardware.json`.
-- `ml_cycle_measurements`: the model's per-cycle inputs, kept after raw telemetry retention deletes the 1 Hz rows:
-  - `test_id` (primary key, a completed capacity test);
-  - `ir` (load-step resistance proxy, Ω);
-  - `tavg`, `tmax` (T1/T2 cell temperatures, °C).
-
-  A row is written when a hardware capacity test completes after starting at ≥ 98 % SoC with a DALY cycle count. The table is created by `create_all`, needs no migration step, and does not change the schema version.
+- `pack_usage` (one row per pack): running discharge / charge Ah, the last processed row id, DALY counter (first and latest), the open window (start, load-step resistances, temperatures), the current discharge excursion and the full-charge state for automatic labels.
+- `pack_cycle_observations`: `pack_id`, `window` (unique per pack), `cycle`, `efc`, `bms_cycles`, `cycles_while_unmonitored`, `started_ms`, `ended_ms`, `ir_ohm` (null when no load step), `ir_steps`, `ir_note` (the skip reason), `tavg`, `tmax`, `avg_dod_pct`, `dod_excursions`, and since v8 `rest_imbalance_mv` (mean max − min of the groups while \|I\| < `alerts.rest_current_a`, null when the pack never rested in the window) and `rest_imbalance_n` (resting samples). These are the model inputs and are kept after raw retention. v8 also adds `pack_usage.window_rest_imb_sum` / `window_rest_imb_n` (the open window's running sum).
+- `capacity_labels`: `pack_id`, `kind`, `at_ms`, `capacity_ah`, `reference_capacity_ah`, `efc`, `cycle`, `full_at_ms`, `end_min_cell_v`, `end_current_a`, `test_id`, `note` (the API adds `soh_pct` = capacity / reference × 100).
+- `ml_cycle_measurements`: per-test model inputs of schema v4-v6 (completed capacity tests). Kept for old databases; no longer written or read.
 
 All database work for HTTP routes and the serial bridge runs in worker threads, off the event loop.
 
