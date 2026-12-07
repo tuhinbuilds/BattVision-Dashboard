@@ -201,7 +201,8 @@ export function startTelemetryController(overrides: Partial<ControllerDeps> = {}
         events.getState().logEvent('CAP-100', 'CAPACITY TEST', `${demoRun.current.testId} started on the simulator${notes ? `: ${notes}` : ''}.`, 'INFO', 'SIMULATED');
         return;
       }
-      const res = await deps.capacityApi.start(notes);
+      // No load switching in this build: a MANUAL test (no LOAD ON; the operator connects the load).
+      const res = await deps.capacityApi.start(notes, !getHardwareConfig().loadBank.fitted);
       if (!res.ok) {
         capacity.getState().setError(res.error);
         return;

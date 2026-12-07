@@ -93,6 +93,8 @@ export interface BackendTelemetryPayload {
     dsg_mos?: boolean | null;
     cycles?: number | null;
     state?: string | null;
+    protection_flags?: string[] | null;
+    fault_code?: number | null;
   } | null;
   sensor_status?: Record<string, string>;
 }
@@ -317,6 +319,8 @@ export function snapshotFromBackendPacket(
         dischargeMosOn: m(bool(p.bms?.dsg_mos), 'DALY', 'DALY MOSFET state missing'),
         cycleCount: m(num(p.bms?.cycles), 'DALY', 'DALY cycle count missing'),
         state: m(bmsState(p.bms?.state), 'DALY', 'DALY state missing'),
+        protectionFlags: Array.isArray(p.bms?.protection_flags) ? p.bms!.protection_flags!.filter((f): f is string => typeof f === 'string' && f !== '') : [],
+        faultCode: num(p.bms?.fault_code),
         lastFrameAt: ctx.receivedAt,
       }
     : {
@@ -326,6 +330,8 @@ export function snapshotFromBackendPacket(
         dischargeMosOn: unavailable<boolean>(bmsMissing),
         cycleCount: unavailable(bmsMissing),
         state: unavailable(bmsMissing),
+        protectionFlags: null,
+        faultCode: null,
         lastFrameAt: ctx.prevBmsLastFrameAt,
       };
   const bmsAge = bms.lastFrameAt === null ? Infinity : ctx.receivedAt - bms.lastFrameAt;
@@ -385,6 +391,9 @@ export interface BackendLinkStatus {
   framesPerS: number | null;
   badFrames: number | null;
   piLinkLost: boolean | null;
+  /** The serial device the backend reads the ESP32 from (null: none configured) and whether it is open. */
+  serialPort: string | null;
+  portOpen: boolean | null;
   receivedAt: number;
 }
 
@@ -399,6 +408,8 @@ export function parseLinkStatus(data: unknown, receivedAt: number): BackendLinkS
     framesPerS: num(d.frames_per_s),
     badFrames: num(d.bad_frames),
     piLinkLost: bool(d.pi_link_lost),
+    serialPort: str(d.serial_port),
+    portOpen: bool(d.port_open),
     receivedAt,
   };
 }
@@ -459,7 +470,8 @@ async function capacityCall(path: string, body?: unknown): Promise<CapacityApiRe
 
 export const backendCapacityApi = {
   list: () => capacityCall('/api/v1/capacity-tests'),
-  start: (notes = '') => capacityCall('/api/v1/capacity-tests/start', { notes }),
+  /** manual: no LOAD ON; the operator connects a resistor load (builds without load switching). */
+  start: (notes = '', manual = false) => capacityCall('/api/v1/capacity-tests/start', manual ? { notes, manual } : { notes }),
   stop: (testId: string) => capacityCall(`/api/v1/capacity-tests/${encodeURIComponent(testId)}/stop`, {}),
   /** One test with its V-vs-Ah curve. */
   get: (testId: string) => capacityCall(`/api/v1/capacity-tests/${encodeURIComponent(testId)}`),
@@ -503,6 +515,17 @@ async function getJson(path: string, timeoutMs = 8000): Promise<unknown | null> 
 /** GET /api/v1/ml/status: model status, card and (once a runtime exists) its outputs. */
 export function fetchMlStatus(): Promise<unknown | null> {
   return getJson('/api/v1/ml/status', 5000);
+}
+
+/** GET /api/v1/pack/usage: equivalent full cycles, DALY counter, cycle observations, capacity labels. */
+export function fetchPackUsage(): Promise<unknown | null> {
+  return getJson('/api/v1/pack/usage', 8000);
+}
+
+/** GET /api/v1/ml/export: every pack's cycle observations and capacity labels, as a download
+ *  for ml/train.py --pack-data on a laptop. */
+export function packDataExportUrl(format: 'json' | 'csv'): string {
+  return `${getBackendHttpBase()}/api/v1/ml/export?format=${format}`;
 }
 
 /** GET /api/v1/ml/replay: is the dataset replay on? Small; null when no backend answers. */

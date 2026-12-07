@@ -29,6 +29,8 @@ function unavailableBms(hw: HardwareConfig, reason: string, lastFrameAt: number 
     dischargeMosOn: unavailable<boolean>(reason),
     cycleCount: unavailable(reason),
     state: unavailable(reason),
+    protectionFlags: null,
+    faultCode: null,
     lastFrameAt,
   };
 }
@@ -132,6 +134,8 @@ export function snapshotFromSimFrame(
         dischargeMosOn: sim(d.dischargeMosOn, 'DALY'),
         cycleCount: sim(d.cycleCount, 'DALY'),
         state: sim(d.state, 'DALY'),
+        protectionFlags: [...d.protectionFlags],
+        faultCode: null,
         lastFrameAt: at,
       }
     : unavailableBms(hw, bmsReason, ctx.prevBmsLastFrameAt);

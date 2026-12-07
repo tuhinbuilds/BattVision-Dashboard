@@ -60,8 +60,9 @@ export const DEMO_TEST_ACCEL = 20;
 /** Below this SoC a capacity test does not measure the full capacity. */
 export const FULL_SOC_PCT = 98;
 
-/** Rules whose CRITICAL level does not abort a test (frontend rule ids). */
-export const NON_ABORTING_RULES = new Set(['CELL_UNDER_VOLTAGE']);
+/** Rules whose CRITICAL level does not abort a test: the end of a discharge test is meant to take
+ * the cells, the pack and the BMS SOC low (same set as the backend). */
+export const NON_ABORTING_RULES = new Set(['CELL_UNDER_VOLTAGE', 'PACK_UNDER_VOLTAGE', 'BMS_SOC']);
 const MAX_CURVE_POINTS = 4000;
 /** Frames further apart than this (wall clock) are not integrated. */
 const MAX_FRAME_GAP_MS = 10_000;
