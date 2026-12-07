@@ -13,7 +13,7 @@ import { fmt, isValidNumber } from '../lib/format';
 import type { CapacityTestRecord } from '../services/capacityTest';
 import { ProvenanceGlyph } from '../ui/ProvenanceGlyph';
 import { RollingNumber } from '../ui/RollingNumber';
-import { EOL_SOH_PCT, rulErrorText, sohErrorText } from './model';
+import { EOL_SOH_PCT, rulErrorText, rulEstimateText, sohErrorText, sohEstimateText } from './model';
 import type { HealthSummary } from './summary';
 
 const SIZE = 400;
@@ -47,8 +47,10 @@ interface Props {
 
 export const LifeRing = memo(function LifeRing({ summary, tests }: Props) {
   const uid = useId().replace(/:/g, '');
-  const { soh, rul, basis, eol, errors } = summary;
-  const sohError = basis === 'MODEL' || basis === 'REPLAY' ? sohErrorText(errors.soh) : null;
+  const { soh, rul, basis, eol, errors, model, measured } = summary;
+  // Model 2.0.0 states the stage, its tier and its measured band; an older card only its error.
+  const staged = basis === 'MODEL' && model.stage !== null;
+  const sohError = staged ? sohEstimateText(model) : basis === 'MODEL' || basis === 'REPLAY' ? sohErrorText(errors.soh) : null;
   const v = soh.value;
   const has = isValidNumber(v);
   const fillTo = has ? angleOf(v) : START;
@@ -66,19 +68,20 @@ export const LifeRing = memo(function LifeRing({ summary, tests }: Props) {
         ? 'Simulated capacity test'
         : 'Measured by capacity test'
       : basis === 'MODEL'
-      ? `Estimated by the model${sohError ? ` · ${sohError}` : ''}`
+      ? `Estimated for this pack${sohError ? ` · ${sohError}` : ''}`
       : basis === 'REPLAY'
       ? `Predicted SoH · ${soh.source}${sohError ? ` · ${sohError}` : ''}`
       : soh.source;
   // Inside the dial only short words fit (its inner circle is ~70 % of the ring's width); the
   // error figures and reasons go in the notes right under it, so nothing runs over the arc.
   const centreBasis =
-    basis === 'TEST' ? basisText : basis === 'MODEL' ? 'Estimated by the model' : basis === 'REPLAY' ? 'Predicted SoH · simulated replay' : null;
+    basis === 'TEST' ? basisText : basis === 'MODEL' ? 'Estimated for this pack' : basis === 'REPLAY' ? 'Predicted SoH · simulated replay' : null;
   const rulValid = isValidNumber(rul.value);
   const notes: string[] = [];
   if (sohError) notes.push(`SoH ${sohError}`);
   if (!centreBasis) notes.push(`SoH: ${soh.source}`);
-  notes.push(rulValid ? `RUL ${rulErrorText(errors.rul)}` : `RUL: ${rul.source}`);
+  if (basis === 'MODEL' && measured) notes.push(`Measured ${fmt(measured.soh.value, '%', 1)} · ${measured.text}`);
+  notes.push(rulValid ? `RUL ${staged ? `indicative · ${rulEstimateText(model)}` : rulErrorText(errors.rul)}` : `RUL: ${rul.source}`);
   const when = summary.test ? new Date(summary.test.endedAt ?? summary.test.startedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : null;
 
   return (

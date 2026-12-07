@@ -11,7 +11,7 @@ import { EmptyState } from '../ui/EmptyState';
 import { Faceplate } from '../ui/Faceplate';
 import { ProvenanceGlyph } from '../ui/ProvenanceGlyph';
 import { Scope } from '../ui/Scope';
-import type { ModelInfo } from './model';
+import { calibrationText, type ModelInfo } from './model';
 import { duration } from './TestBay';
 import type { WearData } from './useWear';
 
@@ -140,7 +140,7 @@ export function WearPanel({ wear }: { wear: WearData }) {
           />
         ) : null}
       </Row>
-      <Row
+      {wear.source !== 'backend' && <Row
         label="Cycles"
         m={efcM}
         unit="EFC"
@@ -157,7 +157,7 @@ export function WearPanel({ wear }: { wear: WearData }) {
             </span>
           </>
         }
-      />
+      />}
     </Faceplate>
   );
 }
@@ -188,6 +188,7 @@ export const ModelCardPanel = memo(function ModelCardPanel({ model }: { model: M
     ['R²', metric(h?.r2, 3)],
     ['SoH error', card?.errors.soh ? `held-out MAE ${card.errors.soh.heldOutMae.toFixed(2)} pp${card.errors.soh.cvMae !== null ? ` · cross-validated ${card.errors.soh.cvMae.toFixed(2)} pp` : ''}` : '—'],
     ['RUL error', card?.errors.rul ? `indicative · held-out MAE ${Math.round(card.errors.rul.heldOutMae)} cycles${card.errors.rul.cvMae !== null ? ` · cross-validated ${Math.round(card.errors.rul.cvMae)}\u00a0cycles` : ''}` : '—'],
+    ['Pack calibration', model.calibration ? calibrationText(model.calibration) : '—'],
     ['Deployed', card?.deployedAt ? new Date(card.deployedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '—'],
   ];
   return (
@@ -219,7 +220,7 @@ export const TestList = memo(function TestList({ tests, running }: { tests: Capa
   return (
     <Faceplate title="Capacity tests" meta={mode === 'DEMO' ? 'Run on the simulator this session' : 'Stored on the Pi'} className="o-tests">
       {!rows.length ? (
-        <EmptyState reason={!canRun ? `No capacity test ${mode === 'DEMO' ? 'this session' : reachable ? 'stored on the Pi' : 'here'}. ${LOAD_BANK_NOT_FITTED}.` : mode === 'DEMO' ? 'No test yet this session. Start one to measure the simulated pack.' : reachable ? 'No capacity test stored on the Pi yet.' : 'Needs the backend: tests are stored on the Pi.'} />
+        <EmptyState reason={!canRun ? (mode === 'HARDWARE' ? (reachable ? 'No capacity test stored on the Pi yet. This build has no load switching: start a manual test and connect the resistor load yourself.' : 'Needs the backend: tests are stored on the Pi.') : `No capacity test this session. ${LOAD_BANK_NOT_FITTED}.`) : mode === 'DEMO' ? 'No test yet this session. Start one to measure the simulated pack.' : reachable ? 'No capacity test stored on the Pi yet.' : 'Needs the backend: tests are stored on the Pi.'} />
       ) : (
         <div className="o-tests__list" role="group" aria-label="Capacity tests">
           <div className="o-tests__row o-tests__row--head" aria-hidden="true">

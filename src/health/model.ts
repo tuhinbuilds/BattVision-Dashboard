@@ -45,6 +45,9 @@ export interface Projection {
   hi: number[];
 }
 
+/** Stage of history behind an estimate (model 2.0.0): 1-4, 5-19 or 20+ observations. */
+export type ModelStage = '1-4' | '5-19' | '20+';
+
 export interface ModelInfo {
   status: ModelStatus;
   card: ModelCard | null;
@@ -52,6 +55,34 @@ export interface ModelInfo {
   rulCycles: number | null;
   projection: Projection | null;
   note: string;
+  /** Stage, its confidence tier and its held-out MAE band, as model_card.json measured them. */
+  stage: ModelStage | null;
+  confidence: string | null;
+  sohBandPct: number | null;
+  rulBandCycles: number | null;
+  /** Cycle observations of this pack the estimate used. */
+  observationsUsed: number | null;
+  /** The model's own SoH; equals sohPct unless this pack's calibration is ON. */
+  sohModelPct: number | null;
+  calibrated: boolean;
+  calibration: CalibrationInfo | null;
+}
+
+/** This pack's calibration of the model SoH against its capacity labels (GET /api/v1/ml/status). */
+export interface CalibrationInfo {
+  status: 'ON' | 'OFF' | 'NOT_CALIBRATED' | 'STALE';
+  note: string;
+  version: number | null;
+  fittedAt: number | null;
+  nLabels: number | null;
+  kind: 'offset' | 'offset_scale' | null;
+  offsetPp: number | null;
+  scale: number | null;
+  /** MAE of the uncorrected model on the labels, and of the correction leave-one-label-out. */
+  maeBeforePp: number | null;
+  maeAfterPp: number | null;
+  needsLabels: number;
+  labelsAvailable: number | null;
 }
 
 export const EOL_SOH_PCT = 80;
@@ -63,7 +94,96 @@ export const NO_MODEL: ModelInfo = {
   rulCycles: null,
   projection: null,
   note: 'Model status unknown',
+  stage: null,
+  confidence: null,
+  sohBandPct: null,
+  rulBandCycles: null,
+  observationsUsed: null,
+  sohModelPct: null,
+  calibrated: false,
+  calibration: null,
 };
+
+const STAGE_WORDS: Record<ModelStage, string> = {
+  '1-4': 'early estimate',
+  '5-19': 'developing estimate',
+  '20+': 'full-history estimate',
+};
+
+/** "early estimate (3 observations)"; null without a stage. */
+export function stageText(m: Pick<ModelInfo, 'stage' | 'observationsUsed'>): string | null {
+  if (!m.stage) return null;
+  const n = m.observationsUsed;
+  return `${STAGE_WORDS[m.stage]}${n !== null ? ` (${n} observation${n === 1 ? '' : 's'})` : ''}`;
+}
+
+/** "± 0.6 pp · early estimate (3 observations) · normal confidence · model 2.0.0" for the SoH. */
+export function sohEstimateText(m: ModelInfo): string {
+  const parts = [
+    m.sohBandPct !== null ? `±\u00a0${m.sohBandPct.toFixed(1)} pp` : null,
+    stageText(m),
+    m.confidence ? `${m.confidence} confidence` : null,
+    m.card ? `model ${m.card.version}` : null,
+    m.calibrated && m.calibration?.nLabels ? `calibrated on ${m.calibration.nLabels} labels` : null,
+  ];
+  return parts.filter(Boolean).join(' · ');
+}
+
+/** Same for the RUL, with its band in cycles. */
+export function rulEstimateText(m: ModelInfo): string {
+  const parts = [
+    m.rulBandCycles !== null ? `±\u00a0${Math.round(m.rulBandCycles)} cycles` : null,
+    stageText(m),
+    m.confidence ? `${m.confidence} confidence` : null,
+    m.card ? `model ${m.card.version}` : null,
+  ];
+  return parts.filter(Boolean).join(' · ');
+}
+
+/**
+ * "calibrated on 3 labels (7 Dec 2026) · error 3.00 → 2.00 pp", or why there is no correction.
+ * The errors are the uncorrected model's MAE on the labels and the correction's
+ * leave-one-label-out MAE, as the Pi measured them.
+ */
+export function calibrationText(c: CalibrationInfo | null): string {
+  if (!c) return 'not calibrated yet';
+  const when = c.fittedAt !== null ? new Date(c.fittedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : null;
+  const errors = c.maeBeforePp !== null && c.maeAfterPp !== null ? `error ${c.maeBeforePp.toFixed(2)} → ${c.maeAfterPp.toFixed(2)} pp` : null;
+  switch (c.status) {
+    case 'ON':
+      return [`calibrated on ${c.nLabels} labels${when ? ` (${when})` : ''}`, errors].filter(Boolean).join(' · ');
+    case 'OFF':
+      return [`not applied: on ${c.nLabels} labels the correction did not beat the model`, errors].filter(Boolean).join(' · ');
+    case 'STALE':
+      return 'refitting for the deployed model';
+    default:
+      return `not calibrated yet (needs ${c.needsLabels} capacity labels${c.labelsAvailable !== null ? `, has ${c.labelsAvailable}` : ''})`;
+  }
+}
+
+export function parseCalibration(v: unknown): CalibrationInfo | null {
+  if (!v || typeof v !== 'object') return null;
+  const c = v as Record<string, unknown>;
+  const status = c.status === 'ON' || c.status === 'OFF' || c.status === 'NOT_CALIBRATED' || c.status === 'STALE' ? c.status : null;
+  if (!status) return null;
+  const f = c.fit && typeof c.fit === 'object' ? (c.fit as Record<string, unknown>) : {};
+  const fitted = str(f.fitted_at);
+  const n = (x: unknown) => (isValidNumber(x) ? x : null);
+  return {
+    status,
+    note: str(c.note) ?? '',
+    version: n(f.version),
+    fittedAt: fitted && Number.isFinite(Date.parse(fitted)) ? Date.parse(fitted) : null,
+    nLabels: n(f.n_labels),
+    kind: f.kind === 'offset' || f.kind === 'offset_scale' ? f.kind : null,
+    offsetPp: n(f.offset_pp),
+    scale: n(f.scale),
+    maeBeforePp: n(f.mae_uncorrected_pp),
+    maeAfterPp: n(f.mae_loo_pp),
+    needsLabels: n(c.needs_labels) ?? 2,
+    labelsAvailable: n(c.labels_available),
+  };
+}
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const num = (v: unknown): number | null => (isValidNumber(v) ? v : null);
@@ -136,6 +256,8 @@ export function parseMlStatus(body: unknown): ModelInfo {
       : null;
   // Outputs count only from a deployed model.
   const live = status === 'DEPLOYED';
+  const stage = b.stage === '1-4' || b.stage === '5-19' || b.stage === '20+' ? b.stage : null;
+  const estimated = live && stage !== null;
   return {
     status,
     card,
@@ -143,6 +265,14 @@ export function parseMlStatus(body: unknown): ModelInfo {
     rulCycles: live ? num(b.rul_cycles) : null,
     projection: live ? parseProjection(b.projection) : null,
     note: str(b.note) ?? '',
+    stage: estimated ? stage : null,
+    confidence: estimated ? str(b.confidence) : null,
+    sohBandPct: estimated ? num(b.soh_mae_band_pct) : null,
+    rulBandCycles: estimated ? num(b.rul_mae_band_cycles) : null,
+    observationsUsed: live ? num(b.observations_used) : null,
+    sohModelPct: live ? num(b.soh_pct_model) ?? num(b.soh_pct) : null,
+    calibrated: live && b.calibrated === true,
+    calibration: parseCalibration(b.calibration),
   };
 }
 

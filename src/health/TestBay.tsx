@@ -8,7 +8,7 @@
 import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { LOAD_BANK_NOT_FITTED, measurementSources, probeThreshold } from '../config/hardware';
+import { measurementSources, probeThreshold } from '../config/hardware';
 import { fmt, formatTimeShort, isValidNumber, safeMin } from '../lib/format';
 import { backendCapacityApi } from '../services/backendApiService';
 import { DEMO_TEST_ACCEL, FULL_SOC_PCT, parseBackendCapacityTest, type CapacityTestRecord } from '../services/capacityTest';
@@ -80,10 +80,12 @@ function Checklist({ onNext }: { onNext: () => void }) {
   const full = isValidNumber(soc.value) && soc.value >= FULL_SOC_PCT;
   const hot = hs && hsLim && isValidNumber(hs.value) && hs.value > hsLim.warning;
   const lb = hw.loadBank;
+  // No load switching in this build: on the real pack the test is MANUAL (no LOAD ON).
+  const manual = mode === 'HARDWARE' && !lb.fitted;
 
   return (
     <div className="o-bay__body o-bay__body--check">
-      <p className="o-bay__lead">Three things on the bench before the load bank switches on.</p>
+      <p className="o-bay__lead">{manual ? 'Manual capacity test: three things on the bench before you connect the load.' : 'Three things on the bench before the load bank switches on.'}</p>
       <Check
         checked={ticks[0]}
         onToggle={() => toggle(0)}
@@ -93,7 +95,9 @@ function Checklist({ onNext }: { onNext: () => void }) {
           <>
             <ProvenanceGlyph provenance={soc.provenance} source={soc.source} />
             Now {fmt(soc.value, '% SoC', 1)} · {fmt(v.value, 'V', 2)}.{' '}
-            {full ? 'Looks full.' : `A test measures the full capacity only from ${FULL_SOC_PCT} % or more; charge to 14.6 V and let the current taper first.`}
+            {manual
+              ? `The Pi measures capacity from the last full charge it detected (≥ ${hw.usage.labelFullPackV} V with the current below ${hw.charger.taperStopCurrentA} A). Without one the Ah are recorded but no capacity is taken.`
+              : full ? 'Looks full.' : `A test measures the full capacity only from ${FULL_SOC_PCT} % or more; charge to 14.6 V and let the current taper first.`}
           </>
         }
       >
@@ -106,8 +110,14 @@ function Checklist({ onNext }: { onNext: () => void }) {
       <Check
         checked={ticks[1]}
         onToggle={() => toggle(1)}
-        title="The load bank is connected"
-        hint={<>{lb.description} on the XT60 load port: {fmt(lb.resistanceOhm, 'Ω', 1)} in total, about {fmt(lb.nominalCurrentA, 'A', 1)} and {fmt(lb.nominalPowerW, 'W', 0)} at {hw.pack.nominalVoltageV} V.</>}
+        title={manual ? 'You connect the resistor load' : 'The load bank is connected'}
+        hint={
+          manual ? (
+            <>The Pi sends no LOAD ON in this build. Connect the load on the XT60 load port once the test has started (e.g. {lb.description}: {fmt(lb.resistanceOhm, 'Ω', 1)}, about {fmt(lb.nominalCurrentA, 'A', 1)}), and disconnect it yourself at the end.</>
+          ) : (
+            <>{lb.description} on the XT60 load port: {fmt(lb.resistanceOhm, 'Ω', 1)} in total, about {fmt(lb.nominalCurrentA, 'A', 1)} and {fmt(lb.nominalPowerW, 'W', 0)} at {hw.pack.nominalVoltageV} V.</>
+          )
+        }
       />
       <Check
         checked={ticks[2]}
@@ -148,8 +158,8 @@ function Confirm({ onBack }: { onBack: () => void }) {
   const hours = ((isValidNumber(soc) ? soc : 100) / 100) * hw.pack.capacityAh / amps;
   useEffect(() => setError(null), [setError]);
   const demo = mode === 'DEMO';
-  // HARDWARE without load switching: the backend refuses the test, so say it before the click.
-  const noLoad = !demo && !hw.loadBank.fitted;
+  // HARDWARE without load switching: a MANUAL test (no LOAD ON; the operator connects the load).
+  const manual = !demo && !hw.loadBank.fitted;
   return (
     <div className="o-bay__body o-bay__body--confirm">
       <dl className="o-bay__facts">
@@ -158,8 +168,8 @@ function Confirm({ onBack }: { onBack: () => void }) {
           <dd>
             {demo
               ? `The simulator switches to the load-bank profile and runs ×${DEMO_TEST_ACCEL}. Ah are integrated from the simulated current.`
-              : noLoad
-              ? LOAD_BANK_NOT_FITTED
+              : manual
+              ? `No LOAD ON is sent: connect the resistor load now. The Pi integrates Ah from the ${measurementSources(hw).pack} current; the capacity counts from the last full charge it detected.`
               : `The Pi sends LOAD ON to the ESP32. The backend integrates Ah from the ${measurementSources(hw).pack} current until the pack is empty.`}
           </dd>
         </div>
@@ -173,7 +183,9 @@ function Confirm({ onBack }: { onBack: () => void }) {
         <div>
           <dt>It stops by itself</dt>
           <dd>
-            At the cut-off ({hw.pack.cutoffVoltageV.toFixed(1)} V pack, or {hw.pack.cellCutoffVoltageV.toFixed(2)} V on any group), on any critical alert (except under-voltage, which sits above the cut-off), if the link is lost, or when you press Stop.
+            {manual
+              ? `When the lowest group reaches ${hw.usage.manualTestEndCellV.toFixed(2)} V or the BMS switches discharge off, on any critical alert (except under-voltage), if the link is lost, or when you press Stop. The Pi cannot switch the load off: disconnect it yourself.`
+              : `At the cut-off (${hw.pack.cutoffVoltageV.toFixed(1)} V pack, or ${hw.pack.cellCutoffVoltageV.toFixed(2)} V on any group), on any critical alert (except under-voltage, which sits above the cut-off), if the link is lost, or when you press Stop.`}
           </dd>
         </div>
         <div>
@@ -187,14 +199,14 @@ function Confirm({ onBack }: { onBack: () => void }) {
         <button
           type="button"
           className="o-btn o-btn--primary o-btn--arm"
-          disabled={busy || noLoad}
+          disabled={busy}
           onClick={async () => {
             setBusy(true);
             await start(demo ? 'DEMO capacity test' : '');
             setBusy(false);
           }}
         >
-          {busy ? 'Starting…' : 'Start capacity test'}
+          {busy ? 'Starting…' : manual ? 'Start manual capacity test' : 'Start capacity test'}
         </button>
       </div>
     </div>
