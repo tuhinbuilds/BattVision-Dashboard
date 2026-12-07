@@ -1,7 +1,7 @@
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from 'motion/react';
 import { Suspense, useEffect, useRef } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
-import { DatasetReplayBanner, DatasetReplayProvider } from '../health/DatasetReplay';
+import { DatasetReplayProvider } from '../health/DatasetReplay';
 import { usePrefsStore } from '../stores/prefsStore';
 import { useUiStore } from '../stores/uiStore';
 import { useReducedMotion, useRootAttributes } from '../ui/hooks';
@@ -114,7 +114,6 @@ export function Shell() {
       <Flare on={alerts.critical} acknowledged={!alerts.unacknowledgedCritical} />
       {!kiosk && <StatusRail critical={alerts.critical} />}
       <div className="o-stage" ref={stageRef}>
-        <DatasetReplayBanner />
         <LayoutGroup>
           <AnimatePresence mode="wait" initial={false}>
             <motion.main

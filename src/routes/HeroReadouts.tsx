@@ -2,7 +2,7 @@
 import { fmt, isValidNumber } from '../lib/format';
 import { useHardwareConfig } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
-import { currentWords } from '../ui/flow';
+import { currentWords, flowOf, FLOW_DEAD_BAND_A } from '../ui/flow';
 import type { TelemetrySnapshot } from '../types/measurement';
 import { Readout, ReadoutSize } from '../ui/Readout';
 import { useM, useTrace } from './useLive';
@@ -30,10 +30,12 @@ export function HeroReadouts({ size = 'hero', withTrace = true, snapshot }: { si
   const tp = useTrace('power');
   const ts = useTrace('bmsSoc');
   const words = currentWords(i, { bmsState, packVoltage: v.value, chargerVoltage: hw.charger.voltageV, simPhase: phase });
+  // Signed (+ = discharge, - = charge); inside the dead-band the pack is idle and reads ~0 A.
+  const idle = flowOf(i) === 'rest';
   return (
     <div className={`o-heroes o-heroes--${size}`}>
       <Readout sharedId="ro-voltage" label="Pack voltage" m={v} unit="V" decimals={2} size={size} trace={withTrace ? tv : undefined} />
-      <Readout sharedId="ro-current" label="Current" m={i} unit="A" decimals={2} size={size} tone="flow" absolute trace={withTrace ? ti : undefined} note={words} />
+      <Readout sharedId="ro-current" label="Current" m={i} unit="A" decimals={2} size={size} tone="flow" signed display={idle ? '~0' : undefined} trace={withTrace ? ti : undefined} note={idle ? `Idle · |I| < ${FLOW_DEAD_BAND_A} A counts as 0` : words} />
       <Readout sharedId="ro-power" label="Power" m={p} unit="W" decimals={1} size={size} absolute trace={withTrace ? tp : undefined} />
       <Readout
         sharedId="ro-soc"

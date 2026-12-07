@@ -35,6 +35,10 @@ export interface ReadoutProps {
   sharedId?: string;
   /** Show absolute value (e.g. current magnitude while the sign is in the note). */
   absolute?: boolean;
+  /** Show the sign of positive values too (+5.12). */
+  signed?: boolean;
+  /** Text shown instead of the number (e.g. "~0" inside the current dead-band). */
+  display?: string;
 }
 
 export function Trace({ values }: { values: (number | null)[] }) {
@@ -76,9 +80,11 @@ export const Readout = memo(function Readout({
   note,
   sharedId,
   absolute = false,
+  signed = false,
+  display,
 }: ReadoutProps) {
   const value = absolute && isValidNumber(m.value) ? Math.abs(m.value) : m.value;
-  const text = fmt(value, '', decimals);
+  const text = display !== undefined && isValidNumber(value) ? display : signed ? fmtSigned(value, '', decimals) : fmt(value, '', decimals);
   const missing = text === '—';
   const spoken = `${label} ${missing ? 'not available' : `${text} ${SPOKEN_UNITS[unit] ?? unit}`}, ${spokenProvenance(m)}`;
   const body = (

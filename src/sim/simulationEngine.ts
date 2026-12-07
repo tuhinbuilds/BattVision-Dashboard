@@ -135,6 +135,8 @@ export interface SimBmsFrame {
   current: number;
   /** The DALY's own charge state. */
   state: 'IDLE' | 'CHARGE' | 'DISCHARGE';
+  /** Protection flags: the simulator models none (its cut-off only switches discharge off). */
+  protectionFlags: string[];
   remainingAh: number;
   /** NTC temperatures in whole °C, one per probe (null = probe not reporting). */
   ntc: (number | null)[];
@@ -393,6 +395,7 @@ export function stepSimulation(
           packVoltage: daly01(packVoltage),
           current: currentA === 0 ? 0 : daly01(measuredCurrent),
           state: currentA > 0.5 ? 'DISCHARGE' : currentA < -0.5 ? 'CHARGE' : 'IDLE',
+          protectionFlags: [],
           remainingAh: round((socPct / 100) * hw.pack.capacityAh, 3),
           ntc: temps.map((t) => (t === null ? null : Math.round(t))),
         };

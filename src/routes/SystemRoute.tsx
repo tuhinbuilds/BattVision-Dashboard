@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { DEMO_SCENARIO_ORDER, DEMO_SCENARIOS, SIMULATION_PROFILE_ORDER, SIMULATION_PROFILES, TIME_ACCELERATION_OPTIONS } from '../config/systemConfig';
 import { useModelInfo } from '../health/summary';
 import { fmt, isValidNumber } from '../lib/format';
-import { fetchSystem, type PiSystemInfo } from '../services/backendApiService';
+import { fetchSystem, packDataExportUrl, type PiSystemInfo } from '../services/backendApiService';
 import { playAlertSound } from '../shell/sound';
 import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { usePrefsStore } from '../stores/prefsStore';
@@ -111,6 +111,34 @@ function PiPanel({ info, demo, reachable }: { info: PiSystemInfo | null; demo: b
           <dd><span>{syncLine}</span></dd>
         </div>
       </dl>
+    </Faceplate>
+  );
+}
+
+/** Download of every pack's observations and labels for retraining on a laptop. */
+function PackDataPanel({ demo, reachable }: { demo: boolean; reachable: boolean }) {
+  const ready = !demo && reachable;
+  const meta = demo ? 'Only in HARDWARE: the data lives on the Pi' : reachable ? 'From the Pi’s database' : 'Needs the backend';
+  return (
+    <Faceplate title="Pack data for retraining" meta={meta} className="o-export">
+      <p className="o-set__hint">
+        Every cycle observation and capacity label per pack, with the pack ID and the deployed model version. On the laptop,
+        <code> ml/train.py --pack-data &lt;file&gt;</code> retrains with it and writes a new model only if it is no worse on the
+        held-out lab cells and on the packs’ own labels; then rebuild the bundle and reinstall on the Pi.
+      </p>
+      <div className="o-export__actions">
+        {(['json', 'csv'] as const).map((format) =>
+          ready ? (
+            <a key={format} className="o-btn" href={packDataExportUrl(format)} download>
+              Export {format.toUpperCase()}
+            </a>
+          ) : (
+            <button key={format} type="button" className="o-btn" disabled>
+              Export {format.toUpperCase()}
+            </button>
+          ),
+        )}
+      </div>
     </Faceplate>
   );
 }
@@ -308,6 +336,7 @@ export default function SystemRoute() {
         <PiPanel info={info} demo={demo} reachable={reachable} />
         <DemoPanel />
         <Settings />
+        <PackDataPanel demo={demo} reachable={reachable} />
       </div>
     </div>
   );

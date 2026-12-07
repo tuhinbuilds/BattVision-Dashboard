@@ -1,17 +1,21 @@
 /** Flow direction of the pack current, used for colour (olivine / ion cyan) and motion. */
+import { BUNDLED_HARDWARE } from '../config/hardware';
 import { fmt, isValidNumber } from '../lib/format';
 import type { BmsState, Measurement } from '../types/measurement';
 
 export type Flow = 'discharge' | 'charge' | 'rest' | 'none';
 
-/** Below this magnitude the pack is treated as idle (a 0.3 A electronics draw is "idle"). */
-export const FLOW_DEAD_BAND_A = 0.5;
+/**
+ * Below this magnitude the pack is idle: usage_tracking.current_dead_band_a in
+ * shared/hardware.json (0.3 A), the same band the Pi uses for cycles, sessions and the SoC.
+ */
+export const FLOW_DEAD_BAND_A = BUNDLED_HARDWARE.usage.currentDeadBandA;
 
 export function flowOf(current: Measurement | null | undefined): Flow {
   const v = current?.value;
   if (!isValidNumber(v) || current?.stale) return 'none';
-  if (v > FLOW_DEAD_BAND_A) return 'discharge';
-  if (v < -FLOW_DEAD_BAND_A) return 'charge';
+  if (v >= FLOW_DEAD_BAND_A) return 'discharge';
+  if (v <= -FLOW_DEAD_BAND_A) return 'charge';
   return 'rest';
 }
 
@@ -29,7 +33,7 @@ export function flowWords(current: Measurement | null | undefined, bmsState: Bms
     case 'charge':
       return `Charging · ${fmt(Math.abs(v as number), 'A')}`;
     case 'rest':
-      return 'Idle';
+      return '~0 A idle';
     default:
       if (current?.stale) return 'Stream stale';
       if (bmsState === 'DISCHARGE') return 'Discharging (BMS state)';

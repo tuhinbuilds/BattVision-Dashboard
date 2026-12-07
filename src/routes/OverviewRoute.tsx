@@ -14,7 +14,7 @@ import { useHardwareConfig, useMetaStore } from '../stores/metaStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { ProvenanceGlyph } from '../ui/ProvenanceGlyph';
 import { HeroReadouts } from './HeroReadouts';
-import { rulErrorText, sohErrorText } from '../health/model';
+import { rulErrorText, rulEstimateText, sohErrorText, sohEstimateText } from '../health/model';
 import { useHealthSummary } from '../health/summary';
 import type { Measurement } from '../types/measurement';
 
@@ -53,10 +53,12 @@ function HottestCell() {
     if (!isPackProbe(p) || !m || !isValidNumber(m.value)) return best;
     return !best || m.value > best.value ? { id: p.id, label: p.label, value: m.value, provenance: m.provenance, source: m.source } : best;
   }, null);
-  const limit = hw.thresholds.cellOverTemperatureC;
+  // The pack temperature rule decides the tone: its limits depend on the pack state (tighter while charging).
+  const rule = useTelemetryStore((s) => s.rules.find((r) => r.id === 'TEMP_PACK'));
+  const limit = (rule?.limitKey && Object.values(hw.thresholds).find((l) => l.key === rule.limitKey && l.direction === 'above')) || hw.thresholds.cellOverTemperatureC;
   // Only probes mapped to a cell group are called cell probes; the DALY's own probes are pack probes.
   const onCells = hw.probes.some((p) => p.role === 'CELL');
-  const tone = h === null ? 'none' : h.value > limit.critical ? 'crit' : h.value > limit.warning ? 'warn' : 'ok';
+  const tone = h === null ? 'none' : rule?.state === 'CRITICAL' ? 'crit' : rule?.state === 'WARNING' ? 'warn' : 'ok';
   return (
     <div className="o-support__cell" data-tone={tone}>
       <span className="o-support__k">{h && <ProvenanceGlyph provenance={h.provenance} source={h.source} />}{onCells ? 'Hottest cell probe' : 'Hottest pack probe'}</span>
@@ -88,8 +90,20 @@ function LinksCell() {
 
 export default function OverviewRoute() {
   const hw = useHardwareConfig();
-  // Same decision as the Health page: a capacity test, else a model, else empty placeholder.
-  const { soh, rul, basis, errors } = useHealthSummary();
+  // Same decision as the Health page: this pack's estimate, else a measured capacity, else empty.
+  const { soh, rul, basis, errors, model, measured } = useHealthSummary();
+  const staged = basis === 'MODEL' && model.stage !== null;
+  const measuredText = measured && basis === 'MODEL' ? ` · measured ${fmt(measured.soh.value, '%', 1)}` : '';
+  const sohNote = !isValidNumber(soh.value)
+    ? soh.source
+    : basis === 'TEST'
+      ? soh.provenance === 'SIMULATED' ? 'Simulated capacity test' : `Measured · ${measured?.text ?? soh.source}`
+      : staged
+        ? `This pack · ${sohEstimateText(model)}${measuredText}`
+        : `Model estimate${sohErrorText(errors.soh) ? ` · ${sohErrorText(errors.soh)}` : ''}${measuredText}`;
+  const rulNote = isValidNumber(rul.value)
+    ? `to 80\u00a0% SoH · indicative · ${staged ? rulEstimateText(model) : `${rulErrorText(errors.rul)} · ${rul.source}`}`
+    : `${rul.source} · cycles to 80\u00a0% SoH`;
   const p = hw.pack;
   return (
     <div className="o-overview">
@@ -104,8 +118,8 @@ export default function OverviewRoute() {
         <HeroReadouts />
       </div>
       <section className="o-support" aria-label="Health, alerts, temperature, vibration and links">
-        <HealthCell label="State of health" valueText={fmt(soh.value, '%', 1)} note={isValidNumber(soh.value) ? `${basis === 'TEST' ? (soh.provenance === 'SIMULATED' ? 'Simulated capacity test' : 'Measured by capacity test') : `Model estimate${sohErrorText(errors.soh) ? ` · ${sohErrorText(errors.soh)}` : ''}`}` : soh.source} m={soh} />
-        <HealthCell label="Remaining life" valueText={fmt(rul.value, 'cycles', 0)} note={isValidNumber(rul.value) ? `to 80\u00a0% SoH · ${rulErrorText(errors.rul)} · ${rul.source}` : `${rul.source} · cycles to 80\u00a0% SoH`} m={rul} />
+        <HealthCell label="State of health" valueText={fmt(soh.value, '%', 1)} note={sohNote} m={soh} />
+        <HealthCell label="Remaining life" valueText={fmt(rul.value, 'cycles', 0)} note={rulNote} m={rul} />
         <AlertsCell />
         <HottestCell />
         <VibrationCell />
