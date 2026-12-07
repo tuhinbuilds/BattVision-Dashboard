@@ -20,13 +20,13 @@ Every value on screen says where it came from: **measured**, **estimated** (SoC 
 
 Current sign: positive = discharge.
 
-All of this lives in **one file**, `shared/hardware.json`: pack, pins, sensors, probe roles, thresholds, hysteresis, timeouts. The backend reads it at start-up, the dashboard bundles it, and `GET /api/v1/config` returns it.
+All of this lives in **one file**, `shared/hardware.json`: pack, pins, sensors, probe roles, the DALY's trip settings (`bms_protection`, to verify), alert thresholds with their debounce and hysteresis, timeouts. The backend reads it at start-up, the dashboard bundles it, and `GET /api/v1/config` returns it.
 
 The alert rules are implemented twice:
 - in the backend (`backend/app/diagnostics/alert_rules.py`);
 - in the dashboard (`src/rules/ruleEngine.ts`).
 
-Both pass the same `shared/alert_rule_cases.json`.
+Both pass the same `shared/alert_rule_cases.json`. The rules warn before the DALY trips: info / warning / critical levels, state-aware (charging, discharging, rest), a 5 s debounce (10 s for current and temperature) and a safer value to clear. Rules and limits: `docs/api/API_AND_TELEMETRY_SPEC.md` section 5.
 
 ## The dashboard
 
@@ -96,7 +96,7 @@ npm run typecheck && npm test && npm run build
 cd backend && .venv/bin/python -m pytest -q
 ```
 
-`npm test` runs 174 Vitest tests. pytest runs 90 tests, each on a temporary SQLite file; the ML tests fail (not skip) when the pinned ML runtime or the models are missing.
+`npm test` runs 347 Vitest tests. The backend's pytest runs 233 tests, each on a temporary SQLite file, and `ml/tests` 14; the ML tests fail (not skip) when the pinned ML runtime or the models are missing.
 
 ## Deploy
 
@@ -121,7 +121,7 @@ The backend loads the models and the shared code (`ml/predict.py`, `ml/battvisio
 - `BV_MODELS_DIR`, the model files;
 - `BV_ML_DIR`, the code (default `ml/`).
 
-The pinned runtime is in `backend/requirements.txt`. On the real pack the models need **20 completed full-start capacity tests** before they predict; until then pack SoH and RUL read "unavailable".
+The pinned runtime is in `backend/requirements.txt`. On the real pack the models predict from the **first cycle observation**: one is stored each time the pack's equivalent full cycles (discharge Ah / 18 Ah) pass a whole number, with the median load-step resistance of that window. Each prediction carries its stage (1-4, 5-19 or 20+ observations) and the confidence tier and error band that `ml/models/model_card.json` measured for that stage. Until the first observation with a resistance, pack SoH and RUL read "unavailable". A measured capacity (manual capacity test, or a full charge followed by a discharge to 3.0 V per group) is shown separately as the measured SoH. From 2 such labels the Pi calibrates the model SoH for this pack (used only if it beats the uncorrected model in leave-one-label-out; versions kept, rollback via the API). Retraining with every pack's data is a manual loop: export on the System page → `ml/train.py --pack-data <file>` on a laptop (writes a new model only if it is no worse) → rebuild the bundle → reinstall; see `docs/deployment/DEPLOYMENT_GUIDE.md` (Retraining loop).
 
 **Train** (laptop; needs the raw `.mat` files in `ml/data/raw/`). Retraining also rewrites `src/data/reference_ageing.json`:
 
@@ -157,7 +157,7 @@ Steps: `docs/deployment/DEPLOYMENT_GUIDE.md` (Severson dataset replay).
 ## Documentation
 
 - `docs/architecture/SYSTEM_ARCHITECTURE.md`: data flow, dashboard layers, status, safety boundaries.
-- `docs/api/API_AND_TELEMETRY_SPEC.md`: packets v1.0 / v1.1, REST and WebSocket, alert rules, SQLite schema v5, security.
+- `docs/api/API_AND_TELEMETRY_SPEC.md`: packets v1.0 / v1.1, REST and WebSocket, pack usage (`/api/v1/pack/usage`), alert rules, SQLite schema v8, security.
 - `docs/integration/HARDWARE_AND_DEPLOYMENT_GUIDE.md`: fake and real ESP32, serial bridge, command protocol, clock, environment variables, the bench checklist.
 - `docs/deployment/DEPLOYMENT_GUIDE.md`: Pi (offline bundle, service, hotspot), Vercel, laptop, Docker.
 - `docs/VIVA_DEMO.md`: start commands, the 10-minute demo order, the ML numbers, fallback plan and morning checklist.

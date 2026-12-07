@@ -229,6 +229,7 @@ Each item lives in `shared/hardware.json`, mirrored in `board_config.h`. `check_
 | DS18B20 ROM ids and roles | `firmware.ds18b20_roms` | none pinned (discovery order) | Step 5 |
 | Load-cut limits | `firmware.load_failsafe` | 10 s, 10.0 V, 2.5 V, 85 °C, 5 s | Agree with the DALY settings and the RX24 heatsink data |
 | T3 heatsink limits 70 / 85 °C | `thresholds.heatsink_over_temperature_c` | placeholders | RX24 resistor datasheet (maximum heatsink temperature) |
-| Cell thresholds | `thresholds` | OV 3.65 / 3.70 V, UV 2.80 / 2.60 V, … | HX IFR32700 datasheet and the DALY settings |
+| Cell thresholds | `thresholds` | cell high 3.60 / 3.62 V (charging and 30 min after: info from 3.60 V, 3.67 / 3.70 V), cell low 3.00 / 2.80 V, … | HX IFR32700 datasheet and the DALY settings |
+| DALY trip settings | `bms_protection` | 3.65 / 2.50 V cell, 14.6 / 10.0 V pack, 10 / 20 A, 0 / 50 / 60 °C, 300 mV (`verified: false`) | Read them in the DALY app, then set `verified` to `true` |
 | IRLZ44N with a 3.3 V gate | hardware | — | Step 9 heating check |
 | Buzzer type (active, high = on) | `kBuzzerActiveHigh` | active, high | Bench |

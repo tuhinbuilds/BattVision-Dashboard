@@ -58,7 +58,7 @@ With the backend stopped, HARDWARE shows "--" everywhere with the reason; it nev
 cd backend
 .venv/bin/python -m pytest -q
 ```
-90 tests (including the 21 shared alert-rule cases in `shared/alert_rule_cases.json`, which the frontend's `npm test` checks too). Each test uses its own temporary SQLite file; the real `data/telemetry/battvision.db` is never opened. The serial bridge tests use a pty, so no hardware is needed.
+233 tests (including the 113 shared alert-rule cases in `shared/alert_rule_cases.json`, which the frontend's `npm test` checks too). Each test uses its own temporary SQLite file; the real `data/telemetry/battvision.db` is never opened. The serial bridge tests use a pty, so no hardware is needed.
 
 ## 3. Connecting the ESP32 to the Raspberry Pi
 
@@ -150,7 +150,7 @@ The backend reads these from the process environment, then `<repo>/.env`, then `
 | `BV_SERIAL_BAUD` | `115200` (`esp32_pi_link.baud`) | Serial baud rate |
 | `BV_CORS_ORIGINS` | `http://localhost` and `http://127.0.0.1` on ports 5173, 4173, 3000 | Comma-separated browser origins for CORS and the WebSocket Origin check; `*` is refused at start-up |
 | `BV_ALLOW_LAN_INGEST` | `0` | `1` accepts `POST /api/v1/telemetry/ingest` from LAN hosts, not only `127.0.0.1` / `::1` |
-| `BV_RAW_RETENTION_DAYS` | `30` (minimum 1) | Days of raw 1 Hz telemetry kept; per-minute aggregates are kept forever |
+| `BV_RAW_RETENTION_DAYS` | `90` (minimum 1) | Days of raw 1 Hz telemetry kept; per-minute aggregates, cycle observations and capacity labels are kept forever. The pack-usage job reads raw rows before they are deleted, so an equivalent-full-cycle window must close within this time to keep its load steps |
 | `BV_MAINTENANCE_INTERVAL_S` | `60` (minimum 5) | Interval of the aggregation / retention job |
 | `BV_ML_DIR` | `<repo>/ml` (Pi: `/opt/battvision/ml`) | Shared ML feature / prediction code (`predict.py`, `battvision_ml/`); a clear `UNAVAILABLE` note names it when missing |
 | `BV_DEMO_REPLAY` | unset (off) | `1` turns on the Severson dataset replay on Health, labelled SIMULATED (Pi: `setup_pi.sh --demo-replay`) |
@@ -180,21 +180,36 @@ The backend reads `shared/hardware.json` at start-up from the installation root 
 | Load bank | 4 × 10 Ω 100 W in parallel = 2.5 Ω, about 5.1 A; switched by 2 × IRLZ44N on GPIO7 (`LOAD ON <id>` / `LOAD OFF`, capacity tests only) |
 | Charger | CC-CV, 14.6 V, 5 A |
 
-Alert thresholds (warning / critical, strict comparisons). The backend (`app/diagnostics/alert_rules.py`) and the dashboard (`src/rules/ruleEngine.ts`) evaluate the same 12 rules from these values and pass the same test cases (`shared/alert_rule_cases.json`); in HARDWARE mode the backend's results are shown. A firing rule clears only once its value is back past the limit by 1 % of the limit (0.5 °C for temperatures), so a value sitting on a limit fires once and does not flap.
+Alert rules. The backend (`app/diagnostics/alert_rules.py`) and the dashboard (`src/rules/ruleEngine.ts`) evaluate the same rules from `shared/hardware.json` and pass the same test cases (`shared/alert_rule_cases.json`); in HARDWARE mode the backend's results are shown. They aim to warn **before** the DALY trips, without false alarms:
 
-| Quantity | Warning | Critical |
-|---|---|---|
-| Group over-voltage | > 3.65 V | > 3.70 V |
-| Group under-voltage | < 2.80 V | < 2.60 V |
-| Group imbalance | > 50 mV | > 100 mV |
-| Discharge current | > 8 A | > 10 A |
-| Charge current | > 6 A | > 7 A |
-| Cell / ambient temperature (`TEMP-01`, `TEMP-02`, `TEMP-04`) | > 45 °C | > 55 °C |
-| Load heatsink temperature (`TEMP-03`) | > 70 °C | > 85 °C |
+- **Levels** info / warning / critical, each with its own comparison. Info is a note on the Alerts page (no toast, no stored event).
+- **State-aware**: charging when the current is ≤ −0.3 A, discharging when ≥ +0.3 A, otherwise the DALY's own state, otherwise rest.
+- **Charge-aware**: reaching the charger's 14.6 V CV (3.65 V per cell, the DALY trip) is the normal end of charge, not a fault. The charging limits stay for 30 min after the charge ends while the cells relax, and the at-rest imbalance is not judged then.
+- **Debounce**: a condition must hold 5 s before it raises (current, temperature and vibration 10 s; link ages 0 s).
+- **Hysteresis**: a raised level clears only at a safer value: 0.05 V per cell, 0.2 V pack, 3 °C, 10 mV, 0.5 A, 2 % SOC.
+- Each alert shows "BMS configured to trip at …" from `bms_protection` (as configured in the DALY app, **verify**).
 
-Link and sensor rules: `BMS_LINK` (no DALY data for 5 s), `PI_LINK` (no frame for 10 s; the stream is marked stale after 3 s) and `SENSOR_FAULT` (warning while any expected reading (INA226 voltage or current, an ADS1115 group, or a probe) is missing from a live stream). A rule whose inputs are missing is `NOT_EVALUATED`, never PASS.
+| Quantity | Info | Warning | Critical | BMS trips at |
+|---|---|---|---|---|
+| Cell (each of the 4 groups) high, rest / discharge | | ≥ 3.60 V | ≥ 3.62 V | 3.65 V |
+| Cell high, charging and 30 min after | ≥ 3.60 V (top of charge / balancing; 3.65 V is the normal end of charge) | ≥ 3.67 V (BMS slow to cut off) | ≥ 3.70 V (BMS did not cut off) | 3.65 V |
+| Cell low | | ≤ 3.00 V | ≤ 2.80 V | 2.50 V |
+| Pack high, rest / discharge · charging and 30 min after | — · ≥ 14.40 V (top of charge) | ≥ 14.40 V · ≥ 14.70 V | ≥ 14.50 V · ≥ 14.80 V (charger above its setting) | 14.6 V |
+| Pack low | | ≤ 12.0 V | ≤ 11.2 V | 10.0 V |
+| Imbalance at rest (\|I\| < 0.5 A; not judged while charging and for 30 min after) · with current | ≥ 20 mV · ≥ 60 mV | ≥ 50 mV · ≥ 100 mV | > 100 mV · > 150 mV | 300 mV |
+| BMS probes T1–T4, charging | | < 5 °C or > 40 °C | < 0 °C or ≥ 45 °C | 0 / 50 °C |
+| BMS probes T1–T4, rest / discharge | | > 45 °C | ≥ 55 °C | 60 °C |
+| Probe spread · rate of rise (2 min) | | > 5 °C · > 1 °C/min | > 10 °C | |
+| Charge current · discharge current | | > 5 A · > 15 A | ≥ 8 A · ≥ 18 A | 10 A · 20 A |
+| BMS SOC | 100 % (charge complete) | < 20 % | < 10 % | |
+| SoH (measured, or a model estimate with medium confidence or better) · internal resistance vs new | < 90 % · +15 % | < 85 % · +25 % | < 80 % · +50 % | |
+| Load heatsink (design configuration, `TEMP-03`) | | > 70 °C | > 85 °C | |
 
-Capacity tests end `COMPLETED` at pack ≤ 10.0 V or lowest group ≤ 2.5 V. The under-voltage critical level (2.60 V) lies above that cut-off, so under-voltage alerts do not abort a test; every other critical alert does.
+Status rules: any DALY protection flag is critical, except the DALY ending a charge (only its cell over-voltage flags `CELL_OV_L1` / `CELL_OV_L2`, highest cell ≤ 3.67 V), which is info "Charge ended by BMS (cell reached 3.65 V)", with the charge MOSFET off also info; a charge or discharge MOSFET off is a warning (with the reason the BMS reports, otherwise "reason not reported"); no BMS data for > 10 s warns and > 60 s is critical, the same for ESP32 frames; a steady 0.3–0.5 A for 10 min is an info note ("small load or sensor offset?"); vibration warns at more than 2× the resting baseline (median resting RMS of the last 24 h, after at least 1 h of data) for 10 s; `SENSOR_FAULT` warns while an expected reading is missing from a live stream. MOS temperature is not measured in this build, so it has no rule. A rule whose inputs are missing is `NOT_EVALUATED`, never PASS. The full rule table with ids is in `docs/api/API_AND_TELEMETRY_SPEC.md` section 5.
+
+Note: the charger holds 14.6 V (3.65 V per cell), which is the DALY's configured over-voltage trip. A normal CC-CV charge therefore ends at the trip: the rules show it as info (top of charge, and "Charge ended by BMS" when the DALY cuts off), never as a warning or critical. The charging warning / critical limits sit above the trip and the charger's setting. The DALY flag names are the firmware's decoding of its failure bits and are not verified on this BMS.
+
+Capacity tests end `COMPLETED` at pack ≤ 10.0 V or lowest group ≤ 2.5 V. Cell-low, pack-low and SOC criticals are expected at the end of a discharge test and do not abort it; every other critical alert does.
 
 ## 7. Physical Hardware Integration Checklist (Before Connecting BV-PACK-4S3P)
 
@@ -205,7 +220,7 @@ The full first power-on procedure, with the generated pinout and the list of val
 - [ ] Calibrate the INA226 shunt, then measure the ACS758-50B zero-current offset and sensitivity and compare both current readings on the 2.5 Ω load bank (about 5.1 A).
 - [ ] Register the four DS18B20 64-bit ROM addresses and confirm the physical positions: `TEMP-01`, `TEMP-02` on cells, `TEMP-03` on the load-bank heatsink, `TEMP-04` in free air. Use a 4.7 kΩ pull-up on GPIO6.
 - [ ] Confirm the DALY Smart BMS UART wiring, logic level and baud rate, and check every field of the scaling table (`firmware/esp32/lib/bv_core/daly_protocol.cpp`, all unverified) against the DALY app. Step by step: `docs/integration/BENCH_BRINGUP.md` §8.
-- [ ] Read the DALY over-voltage, under-voltage, over-current and over-temperature trip settings and confirm that every dashboard threshold above sits inside them.
+- [ ] Read the DALY over-voltage, under-voltage, over-current, over-temperature and imbalance trip settings in the DALY app, enter them in `shared/hardware.json` `bms_protection` and set `verified` to `true`. Confirm that every warning above sits before its trip value (the backend refuses a `bms_trip` key that does not exist in `bms_protection`).
 - [ ] Confirm that the DALY BMS protections operate independently of the ESP32-S3 and the Raspberry Pi (disconnect both and repeat a trip test).
 - [ ] Confirm the load heatsink limits (70 / 85 °C) against the load resistor datasheet.
 - [ ] Before the first capacity test, check the load cut: start a test, stop the backend (or pull the USB cable) and confirm the firmware switches the load off within 10 s (`LOAD_FORCED_OFF` / `HEARTBEAT_TIMEOUT`).

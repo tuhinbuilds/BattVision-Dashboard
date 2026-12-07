@@ -261,14 +261,51 @@ docker run -p 8000:8000 -v battvision-data:/app/data battvision
 - [ ] A phone on the hotspot opens `http://10.42.0.1:8000` and sees the Overview with MEASURED values once the ESP32 is connected.
 - [ ] `GET /api/v1/config` returns `shared/hardware.json` (pack `BV-PACK-4S3P`).
 - [ ] `GET /api/v1/status` shows `link.esp32_link = CONNECTED` with `frames_per_s` near 1.
-- [ ] System → Signal path shows every hop green. Unplugging the USB cable turns the ESP32 hop red and raises the Pi-link alert within 5 s.
+- [ ] System → Signal path shows every hop green. Unplugging the USB cable turns the ESP32 hop red and raises the "ESP32 frames" alert after 10 s (critical after 60 s).
+- [ ] The DALY trip settings in `shared/hardware.json` `bms_protection` match the DALY app, and `verified` is `true` (until then every alert card says "As configured in the DALY app, verify").
+
+## Retraining loop: pack data → new model
+
+The model improves for each pack in two ways, and neither retrains continuously.
+
+**1. On the Pi, automatically: per-pack calibration.** From 2 capacity labels (manual capacity test, or a full charge followed by a discharge to 3.0 V per group) the Pi fits a small correction of the model SoH for this pack. The correction is switched on only if it beats the uncorrected model in leave-one-label-out. It refits when a label is added and once a night; every version is kept in `/opt/battvision/data/models/calibration/<pack_id>.json`, and an operator can roll back (`POST /api/v1/ml/calibration/rollback`). The Health page and the model card say "calibrated on N labels (date) · error before → after", or why there is no correction yet. Details: `docs/api/API_AND_TELEMETRY_SPEC.md` §3.10.
+
+**2. On a laptop, by hand: global retraining with every pack's data.**
+
+1. **Export from the Pi.** System page → "Pack data for retraining" → Export JSON (or CSV). Or:
+
+   ```bash
+   curl -o battvision-pack-data.json "http://10.42.0.1:8000/api/v1/ml/export?format=json"
+   ```
+
+   The file holds every cycle observation and capacity label per pack, with the pack ID and the deployed model version.
+
+2. **Retrain on the laptop** (needs the Severson `.mat` files in `ml/data/raw/` and the ML venv, see the README):
+
+   ```bash
+   ml/venv/bin/python ml/train.py --pack-data battvision-pack-data.json
+   ```
+
+   It refits the deployed algorithms in `ml/models` with one SoH row per capacity label added (grouped CV keeps each pack in one fold; `--pack-weight` sets their sample weight, default 1). It then compares the new model with the current one on the **same 25 held-out Severson cells** (SoH and RUL MAE) and on the packs' labels left out one at a time (by pack when there are several packs, otherwise by label). The new model is written **only if it is no worse on every check**: the version goes up (2.0.0 → 2.1.0) and `model_card.json` (`pack_data`, `pack_updates`), `ml/REPORT.md` ("Pack data") and the figures are rewritten. The comparison is always written to `ml/reports/pack_update_last.json`; the exit code is 0 when the model was written and 3 when it was not.
+
+3. **Rebuild the bundle:**
+
+   ```bash
+   deploy/build_bundle.sh
+   ```
+
+4. **Reinstall on the Pi** (section 1.3). The new model files replace the old ones in `data/models`. The database and the calibration versions are kept. The calibration of the old model is not applied to the new one: it refits at the next maintenance check.
+
+Run the ML and backend tests before rebuilding (`ml/venv/bin/python -m pytest ml/tests -q`, `backend/.venv/bin/python -m pytest backend/tests -q`).
 
 ## Severson dataset replay for the viva
 
 Replay is off by default. When it is on:
-- the dashboard shows a **SIMULATED** banner;
-- the Health page compares predicted and actual SoH and RUL for a held-out Severson cell;
-- the replay starts after the first 20 valid observations.
+- the Health page has two views, "Live pack" and "Lab replay (demo)", with one button at the top ("Show lab replay (demo)" / "Back to live pack"). The other pages show only this pack; the yellow SIMULATED banner appears only inside the replay view;
+- which view opens: hardware frames fresh (60 s or newer) -> "Live pack"; no frame for more than 60 s, or the backend reports no serial device -> "Lab replay (demo)" with the note "Hardware not connected - showing lab replay"; when frames come back it returns to "Live pack", unless the person picked the replay. A manual pick lasts for the browser session only (sessionStorage `battvision.healthView`). With replay off the toggle is disabled and the live view says why;
+- the live view never shows replay numbers; until the pack has its first valid observation it says "Waiting for the first cycle observation - needs a load step and 1 equivalent cycle";
+- the "Lab replay (demo)" view compares predicted and actual SoH and RUL for a held-out Severson cell;
+- the replay starts at the cell's first valid observation; each frame carries its stage (cycles 1-4, 5-19, 20+) and the confidence tier stored in `model_card.json`.
 
 **Playback:**
 - The Health page loops at 20× by default, which takes about 77 s for the bundled cell. At 1×, each cycle takes 2 s.

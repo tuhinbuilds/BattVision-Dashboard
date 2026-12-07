@@ -2,7 +2,7 @@
 
 A 10-minute demo of the dashboard, with the exact start commands, what to say at each step, how to talk about the ML numbers, a fallback plan and a morning-of checklist.
 
-Every number below comes from `ml/models/model_card.json` (model 1.1.0, trained 2026-11-26), `shared/hardware.json` or the code. None is rounded up.
+Every number below comes from `ml/models/model_card.json` (model 2.0.0, trained 2026-12-07), `shared/hardware.json` or the code. None is rounded up.
 
 ---
 
@@ -34,7 +34,7 @@ VITE_API_BASE_URL='' npm run build
 lsof -nP -iTCP:8000 -sTCP:LISTEN
 ```
 
-**Start with the dataset replay** (Health shows the SIMULATED Severson replay):
+**Start with the dataset replay** (Health gets a "Lab replay (demo)" view next to "Live pack"; with no serial device it opens on the replay by itself):
 
 ```bash
 BV_DEMO_REPLAY=1 BV_MODELS_DIR="$PWD/ml/models" BV_SERIAL_PORT= backend/.venv/bin/python -m uvicorn --app-dir backend app.main:app --host 127.0.0.1 --port 8000
@@ -119,9 +119,9 @@ The ESP32-S3 plugs into the Pi by USB-C (`/dev/ttyACM0` by default, set in `/opt
 |---|---|---|
 | 0:00–1:30 | **Overview.** Point at the pack (3D, or 2D on a slow machine). Hover or tap a cell group for its tooltip. Point at the four readouts and the mode pill ("Demo · simulated" / "Hardware · live"). | *Every number carries its provenance:* the glyph next to each value says MEASURED, ESTIMATED, SIMULATED or UNAVAILABLE, simulated values are hatched, and a missing value is a dash, never a made-up number. The pack is `BV-PACK-4S3P`: LiFePO4, 12 × 32700 cells, 4S3P, 12.8 V, 18 Ah, 230.4 Wh. |
 | 1:30–3:00 | **Live.** Show the scope lanes (voltage, current, SoC). Scroll to Cells (ADS1115 tap next to the DALY BMS value), Temperatures (each probe against its own limits) and Current sources. | *Two independent measurements cross-check each other:* the INA226 shunt against the ACS758 Hall sensor (tolerance in the card), and the ADS1115 group taps against the DALY BMS. A disagreement is flagged, not hidden. |
-| 3:00–5:30 | **Health with replay.** The yellow banner reads "SIMULATED · Severson replay, cell 2018-04-12_c41". It plays at **20×** by default; let it run, then drag "Jump to cycle" and point at the predicted-vs-actual table and the two charts. | *This is a cell the model never saw:* 2018-04-12_c41 is one of the 25 held-out test cells. Predicted and actual SoH and RUL move together, and the error column shows how far apart they are at every cycle. See section 3 for the numbers. |
+| 3:00–5:30 | **Health with replay.** With no ESP32 connected, Health opens on "Lab replay (demo)" by itself, with the note "Hardware not connected - showing lab replay" (otherwise press "Show lab replay (demo)" at the top): a Severson lab cell (2018-04-12_c41) replayed through the models, not this pack. It plays at **20×** by default; let it run, then drag "Jump to cycle" and point at the predicted-vs-actual table and the two charts. | *This is a cell the model never saw:* 2018-04-12_c41 is one of the 25 held-out test cells. Predicted and actual SoH and RUL move together, and the error column shows how far apart they are at every cycle. See section 3 for the numbers. |
 | 5:30–6:30 | **History.** Pick a range, show "Pack over time" and the Sessions list (charge and discharge sessions with Ah). Mention "Export visible range as CSV" and "Print report". | *The Pi keeps every frame in SQLite*, and the History page reads aggregated ranges from it, so the record survives a browser refresh or a different device on the hotspot. |
-| 6:30–8:00 | **Alerts.** Press **⌘K** (Ctrl K) → pick a fault, e.g. "Cell overheating" (DEMO only). Watch the toast, then the open alert with "Looks at", "What to check" and Acknowledge. Show the rules list and the timeline. | *Alerts use warning and critical levels with hysteresis*, so a value hovering on a limit doesn't flicker. Acknowledging silences an alert, but it stays listed until the value actually clears. The DALY BMS remains the only protection authority; the dashboard only reports. |
+| 6:30–8:00 | **Alerts.** Press **⌘K** (Ctrl K) → pick a fault, e.g. "Cell overheating" (DEMO only). Watch the toast, then the open alert with "Looks at", "What to check" and Acknowledge. Show the rules list and the timeline. | *Alerts warn before the DALY trips*: info, warning and critical levels that depend on whether the pack charges, discharges or rests; a condition must hold 5 s (10 s for current and temperature) before it raises, and it clears only at a safer value, so a value hovering on a limit doesn't flicker. Each card shows the DALY's own trip setting (as configured in the DALY app, still to verify). Acknowledging silences an alert, but it stays listed until the value actually clears. The DALY BMS remains the only protection authority; the dashboard only reports. |
 | 8:00–9:30 | **System.** The signal path: Sensors → ESP32-S3 → USB serial → Raspberry Pi 4 → Database → Model → Dashboard, with one pulse per frame received. Show the Pi card (CPU, RAM, disk, uptime) and set the fault back to **Normal**. | *Every hop reports its own state*, so a broken link is located at a glance: the pulse stops at the first failed hop. In DEMO the hops that aren't simulated say "not used in DEMO" instead of pretending. |
 | 9:30–10:00 | Back to **Overview**. Optional: press **K** for kiosk (projector) mode, **Esc** to leave. | Summary: real-time acquisition, honest provenance, offline Pi deployment, and ML that says how wrong it can be. |
 
@@ -134,18 +134,20 @@ From `ml/models/model_card.json`:
 | Item | Value |
 |---|---|
 | Data | Severson et al. 2019, *Nature Energy*: A123 APR18650M1A LFP cells (1.1 Ah lab cells) |
-| Cells | 124 used: 99 train, 25 held out. 19,398 cycle rows |
+| Cells | 124 used: 99 train, 25 held out (the same 25 as model 1.1.0). 99,256 cycle rows, every cycle from cycle 1 |
 | Split | By cell (GroupShuffleSplit 80/20, seed 42), plus GroupKFold(5) on the training cells. No cell appears in both train and test. |
-| Models | Random Forest for both SoH and RUL (beat the linear-regression baseline: SoH MAE 1.83 → 1.18 pp) |
-| **SoH** | Held-out MAE **1.18 percentage points**, RMSE 1.82, R² 0.830. Cross-validated MAE 1.20 ± 0.12 pp |
-| **RUL** | Held-out MAE **≈156 cycles**, RMSE 292, R² 0.495. Cross-validated MAE 104 ± 6 cycles. Per cell, the error is 15.3 % of the cell's cycle life on average |
-| Inference | ≈19 ms per prediction (`inference_ms` in the card, measured at training time) |
+| Models | Gradient Boosting for SoH, Random Forest for RUL (linear-regression baseline: SoH MAE 1.81 pp held out) |
+| **SoH** | Held-out MAE **1.27 percentage points**, RMSE 1.91, R² 0.810. Cross-validated MAE 1.21 ± 0.14 pp |
+| **RUL** | Held-out MAE **≈243 cycles**, RMSE 365, R² 0.225. Cross-validated MAE 193 ± 8 cycles. Per cell, the error is 34.3 % of the cell's cycle life on average. RUL uses the estimated SoH only, never a measured capacity |
+| **By stage** (held out) | Observations 1-4: SoH MAE 0.57 pp, RUL MAE 272 cycles. 5-19: 0.55 pp, 255 cycles. 20+: 1.29 pp, 242 cycles. All three tiers "normal" |
+| Inference | ≈24 ms per prediction (`inference_ms` in the card, measured at training time) |
 
 How to say it:
-- **SoH is the reliable number:** about ±1.2 percentage points on cells the model never saw.
-- **RUL is indicative, and the dashboard says so everywhere it appears.** An average miss of ~156 cycles (about 15 % of a cell's life) is good enough to show a trend, not to promise a date. The ring shows the RUL together with both error figures.
+- **SoH is the reliable number:** about ±1.3 percentage points on cells the model never saw. In the first observations the error is smaller (±0.6 pp), but only because every lab cell starts near 100 %: the model explains little of that early variation (R² ≈ 0), and the band holds for a pack observed from new.
+- **RUL is indicative, and the dashboard says so everywhere it appears.** An average miss of ~243 cycles (about a third of a cell's life) is good enough to show a trend, not to promise a date. The ring shows the RUL together with both error figures.
 - **18650 lab cells → 32700 pack.** The model learned from 1.1 Ah single cells cycled in a lab, but BattVision is a 4S3P pack of 32700 cells. The features are relative (internal resistance relative to the cell's own start, its slope, temperature, cycle count), which is what makes transfer plausible. But it is **not validated on our pack**; the model card says so ("Validate against measured ageing of the BattVision 32700 pack").
-- **Why live pack predictions are empty today.** The backend only runs the model on the pack after **20 completed capacity tests** on the real hardware. Each must start at ≥ 98 % SoC, come from the hardware (not simulation), and finish with a measured Ah. That gives 20 distinct per-cycle observations; until then, Health shows "gives no SoH yet" instead of a guess. That is why the viva uses the **replay**: the same models running on a held-out lab cell, clearly labelled SIMULATED.
+- **Why 2.0.0 and not 1.1.0.** 1.1.0 needed 20 completed capacity tests before it said anything about the pack. 2.0.0 predicts from the first cycle observation and says which stage it is in. The price, measured on the same 21,115 held-out rows at cycle 20+: SoH MAE 1.29 vs 1.19 pp, RUL MAE 242 vs 155 cycles (1.1.0's RUL used measured capacity, which a shared pack does not give).
+- **What the pack estimate is built from.** The Pi counts equivalent full cycles (discharge Ah / 18 Ah, |I| < 0.3 A counts as 0, charging never adds). Each whole cycle closes one observation with the median load-step resistance of that window (pack V = sum of the 4 groups, steps ≥ 1 A) and the BMS temperatures. A window with no load step is stored but skipped by the model, and Health says why. The measured SoH (manual capacity test, or a full charge followed by a discharge to 3.0 V per group) is shown separately. Until the first observation, Health shows no estimate instead of a guess; the lab replay is the way to show the models working, clearly labelled SIMULATED.
 
 ---
 
@@ -183,7 +185,7 @@ Keep the last good bundle `deploy/out/battvision-pi.tar.gz` on a USB stick. Re-i
 
 **Software**
 - [ ] On the laptop, port 8000 is free (`lsof -nP -iTCP:8000 -sTCP:LISTEN` prints nothing) before starting the backend.
-- [ ] Replay on (laptop command with `BV_DEMO_REPLAY=1`, or the Pi installed with `--demo-replay`): Health shows the yellow SIMULATED banner.
+- [ ] Replay on (laptop command with `BV_DEMO_REPLAY=1`, or the Pi installed with `--demo-replay`): Health shows the "Show lab replay (demo)" / "Back to live pack" button.
 - [ ] `curl -s http://127.0.0.1:8000/api/v1/ml/status` shows `"status": "DEPLOYED"`.
 - [ ] Browser: clear the site's data, or use System → Settings → "Reset local data…", so the first visit starts in the expected mode with no old alerts. Then a hard reload (⌘⇧R).
 - [ ] Browser zoom 100 %, notifications off, other tabs closed, full screen (⌃⌘F).
