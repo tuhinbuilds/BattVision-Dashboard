@@ -69,6 +69,10 @@
 .o-system2__grid > .o-demo { grid-column: span 7; }
 .o-system2__grid > .o-set { grid-column: 1 / -1; }
 .o-system2__grid > .o-sensbox { grid-column: 1 / -1; }
+.o-system2__grid > .o-export { grid-column: 1 / -1; }
+.o-export .o-set__hint { margin: 0 0 var(--s-4); max-width: 80ch; }
+.o-export__actions { display: flex; flex-wrap: wrap; gap: var(--s-3); }
+.o-export__actions a.o-btn { text-decoration: none; }
 
 /* ---- sensors and BMS link ---- */
 .o-sensbox__facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-4) var(--s-6); margin-bottom: var(--s-5); }

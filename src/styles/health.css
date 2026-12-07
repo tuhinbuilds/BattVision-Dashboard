@@ -318,14 +318,37 @@ button.o-tests__row:focus-visible { outline: none; box-shadow: var(--focus-ring)
   .o-bay__ah, .o-bay__big { font-size: 4.25rem; }
 }
 
-.o-replay-banner {
-  position: sticky;
-  top: 0;
-  z-index: 3;
-  padding: .65rem 1rem;
-  background: #f4cd7c;
-  color: #241909;
-  text-align: center;
+/* Health view switch: this pack, or the Severson lab replay (SIMULATED). */
+/* Health view switch: Live pack / Lab replay (demo) */
+.o-healthview { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2, 6px) var(--s-4, 12px); margin-bottom: var(--s-5, 16px); padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; }
+.o-healthview__active { margin: 0; font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
+.o-healthview__active b { color: var(--fg-0, inherit); font-weight: 600; }
+.o-healthview__active b[data-sim] { color: #f4cd7c; }
+.o-healthview__note { margin: 0; flex: 1 1 260px; font-size: var(--text-12); color: #f4cd7c; }
+.o-healthview > .o-btn { margin-left: auto; }
+.o-healthview .o-btn[data-sim]:not(:disabled) { border-color: #f4cd7c; color: #f4cd7c; }
+.o-replay-banner { margin: 0 0 var(--s-5, 16px); padding: 8px 14px; border-radius: 8px; background: #f4cd7c; color: #241909; font-family: var(--font-mono); font-size: var(--text-12); overflow-wrap: anywhere; }
+.o-replay-banner b { margin-right: 6px; letter-spacing: .04em; }
+.o-replay-panel table caption { text-align: left; padding-bottom: 6px; color: var(--fg-2); font-family: var(--font-mono); font-size: var(--text-12); }
+.o-replay-panel table[data-sim] caption { color: #f4cd7c; }
+.o-health2__waiting { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3, 8px) var(--s-4, 12px); margin: 0 0 var(--s-5, 16px); padding: 12px 14px; border: 1px dashed var(--line); border-radius: 10px; }
+.o-health2__waiting p { margin: 0; flex: 1 1 280px; color: var(--fg-1); }
+@media (max-width: 600px) {
+  .o-healthview > .o-btn { margin-left: 0; width: 100%; }
+}
+
+/* Pack usage: EFC, BMS counter, cycle observations, capacity labels */
+.o-usage__row { grid-template-columns: 180px 170px minmax(0, 1fr); }
+.o-usage__warn { color: var(--ember); }
+.o-usage__skip { display: block; margin-top: 4px; font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
+.o-usage__table { width: 100%; margin-top: var(--s-4); border-collapse: collapse; font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-1); }
+.o-usage__table caption { text-align: left; padding-bottom: 6px; color: var(--fg-2); }
+.o-usage__table th, .o-usage__table td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.o-usage__table th { color: var(--fg-2); font-weight: 500; }
+.o-usage__table tr[data-skipped] td { color: var(--fg-2); }
+@media (max-width: 900px) {
+  .o-usage__row { grid-template-columns: minmax(0, 1fr); gap: var(--s-2, 6px); }
+  .o-usage__table { display: block; overflow-x: auto; }
 }
 
 .o-replay-panel {
@@ -423,3 +446,10 @@ button.o-tests__row:focus-visible { outline: none; box-shadow: var(--focus-ring)
 .o-replay-legend span + span::before {
   border-top: 2px dashed #78c9eb;
 }
+
+/* resting imbalance per cycle (Pack usage) */
+.o-usage__trend { display: block; width: 100%; max-width: 320px; height: 56px; margin-top: var(--s-2, 6px); overflow: visible; }
+.o-usage__trend polyline { fill: none; stroke: var(--fg-1); stroke-width: 1.5; }
+.o-usage__trend circle { fill: var(--fg-0); }
+.o-usage__trend-watch { stroke: var(--ion); stroke-dasharray: 3 3; stroke-width: 1; }
+.o-usage__trend-warn { stroke: var(--ember); stroke-dasharray: 3 3; stroke-width: 1; }
