@@ -45,7 +45,37 @@ data/models/*.onnx
 .env
 .env.local
 .env.*.local
+.env.*
 !.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+credentials*.json
+secrets*.json
+*.secret
+
+# Physical telemetry and every private database copy, wherever it lands: live databases and their
+# WAL / SHM / journal sidecars, local backups, investigation copies, migration and reconciliation
+# candidates, release artifacts with real pack data, and the Mac-side telemetry store.
+# (Tracked fixtures are not databases: shared/*.json, ml/models/*.joblib and model_card.json stay tracked.)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+data/debug/
+data/backups/
+data/mac-telemetry/
+data/release-artifacts/
+data/experiments/*
+!data/experiments/.gitkeep
+data/exports/*
+!data/exports/.gitkeep
+backend/data/
 
 # Editor & OS files
 .DS_Store
