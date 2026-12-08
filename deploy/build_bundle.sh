@@ -64,11 +64,17 @@ for f in $ML_MODEL_FILES; do
   cp "$REPO_ROOT/ml/models/$f" "$BUNDLE/ml/models/"
 done
 cp "$REPO_ROOT/deploy/setup_pi.sh" "$REPO_ROOT/deploy/setup_hotspot.sh" "$REPO_ROOT/deploy/battvision-backend.service" "$BUNDLE/"
+# Daily database snapshot (installed by hand, runbook section K; the installer does not enable it).
+cp "$REPO_ROOT/deploy/battvision-backup.py" "$REPO_ROOT/deploy/battvision-backup.service" "$REPO_ROOT/deploy/battvision-backup.timer" "$BUNDLE/"
 cp "$REPO_ROOT/.env.example" "$BUNDLE/env.example"
 find "$BUNDLE" \( -name __pycache__ -o -name .DS_Store -o -name '*.pyc' \) -prune -exec rm -rf {} +
 chmod +x "$BUNDLE/setup_pi.sh" "$BUNDLE/setup_hotspot.sh"
 {
-  echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "built_at=$BUILT_AT"
+  # reported by GET /api/v1/health -> deployment.release_id (backend app/deployment.py)
+  echo "release_id=battvision-$(node -p "require('$REPO_ROOT/package.json').version")-$(date -u +%Y%m%d-%H%M%S)-cc2"
+  echo "current_convention=POSITIVE_CHARGE_NEGATIVE_DISCHARGE (v2, db schema 10)"
   echo "dashboard_version=$(node -p "require('$REPO_ROOT/package.json').version")"
   echo "pi_python=$(cat "$BUNDLE/PI_PYTHON")"
   echo "default_mode=HARDWARE"

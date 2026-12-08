@@ -69,6 +69,33 @@ PIP_WHEEL="$(find "$WHEELS" -maxdepth 1 -name 'pip-*.whl' -print -quit)"
 [ -n "$PIP_WHEEL" ] || fail "no pip wheel in $WHEELS"
 echo "Python $PI_PY, bundle: $(tr '\n' ' ' < "$BUNDLE_DIR/BUILD_INFO")"
 
+# Current convention 2 (+ = charge, schema 10): this release refuses to open a database whose
+# telemetry was stored under schema 1-9 until tools/migrate_current_convention.py converted it.
+# Check BEFORE the running service is stopped or replaced, with the standard library only, so a
+# legacy database never leaves a crash-looping service (docs/deployment/POLARITY_V2_RUNBOOK.md).
+DB_PATH="$INSTALL_DIR/data/telemetry/battvision.db"
+if [ -f "$DB_PATH" ]; then
+  DB_STATE="$(python3 - "$DB_PATH" <<'PY'
+import sqlite3, sys, os
+path = sys.argv[1]
+uri = "file:%s?mode=ro%s" % (path, "" if os.path.exists(path + "-wal") else "&immutable=1")
+con = sqlite3.connect(uri, uri=True)
+def has(t):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone() is not None
+ver = con.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0] if has("schema_migrations") else 0
+done = has("data_migrations") and con.execute("SELECT 1 FROM data_migrations WHERE name='current_convention_v2'").fetchone() is not None
+rows = any(has(t) and con.execute("SELECT 1 FROM %s LIMIT 1" % t).fetchone() for t in ("telemetry_records", "telemetry_minute", "pack_usage"))
+print("ok" if done or ver >= 10 or not rows else "legacy:v%d" % ver)
+PY
+)" || fail "could not read $DB_PATH"
+  case "$DB_STATE" in
+    ok) echo "database: current convention 2 (or empty)" ;;
+    legacy:*) fail "$DB_PATH is schema ${DB_STATE#legacy:} with telemetry stored before current convention 2.
+  Nothing was stopped or changed. Migrate it first (runbook: docs/deployment/POLARITY_V2_RUNBOOK.md),
+  then run this script again." ;;
+  esac
+fi
+
 # ------------------------------------------------------------------ 2. user
 step 2 "Service user '$SERVICE_USER' (no login, in dialout)"
 if id -u "$SERVICE_USER" >/dev/null 2>&1; then
