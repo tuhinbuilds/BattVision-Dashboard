@@ -183,7 +183,17 @@ export interface HardwareConfig {
     ratedCurrentNote: string;
     provides: string[];
     /** Direction of pack_current. `verified` false = not yet confirmed on this pack. */
-    currentSign: { convention: string; decode: string; verified: boolean; note: string };
+    currentSign: {
+      /** Canonical convention of every stored / broadcast current: POSITIVE_CHARGE_NEGATIVE_DISCHARGE. */
+      convention: string;
+      conventionText: string;
+      conventionVersion: number;
+      /** Input convention per device id (firmware contracts), as normalized at ingestion on the Pi. */
+      deviceContracts: { deviceId: string; inputConvention: string; firmware: string }[];
+      decode: string;
+      verified: boolean;
+      note: string;
+    };
     /** How the ESP32 reads the BMS, e.g. CAN at 250 kbit/s through a TJA1050. */
     link: { bus: string; bitrateKbps: number | null; transceiver: string | null };
   };
@@ -510,7 +520,14 @@ export function buildHardwareConfig(
       ratedCurrentNote: raw.bms.rated_current_note,
       provides: [...raw.bms.provides],
       currentSign: {
-        convention: raw.bms.current_sign?.convention ?? 'pack_current + = discharge, - = charge',
+        convention: raw.bms.current_sign?.convention ?? 'POSITIVE_CHARGE_NEGATIVE_DISCHARGE',
+        conventionText: raw.bms.current_sign?.convention_text ?? '+ = charge, − = discharge',
+        conventionVersion: raw.bms.current_sign?.convention_version ?? 2,
+        deviceContracts: (raw.bms.current_sign?.device_contracts ?? []).map((c) => ({
+          deviceId: c.device_id,
+          inputConvention: c.input_convention,
+          firmware: c.firmware ?? '',
+        })),
         decode: raw.bms.current_sign?.decode ?? '',
         // A document without the block predates the DALY-only build: its sign was the INA226's.
         verified: raw.bms.current_sign?.verified ?? true,

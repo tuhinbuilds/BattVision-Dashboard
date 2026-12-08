@@ -1,5 +1,5 @@
 {
-  "config_version": "5.3.0",
+  "config_version": "6.0.0",
   "prd_version": "4.0",
   "build": {
     "name": "As built: DALY over CAN + MPU6050",
@@ -43,10 +43,18 @@
       "protection_flags"
     ],
     "current_sign": {
-      "convention": "pack_current + = discharge, - = charge",
-      "decode": "DALY 0x90: (raw - 30000) * 0.1 A",
+      "convention": "POSITIVE_CHARGE_NEGATIVE_DISCHARGE",
+      "convention_text": "pack_current + = charging (energy into the pack), - = discharging; power = pack voltage x current",
+      "convention_version": 2,
+      "device_contracts": [
+        { "device_id": "bv-esp32s3-can-01", "input_convention": "POSITIVE_CHARGE_NEGATIVE_DISCHARGE", "firmware": "bv-can-imu-1.2", "basis": "DALY CAN 0x90 decoded as (raw - 30000) * 0.1 A and sent unchanged (DALY native). In the stored v8 telemetry the DALY's own state byte (0x93) reads CHARGE on every sample >= +0.3 A and DISCHARGE on every sample <= -0.3 A." },
+        { "device_id": "BV-ESP32-01", "input_convention": "POSITIVE_DISCHARGE_NEGATIVE_CHARGE", "firmware": "firmware/esp32 1.2.0 (design build: INA226 + DALY UART, not fitted)", "basis": "That firmware sends + = discharge (python-daly-bms reading); inverted exactly once at ingestion." }
+      ],
+      "source_contracts": { "SIMULATION": "POSITIVE_CHARGE_NEGATIVE_DISCHARGE" },
+      "unknown_policy": "A hardware or imported packet with no explicit current_convention and no device contract is AMBIGUOUS: its raw current is stored, but pack current, BMS current and power are stored as null and never integrated.",
+      "decode": "DALY 0x90: (raw - 30000) * 0.1 A gives + = charge, - = discharge (the DALY's native convention, which is the canonical one).",
       "verified": false,
-      "note": "Sign unverified on this pack: confirm with a known charge and a known discharge before trusting the direction, the SoC integration or the over-current rules."
+      "note": "Strong evidence, not yet a supervised sign-off: in the stored hardware telemetry the DALY's own state agrees with the sign on every active sample (CHARGE >= +0.3 A, DISCHARGE <= -0.3 A). Set verified to true after the supervised idle / charge / discharge acceptance test in docs/deployment/POLARITY_V2_RUNBOOK.md."
     },
     "protection_authority": true
   },
