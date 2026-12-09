@@ -61,7 +61,7 @@ def _cc_cv_charge():
         f = i / 599
         lead = 0.030 * f
         cells = [3.30 + 0.28 * f + lead, 3.30 + 0.28 * f, 3.30 + 0.28 * f, 3.30 + 0.28 * f]
-        out.append((t, {"pack_current": -5.0, "pack_voltage": round(sum(cells), 3), "groups": cells, "bms_cells": None,
+        out.append((t, {"pack_current": 5.0, "pack_voltage": round(sum(cells), 3), "groups": cells, "bms_cells": None,
                         "bms": {"state": "CHARGE", "soc": 60 + 35 * f}}))
         t += 1
     for i in range(900):  # CV at 14.6 V: the current tapers 5 -> 0.25 A, S1 reaches the 3.65 V trip
@@ -69,7 +69,7 @@ def _cc_cv_charge():
         current = 5.0 - 4.75 * f
         s1 = 3.61 + 0.04 * f
         rest = (14.6 - s1) / 3
-        out.append((t, {"pack_current": -round(current, 2), "pack_voltage": 14.6, "groups": [s1, rest, rest, rest], "bms_cells": None,
+        out.append((t, {"pack_current": round(current, 2), "pack_voltage": 14.6, "groups": [s1, rest, rest, rest], "bms_cells": None,
                         "bms": {"state": "CHARGE", "soc": 95 + 5 * f}}))
         t += 1
     for i in range(30):  # the DALY ends the charge: cell over-voltage flag, charge MOSFET off
@@ -106,7 +106,7 @@ def test_a_normal_cc_cv_charge_to_the_charger_cv_raises_no_warning_or_critical()
 
 def test_a_charger_above_its_setting_is_critical():
     engine = AlertRuleEngine(settings.thresholds, settings.battery)
-    step = {"pack_current": -2.0, "pack_voltage": 14.8}
+    step = {"pack_current": 2.0, "pack_voltage": 14.8}
     results, state = engine.evaluate(case_inputs(step), RuleState(), 0.0)
     results, state = engine.evaluate(case_inputs(step), state, 6.0)
     pack = {r.id: r for r in results}["PACK_OVER_VOLTAGE"]
@@ -129,7 +129,7 @@ def test_the_charge_end_by_the_bms_is_named():
 def test_the_settle_window_is_labelled_and_ends_after_30_minutes():
     engine = AlertRuleEngine(settings.thresholds, settings.battery)
     assert settings.thresholds.alerts.post_charge_settle_s == 1800
-    _, state = engine.evaluate(case_inputs({"pack_current": -2.0}), RuleState(), 0.0)
+    _, state = engine.evaluate(case_inputs({"pack_current": 2.0}), RuleState(), 0.0)
     assert state.last_charge_s == 0.0
     results, state = engine.evaluate(case_inputs({"pack_current": 0.0}), state, 60.0)
     by_id = {r.id: r for r in results}
@@ -145,8 +145,8 @@ def test_the_settle_window_is_labelled_and_ends_after_30_minutes():
 def test_resting_imbalance_is_stored_per_cycle_observation(test_engine):
     feed = Feed(test_engine)
     feed.add(0.1, groups=[3.300, 3.300, 3.270, 3.300], count=30)  # at rest: 30 mV
-    feed.add(0.4, groups=[3.300, 3.300, 3.250, 3.300], count=10)  # 0.4 A < 0.5 A is still rest: 50 mV
-    feed.add(18.0, groups=[3.250, 3.250, 3.150, 3.250], count=400)  # under load: not counted
+    feed.add(-0.4, groups=[3.300, 3.300, 3.250, 3.300], count=10)  # 0.4 A < 0.5 A is still rest: 50 mV
+    feed.add(-18.0, groups=[3.250, 3.250, 3.150, 3.250], count=400)  # under load: not counted
     with Session(test_engine) as db:
         state = pack_usage.usage_status(db)
     obs = state["observations"]["items"][0]
@@ -169,7 +169,7 @@ def test_older_observations_get_a_null_resting_imbalance(tmp_path):
         init_database(engine)
         with engine.connect() as conn:
             assert conn.execute(text("SELECT rest_imbalance_mv, rest_imbalance_n FROM pack_cycle_observations")).fetchall() == [(None, 0)]
-            assert conn.execute(text("SELECT MAX(version) FROM schema_migrations")).scalar() == DB_SCHEMA_VERSION == 8
+            assert conn.execute(text("SELECT MAX(version) FROM schema_migrations")).scalar() == DB_SCHEMA_VERSION == 10
     finally:
         engine.dispose()
 
@@ -218,7 +218,7 @@ def test_vibration_baseline_is_seeded_from_stored_resting_minutes(test_engine):
             moving = k % 2 == 1
             db.add(TelemetryRecordORM(schema_version="1.1", device_id="bv", sequence=k + 1, timestamp=iso, ts_ms=ts,
                                       received_at=iso, source="SERIAL_HARDWARE", pack_voltage=13.2,
-                                      pack_current=5.0 if moving else 0.1, vib_rms_g=0.050 if moving else 0.010))
+                                      pack_current=-5.0 if moving else 0.1, vib_rms_g=0.050 if moving else 0.010))
         db.add(TelemetryRecordORM(schema_version="1.1", device_id="sim", sequence=1, timestamp="x", ts_ms=now_ms - 1000,
                                   received_at="x", source="SIMULATION", pack_voltage=13.2, pack_current=0.0, vib_rms_g=9.0))
         db.commit()

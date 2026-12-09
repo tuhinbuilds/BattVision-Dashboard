@@ -190,6 +190,10 @@ def test_api_calibration_applies_to_soh_and_rul_and_rolls_back(client, test_engi
         model_soh = engine.model_soh_by_cycle(cycle_history(db, refresh=False))
     add_label(test_engine, 2, model_soh[3.0] + 5)
     add_label(test_engine, 5, model_soh[6.0] + 5)
+    # Preserve and verify real production calibration directory is completely untouched.
+    real_cal_file = MODELS / "calibration" / f"{PACK}.json"
+    real_snapshot = real_cal_file.read_bytes() if real_cal_file.is_file() else None
+
     body = client.post("/api/v1/ml/calibration/refit").json()
     assert body["result"]["version"] == 1 and body["status"] == "ON"
     fit = body["fit"]
@@ -198,7 +202,7 @@ def test_api_calibration_applies_to_soh_and_rul_and_rolls_back(client, test_engi
     assert fit["mae_loo_pp"] == pytest.approx(5 - 5 / 3, abs=1e-3)
     assert body["versions"][0]["pairs"][0]["model"] == pytest.approx(model_soh[3.0], abs=1e-3)
     assert (tmp_path / "calibration" / f"{PACK}.json").is_file()
-    assert not (MODELS / "calibration").exists()
+    assert (real_cal_file.read_bytes() if real_cal_file.is_file() else None) == real_snapshot
 
     status = client.get("/api/v1/ml/status").json()
     assert status["calibrated"] is True and status["soh_pct_model"] == pytest.approx(plain_soh)

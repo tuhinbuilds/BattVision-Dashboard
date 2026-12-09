@@ -50,14 +50,31 @@ def test_engine(tmp_path: Path):
     engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_calibration_dir(tmp_path: Path):
+    """Ensure tests never read from or mutate production/local ml/models/calibration."""
+    from app.services.state_store import state_store
+
+    cal_dir = tmp_path / "calibration"
+    prev = state_store.ml_engine.calibration_dir
+    state_store.ml_engine.calibration_dir = cal_dir
+    try:
+        yield cal_dir
+    finally:
+        state_store.ml_engine.calibration_dir = prev
+
+
 @pytest.fixture()
-def make_client(test_engine):
+def make_client(test_engine, tmp_path: Path):
     """Factory: make_client(client=("10.0.0.5", 1), serial_port=...) -> TestClient (context-managed)."""
+    from app.services.state_store import state_store
+
     opened = []
 
     def factory(client=LOCAL_CLIENT, serial_port="", background_tasks=False):
         backend_clock.reset()
         app = create_app(db_engine=test_engine, serial_port=serial_port, background_tasks=background_tasks)
+        state_store.ml_engine.calibration_dir = tmp_path / "calibration"
         tc = TestClient(app, client=client)
         tc.__enter__()
         opened.append(tc)

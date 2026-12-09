@@ -218,8 +218,8 @@ def test_rule_set_matches_the_dashboard_ids():
 
 def test_each_rule_shows_its_limits_and_the_bms_trip_setting():
     engine = AlertRuleEngine(settings.thresholds, settings.battery)
-    results, _ = engine.evaluate(case_inputs({"pack_current": -2.0, "groups": [3.61, 3.55, 3.55, 3.55], "bms_cells": None}), RuleState(), 0.0)
-    results, _ = engine.evaluate(case_inputs({"pack_current": -2.0, "groups": [3.61, 3.55, 3.55, 3.55], "bms_cells": None}), _, 30.0)
+    results, _ = engine.evaluate(case_inputs({"pack_current": 2.0, "groups": [3.61, 3.55, 3.55, 3.55], "bms_cells": None}), RuleState(), 0.0)
+    results, _ = engine.evaluate(case_inputs({"pack_current": 2.0, "groups": [3.61, 3.55, 3.55, 3.55], "bms_cells": None}), _, 30.0)
     by_id = {r.id: r for r in results}
     cell = by_id["CELL_OVER_VOLTAGE"]
     assert cell.state == "INFO" and cell.pack_state == "CHARGE" and cell.limit_key == "cell_over_voltage_charging_v"
@@ -235,8 +235,8 @@ def test_each_rule_shows_its_limits_and_the_bms_trip_setting():
 
 def test_a_pending_raise_says_when_it_will_show():
     engine = AlertRuleEngine(settings.thresholds, settings.battery)
-    results, state = engine.evaluate(case_inputs({"pack_current": 16.0}), RuleState(), 0.0)
-    results, state = engine.evaluate(case_inputs({"pack_current": 16.0}), state, 6.0)
+    results, state = engine.evaluate(case_inputs({"pack_current": -16.0}), RuleState(), 0.0)
+    results, state = engine.evaluate(case_inputs({"pack_current": -16.0}), state, 6.0)
     dsg = next(r for r in results if r.id == "DISCHARGE_OVER_CURRENT")
     assert dsg.state == "PASS" and dsg.pending_label == "warning in 4 s"
 
@@ -258,11 +258,11 @@ def test_no_packet_at_all_is_not_evaluated_except_the_pi_link():
 
 
 def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: TestClient, rule_clock):
-    # 16 A discharge (warning > 15 A) must hold 10 s (the current debounce) before it raises
+    # 16 A discharge (-16 A canonical; warning > 15 A) must hold 10 s (the current debounce) before it raises
     first = build_simulated_packet(seq=6, soc_pct=60.0)
-    first["pack_current"] = 16.0
+    first["pack_current"] = -16.0
     pkt = build_simulated_packet(seq=7, soc_pct=60.0)
-    pkt["pack_current"] = 16.2
+    pkt["pack_current"] = -16.2
     with client.websocket_connect("/ws/telemetry") as ws:
         handshake = ws.receive_json()
         assert set(handshake["data"]) >= {"system_id", "active_source", "freshness", "ml_status", "bms_status", "link", "time_sync"}
@@ -293,7 +293,7 @@ def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: Te
     # the same level on the next packet is not a new event (stored on transitions only)
     rule_clock.advance(1.0)
     pkt2 = build_simulated_packet(seq=8, soc_pct=60.0)
-    pkt2["pack_current"] = 15.4
+    pkt2["pack_current"] = -15.4
     client.post("/api/v1/telemetry/ingest", json=pkt2)
     events = client.get("/api/v1/diagnostics/events").json()
     assert [e["rule_id"] for e in events["stored_events"]].count("DISCHARGE_OVER_CURRENT") == 1
@@ -304,14 +304,14 @@ def test_firing_rule_is_stored_once_and_broadcast_with_the_shared_ids(client: Te
     # As built: no INA226, so the pack voltage and current are the DALY's own readings, and
     # the four probes are the DALY NTC probes (location not mapped).
     assert sensors["INA226"]["status"] == "NOT_FITTED" and sensors["INA226"]["pack_current_a"] is None
-    assert sensors["DALY"]["pack_current_a"] == 15.4 and sensors["DALY"]["current_sign_verified"] is False
+    assert sensors["DALY"]["pack_current_a"] == -15.4 and sensors["DALY"]["current_sign_verified"] is False
     assert sensors["TEMP-03"]["role"] == "BMS_NTC" and sensors["TEMP-03"]["interface"] == "DALY NTC (CAN)"
     assert sensors["TEMP-03"]["label"] == "BMS probe T3 (location not mapped)"
 
 
 def test_hysteresis_on_the_wire_a_value_hovering_at_the_limit_fires_once(client: TestClient, rule_clock):
     now = datetime.now(timezone.utc)
-    amps = [15.6, 15.6, 14.8, 15.2, 14.6, 15.3, 14.7, 15.1]  # flapping around the 15 A warning
+    amps = [-15.6, -15.6, -14.8, -15.2, -14.6, -15.3, -14.7, -15.1]  # flapping around the 15 A warning
     for k, a in enumerate(amps):
         pkt = build_simulated_packet(seq=20 + k, soc_pct=60.0)
         pkt["timestamp"] = (now - timedelta(seconds=20 - k)).isoformat()
@@ -324,7 +324,7 @@ def test_hysteresis_on_the_wire_a_value_hovering_at_the_limit_fires_once(client:
 
 
 def test_a_short_spike_is_not_stored(client: TestClient, rule_clock):
-    for k, a in enumerate([16.5, 16.5, 5.0]):  # 16.5 A for 5 s only: under the 10 s debounce
+    for k, a in enumerate([-16.5, -16.5, -5.0]):  # 16.5 A for 5 s only: under the 10 s debounce
         pkt = build_simulated_packet(seq=40 + k, soc_pct=60.0)
         pkt["pack_current"] = a
         client.post("/api/v1/telemetry/ingest", json=pkt)
@@ -338,9 +338,10 @@ def test_coulomb_counting_soc_service():
     assert soc.reference_capacity_ah == 18.0
     t0 = datetime(2026, 11, 18, 10, 0, 0, tzinfo=timezone.utc)
     soc.calibrate(80.0, t0.isoformat())
-    # Discharge 6 A for 180 seconds (0.05 h) => 0.3 Ah => 1.666…% of 18 Ah
+    # Discharge 6 A (-6 A canonical) for 180 one-second samples (0.05 h) => 0.3 Ah => 1.666…% of 18 Ah
+    for k in range(1, 181):
+        res = soc.update((t0 + timedelta(seconds=k)).isoformat(), pack_current_a=-6.0, pack_voltage_v=12.8)
     t1 = t0 + timedelta(seconds=180)
-    res = soc.update(t1.isoformat(), pack_current_a=6.0, pack_voltage_v=12.8)
     assert res.soc_pct == pytest.approx(80 - 0.3 / 18 * 100, abs=0.05)
     assert res.calibrated is True
 
@@ -350,13 +351,19 @@ def test_coulomb_counting_soc_service():
     assert held.status == "MISSING_CURRENT_HELD"
     assert held.soc_pct == pytest.approx(80 - 0.3 / 18 * 100, abs=0.05)
 
-    # Full-charge anchor: 14.6 V with the charge current tapered below the stop current
+    # One 180 s wall-clock step is a gap: held, never integrated (the old 300 s fallback is gone)
+    gap = CoulombCountingSoCService(initial_soc_pct=50.0)
+    gap.update(t0.isoformat(), pack_current_a=-6.0, pack_voltage_v=12.8)
+    after = gap.update(t1.isoformat(), pack_current_a=-6.0, pack_voltage_v=12.8)
+    assert after.soc_pct == 50.0 and after.unmonitored_s == 180.0
+
+    # Full-charge anchor: label_full_pack_v (14.4 V) with the charge current tapered below the stop current
     fresh = CoulombCountingSoCService(initial_soc_pct=90.0)
-    fresh.update(t0.isoformat(), pack_current_a=-5.0, pack_voltage_v=14.2)
-    bulk = fresh.update(t1.isoformat(), pack_current_a=-5.0, pack_voltage_v=14.6)
+    fresh.update(t0.isoformat(), pack_current_a=5.0, pack_voltage_v=14.2)
+    bulk = fresh.update((t0 + timedelta(seconds=1)).isoformat(), pack_current_a=5.0, pack_voltage_v=14.6)
     assert bulk.calibrated is False  # still in constant-current phase
-    full = fresh.update(t2.isoformat(), pack_current_a=-0.2, pack_voltage_v=14.6)
-    assert full.soc_pct == 100.0 and full.calibrated is True
+    full = fresh.update((t0 + timedelta(seconds=2)).isoformat(), pack_current_a=0.2, pack_voltage_v=14.6)
+    assert full.soc_pct == 100.0 and full.calibrated is True and full.anchor == "FULL_CHARGE"
 
 
 def test_soh_rul_ml_no_fabrication():

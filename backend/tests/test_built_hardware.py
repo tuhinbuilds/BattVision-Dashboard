@@ -58,7 +58,11 @@ def test_config_describes_the_built_hardware():
     # every pack value is the DALY's, and its current direction is not confirmed yet
     assert (hw.pack_source, hw.group_voltage_source, hw.temperature_source) == ("DALY", "DALY", "DALY")
     assert hw.current_sign_verified is False
-    assert "unverified" in HARDWARE_DOCUMENT["bms"]["current_sign"]["note"].lower()
+    sign = HARDWARE_DOCUMENT["bms"]["current_sign"]
+    assert sign["verified"] is False and sign["convention"] == "POSITIVE_CHARGE_NEGATIVE_DISCHARGE"
+    contracts = {c["device_id"]: c["input_convention"] for c in sign["device_contracts"]}
+    assert contracts["bv-esp32s3-can-01"] == "POSITIVE_CHARGE_NEGATIVE_DISCHARGE"
+    assert contracts["BV-ESP32-01"] == "POSITIVE_DISCHARGE_NEGATIVE_CHARGE"
 
     edge = HARDWARE_DOCUMENT["edge_computer"]
     assert (edge["hostname"], edge["dashboard_port"], edge["shared"]) == ("sirapay", 8090, True)
@@ -125,14 +129,20 @@ def test_real_packet_is_stored_as_sent_through_parser_and_pipeline(client):
     assert row["device_id"] == "bv-esp32s3-can-01" and row["sequence"] == 1
     assert row["source"] == "SERIAL_HARDWARE"
     assert row["received_at"] and row["timestamp"] == row["received_at"]  # the ESP32 has no clock
+    # Real firmware bv-can-imu-1.2 emits the DALY's native sign (+ = charge, - = discharge),
+    # which IS the canonical convention: stored as sent, never inverted, raw kept alongside.
     assert row["pack_voltage"] == 13.30 and row["pack_current"] == -0.20 and row["power"] == -2.66
+    assert row["raw_pack_current"] == -0.20 and row["raw_power"] == -2.66
+    assert row["raw_bms_current"] == -0.20
+    assert row["input_current_convention"] == "POSITIVE_CHARGE_NEGATIVE_DISCHARGE"
+    assert row["current_sign_inverted"] is False
     assert row["temperatures"] == {"TEMP-01": 25.0, "TEMP-02": 25.0, "TEMP-03": 25.0, "TEMP-04": 26.0}
     assert row["accelerometer"] == {"x": -0.08, "y": -0.01, "z": 1.05}
     assert row["gyroscope"] == {"x": None, "y": None, "z": None}  # not read: null, never 0
     assert row["group_voltages"] == [3.335, 3.336, 3.336, 3.333] == row["cell_voltages"]
     assert row["imbalance_mv"] == pytest.approx(3.0)
     assert row["current_acs758"] is None and row["load_on"] is False
-    assert row["bms"] == REAL_PACKET["bms"]
+    assert row["bms"] == REAL_PACKET["bms"]  # canonical already: the BMS current is stored as sent (-0.20 A)
     # top-level SoC is null in the packet: the backend starts its estimate from the DALY SoC
     assert row["state_of_charge"] == 73.5
 
@@ -148,11 +158,11 @@ def test_real_packet_is_stored_as_sent_through_parser_and_pipeline(client):
     assert rules["TEMP_PACK"]["name"] == "Pack temperature (BMS probes)"
     assert rules["TEMP_PACK"]["observed"] == 26.0 and rules["TEMP_PACK"]["target_id"] == "T4"
     assert rules["TEMP_PACK"]["observed_label"] == "hottest 26.0 °C on T4 · coldest 25.0 °C on T1"
-    # -0.2 A is inside the 0.3 A dead-band: the pack is at rest, so the rest limits apply
+    # -0.2 A (a small discharge) is inside the 0.3 A dead-band: the pack is at rest, so the rest limits apply
     assert rules["CELL_OVER_VOLTAGE"]["pack_state"] == "REST" and rules["CELL_OVER_VOLTAGE"]["bms_trip_label"] == "3.65 V"
     assert not any(rule_id.startswith("TEMP_T") for rule_id in rules)
     assert rules["CELL_OVER_VOLTAGE"]["observed_label"] == "3.336 V on S2 (DALY)"
-    assert rules["CHARGE_OVER_CURRENT"]["observed"] == pytest.approx(0.2)  # negative current = charge
+    assert rules["DISCHARGE_OVER_CURRENT"]["observed"] == pytest.approx(0.2)
 
     sensors = {s["sensor_id"]: s for s in client.get("/api/v1/sensors").json()["sensors"]}
     assert sensors["DALY"]["status"] == "CONNECTED" and sensors["DALY"]["interface"].startswith("CAN")
@@ -230,7 +240,7 @@ def test_firmware_12_load_on_refusal_aborts_a_test_if_one_is_started_anyway(clie
 
 # ---------------------------------------------------------------- the fake follows the build
 def test_fake_esp32_mimics_firmware_12_when_built_as_configured():
-    dev = FakeEsp32(soc_pct=73.5)
+    dev = FakeEsp32(soc_pct=73.5, daly_native=True)  # --daly-native: exactly firmware 1.2's packet
     pkt = dev.packet(1.0)
     TelemetryPacketV1.model_validate(pkt)
     assert set(pkt) == set(REAL_PACKET) and set(pkt["bms"]) == set(REAL_PACKET["bms"])
@@ -312,7 +322,7 @@ def test_an_older_database_gets_the_vibration_columns(tmp_path):
             cols = {row[1] for row in conn.execute(text("PRAGMA table_info(telemetry_records)"))}
             assert {"vib_rms_g", "vib_peak_g"} <= cols
             assert conn.execute(text("SELECT vib_rms_g, vib_peak_g FROM telemetry_records")).fetchall() == [(None, None)]
-            assert conn.execute(text("SELECT MAX(version) FROM schema_migrations")).scalar() == DB_SCHEMA_VERSION == 8
+            assert conn.execute(text("SELECT MAX(version) FROM schema_migrations")).scalar() == DB_SCHEMA_VERSION == 10
     finally:
         engine.dispose()
 
