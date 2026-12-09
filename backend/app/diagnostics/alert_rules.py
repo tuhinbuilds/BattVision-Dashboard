@@ -10,8 +10,8 @@ Goal: warn BEFORE the DALY's own protection trips, without false alarms.
 - Every limit comes from ``shared/hardware.json``: ``thresholds`` (levels info / warning /
   critical, each with its own comparison, a clear margin and the ``bms_protection`` setting it
   sits under) and ``alerts`` (debounce times, state and window parameters).
-- State-aware: charging when the pack current is below -state_dead_band_a, discharging above
-  +state_dead_band_a, otherwise the DALY's own state (bms.state), otherwise rest. Cell / pack
+- State-aware: charging when the canonical pack current (+ = charge) is at or above
+  +state_dead_band_a, discharging at or below -state_dead_band_a, otherwise the DALY's own state (bms.state), otherwise rest. Cell / pack
   high, temperature and imbalance use different limits per state.
 - Charge-aware: reaching the charger's normal end of charge is not a fault. The charging cell /
   pack over-voltage limits sit above the DALY trip and the charger's CV (they catch a BMS that is
@@ -38,6 +38,7 @@ from statistics import median
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from app.config import BatterySpecConfig, DiagnosticThresholds, HardwareConfig, ThresholdLimit, settings
+from app.telemetry.polarity import charge_component_a, discharge_component_a
 
 PASS, INFO, WARNING, CRITICAL, NOT_EVALUATED = "PASS", "INFO", "WARNING", "CRITICAL", "NOT_EVALUATED"
 _RANK = {NOT_EVALUATED: 0, PASS: 1, INFO: 2, WARNING: 3, CRITICAL: 4}
@@ -183,12 +184,12 @@ def worst(*states: str) -> str:
 
 
 def pack_state_of(current: Optional[float], bms_state: Optional[str], dead_band: float) -> str:
-    """Charging / discharging from the sign of the current outside the dead-band, else the
-    DALY's own state, else rest."""
+    """Charging / discharging from the sign of the canonical current (+ = charge) outside the
+    dead-band, else the DALY's own state, else rest."""
     if _ok(current):
-        if current <= -dead_band:
-            return CHARGE
         if current >= dead_band:
+            return CHARGE
+        if current <= -dead_band:
             return DISCHARGE
     if bms_state in (CHARGE, DISCHARGE):
         return bms_state
@@ -456,7 +457,7 @@ class AlertRuleEngine:
                                 f"{probe_label} is within its limits." if st == PASS else f"{probe_label} is above its {st.lower()} limit.",
                                 self.bms_trip_label(limit), limit.key), "temperature")
 
-        # --- 6. current: discharge positive, charge negative; small steady current
+        # --- 6. current: canonical + = charge, - = discharge; small steady current
         d_lim, c_lim = t.discharge_over_current_a, t.charge_over_current_a
         lo, hi = a.small_current_band_a
         small_label = f"info {lo:g}–{hi:g} A for {a.small_current_hold_s / 60:g} min"
@@ -467,7 +468,7 @@ class AlertRuleEngine:
             not_evaluated(SMALL_CURRENT, "Small steady current", "PACK", pack_id, small_label, "Pack current unavailable.", None, "small_current")
         else:
             i = float(i)
-            dsg, chg = max(0.0, i), max(0.0, -i)
+            chg, dsg = charge_component_a(i), discharge_component_a(i)
             ds = level_for(d_lim, dsg, levels.get(DISCHARGE_OVER_CURRENT))
             cs = level_for(c_lim, chg, levels.get(CHARGE_OVER_CURRENT))
             add(AlertRuleResult(DISCHARGE_OVER_CURRENT, "Discharge current", ds, "PACK", pack_id, dsg, _fmt(dsg, "A", 2), limit_label(d_lim), prov,

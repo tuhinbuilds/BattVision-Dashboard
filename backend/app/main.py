@@ -17,6 +17,7 @@ from app.database import connection
 from app.database.connection import get_db, init_database
 from app.hardware.serial_bridge import SerialBridge
 from app.ml import calibration
+from app.ml.presentation import hardware_presentation_enabled
 from app.services import history, pack_usage, rule_health
 from starlette.concurrency import run_in_threadpool
 
@@ -53,8 +54,13 @@ def _maintenance_once() -> Dict[str, Any]:
         # rows, which the retention step below may delete.
         usage = pack_usage.update(db)
         # Per-pack calibration: refit when a label was added or the model changed, and nightly.
+        # Never while BV_HARDWARE_PRESENTATION=1: calibration is frozen like the manual refit and
+        # rollback routes, and catches up at the first maintenance run after presentation mode.
         try:
-            cal = calibration.refresh(db, state_store.ml_engine)
+            if hardware_presentation_enabled():
+                cal = {"changed": False, "result": "skipped: hardware presentation mode"}
+            else:
+                cal = calibration.refresh(db, state_store.ml_engine)
             if cal.get("changed"):
                 emit_log("ML", f"Calibration: {cal['result']}")
         except Exception as exc:  # noqa: BLE001 - calibration must never stop retention
