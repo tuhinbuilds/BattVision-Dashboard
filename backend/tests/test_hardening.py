@@ -26,7 +26,7 @@ def packet(
     seq: int,
     ts: Optional[datetime] = None,
     v: Optional[float] = 13.0,
-    i: Optional[float] = 5.2,
+    i: Optional[float] = -5.2,  # canonical: + = charge, - = discharge
     device: str = "BV-TEST",
     groups: Any = "auto",
     temps: Optional[Dict[str, Optional[float]]] = None,
@@ -41,6 +41,7 @@ def packet(
         "source": source,
         "pack_voltage": v,
         "pack_current": i,
+        "current_convention": "POSITIVE_CHARGE_NEGATIVE_DISCHARGE",
         "temperatures": temps or {"TEMP-01": 30.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0},
         "accelerometer": {"x": 0.0, "y": 0.0, "z": 1.0},
         "gyroscope": {"x": 0.0, "y": 0.0, "z": 0.0},
@@ -119,7 +120,7 @@ def test_v10_still_needs_a_timestamp_v11_does_not(client):
 
 
 def test_soc_does_not_advance_when_the_insert_fails(client, monkeypatch):
-    assert ingest(client, packet(1, T0, i=6.0, state_of_charge=50.0)).status_code == 200
+    assert ingest(client, packet(1, T0, i=-6.0, state_of_charge=50.0)).status_code == 200
     before = client.get("/api/v1/status").json()["soc"]["soc_pct"]
     from sqlalchemy.orm import Session
 
@@ -127,16 +128,16 @@ def test_soc_does_not_advance_when_the_insert_fails(client, monkeypatch):
         raise RuntimeError("disk full")
 
     monkeypatch.setattr(Session, "commit", boom)
-    res = client.post("/api/v1/telemetry/ingest", json=packet(2, T0 + timedelta(seconds=60), i=6.0))
+    res = client.post("/api/v1/telemetry/ingest", json=packet(2, T0 + timedelta(seconds=5), i=-6.0))
     monkeypatch.undo()
     assert res.status_code == 503
     status = client.get("/api/v1/status").json()
     assert status["soc"]["soc_pct"] == before
     assert status["ingestion_stats"]["rejected"] == 1
     # the next packet integrates from the last COMMITTED sample, not the failed one
-    assert ingest(client, packet(2, T0 + timedelta(seconds=60), i=6.0)).status_code == 200
+    assert ingest(client, packet(2, T0 + timedelta(seconds=5), i=-6.0)).status_code == 200
     after = client.get("/api/v1/status").json()["soc"]["soc_pct"]
-    assert after == pytest.approx(before - 6.0 * (60 / 3600) / 18.0 * 100, abs=0.01)
+    assert after == pytest.approx(before - 6.0 * (5 / 3600) / 18.0 * 100, abs=0.006)  # API rounds to 0.01 %
 
 
 def test_ingestion_error_type_is_raised_on_storage_failure():
@@ -296,13 +297,13 @@ def synthetic_session(client, start: datetime = T0) -> None:
     for s in range(600):
         seq += 1
         v -= 0.001
-        ingest(client, packet(seq, start + timedelta(seconds=s), v=round(v, 3), i=5.2, state_of_charge=90.0 if seq == 1 else None))
+        ingest(client, packet(seq, start + timedelta(seconds=s), v=round(v, 3), i=-5.2, state_of_charge=90.0 if seq == 1 else None))
     for s in range(600, 720):
         seq += 1
         ingest(client, packet(seq, start + timedelta(seconds=s), v=13.1, i=0.0))
     for s in range(720, 1020):
         seq += 1
-        ingest(client, packet(seq, start + timedelta(seconds=s), v=13.6, i=-5.0,
+        ingest(client, packet(seq, start + timedelta(seconds=s), v=13.6, i=5.0,
                               temps={"TEMP-01": 33.0, "TEMP-02": 34.0, "TEMP-03": 27.0, "TEMP-04": 26.0}))
 
 
@@ -315,11 +316,11 @@ def test_aggregate_and_cycles_for_a_synthetic_session(client, test_engine):
     assert len(agg["points"]) == 17
     first = agg["points"][0]
     assert first["sample_count"] == 60
-    assert first["pack_current"]["mean"] == pytest.approx(5.2)
+    assert first["pack_current"]["mean"] == pytest.approx(-5.2)
     assert first["pack_voltage"]["max"] > first["pack_voltage"]["min"]
     assert first["T1"]["mean"] == pytest.approx(30.0)
     assert first["imbalance_mv"]["mean"] == pytest.approx(0.0)
-    assert agg["points"][-1]["pack_current"]["mean"] == pytest.approx(-5.0)
+    assert agg["points"][-1]["pack_current"]["mean"] == pytest.approx(5.0)
 
     cycles = client.get("/api/v1/cycles", params={"from": from_ms, "to": to_ms}).json()
     assert [s["type"] for s in cycles["sessions"]] == ["DISCHARGE", "CHARGE"]
@@ -327,11 +328,11 @@ def test_aggregate_and_cycles_for_a_synthetic_session(client, test_engine):
     assert dis["ah"] == pytest.approx(5.2 * 599 / 3600, rel=0.01)
     assert dis["wh"] == pytest.approx(dis["ah"] * 12.9, rel=0.03)
     assert dis["duration_s"] == pytest.approx(599)
-    assert dis["mean_current_a"] == pytest.approx(5.2)
+    assert dis["mean_current_a"] == pytest.approx(-5.2)  # signed canonical; ah is a magnitude
     # all four probes are pack probes (the DALY NTCs); no probe sits on a heatsink in this build
     assert dis["max_cell_temp_c"] == 31.0 and dis["max_heatsink_temp_c"] is None
     assert chg["ah"] == pytest.approx(5.0 * 299 / 3600, rel=0.01)
-    assert chg["mean_current_a"] == pytest.approx(-5.0)
+    assert chg["mean_current_a"] == pytest.approx(5.0)
     assert chg["max_cell_temp_c"] == 34.0
     assert cycles["lifetime"]["discharge_ah"] == pytest.approx(dis["ah"], rel=0.01)
     assert cycles["lifetime"]["equivalent_full_cycles"] == pytest.approx(dis["ah"] / 18.0, rel=0.01)
@@ -351,7 +352,7 @@ def test_aggregate_and_cycles_for_a_synthetic_session(client, test_engine):
     agg_old = client.get("/api/v1/history/aggregate", params={"from": from_ms, "to": to_ms, "bucket": 300}).json()
     assert agg_old["sources"] == ["minute"]
     assert agg_old["points"][0]["sample_count"] == 300
-    assert agg_old["points"][0]["pack_current"]["mean"] == pytest.approx(5.2)
+    assert agg_old["points"][0]["pack_current"]["mean"] == pytest.approx(-5.2)
     assert agg_old["points"][0]["pack_voltage"]["max"] == pytest.approx(first["pack_voltage"]["max"])
     lifetime = client.get("/api/v1/cycles", params={"from": from_ms, "to": to_ms}).json()["lifetime"]
     assert lifetime["discharge_ah"] == pytest.approx(dis["ah"], rel=0.01)
@@ -446,7 +447,7 @@ def test_lost_link_judges_only_the_link_not_the_last_values():
     from app.schemas.telemetry import TelemetryPacketV1
     from app.telemetry.ingestion import rule_inputs_for
 
-    pkt = TelemetryPacketV1.model_validate(packet(1, None, v=9.9, i=5.0, groups=[2.45, 2.48, 2.5, 2.47], version="1.1"))
+    pkt = TelemetryPacketV1.model_validate(packet(1, None, v=9.9, i=-5.0, groups=[2.45, 2.48, 2.5, 2.47], version="1.1"))
     engine = AlertRuleEngine(settings.thresholds, settings.battery)
     _, state = engine.evaluate(rule_inputs_for(pkt, 1.0, None), None, 0.0)
     results, state = engine.evaluate(rule_inputs_for(pkt, 1.0, None), state, 6.0)  # past the 5 s debounce
@@ -529,7 +530,7 @@ def test_capacity_test_auto_stops_at_cut_off_and_integrates_ah(client):
     for s in range(1, 500):
         seq += 1
         v = 13.0 - s * 0.0075  # reaches 10.0 V
-        res = ingest(client, packet(seq, now + timedelta(seconds=s), v=round(v, 4), i=5.0))
+        res = ingest(client, packet(seq, now + timedelta(seconds=s), v=round(v, 4), i=-5.0))
         assert res.status_code == 200
         if v <= 10.0:
             break
@@ -557,7 +558,7 @@ def test_capacity_test_that_did_not_start_full_gives_no_soh(client):
     for s in range(1, 500):
         seq += 1
         v = 13.0 - s * 0.02
-        ingest(client, packet(seq, now + timedelta(seconds=s), v=round(v, 4), i=5.0))
+        ingest(client, packet(seq, now + timedelta(seconds=s), v=round(v, 4), i=-5.0))
         if v <= 10.0:
             break
     test = client.get("/api/v1/capacity-tests").json()["tests"][0]
@@ -621,7 +622,7 @@ def test_capacity_test_over_the_bridge_sends_load_on_and_off(make_client, pty_pa
     test_id = started.json()["test_id"]
     assert started.json()["load_commanded"] is True
     assert f"LOAD ON {test_id}" in _read_commands(master, timeout=1.0)
-    os.write(master, (json.dumps(packet(2, None, version="1.1", source="SERIAL_HARDWARE", v=9.9, i=5.0)) + "\n").encode())
+    os.write(master, (json.dumps(packet(2, None, version="1.1", source="SERIAL_HARDWARE", v=9.9, i=-5.0)) + "\n").encode())
     assert _wait(lambda: client.get("/api/v1/capacity-tests").json()["running"] is None)
     assert client.get("/api/v1/capacity-tests").json()["tests"][0]["status"] == "COMPLETED"
     assert "LOAD OFF" in _read_commands(master, timeout=1.0)
@@ -662,7 +663,7 @@ def test_fake_serial_esp32_obeys_load_commands():
     assert idle["schema_version"] == "1.1" and "timestamp" not in idle and idle["load_on"] is False
     dev.handle_command("LOAD ON CAP-1")
     on = dev.packet(1.0)
-    assert on["load_on"] is True and on["pack_current"] > 5.0
+    assert on["load_on"] is True and on["pack_current"] < -5.0
     assert json.loads(dev.outbox[-1]) == {"type": "ack", "cmd": "LOAD_ON", "id": "CAP-1", "ok": True}
     dev.last_heartbeat -= 11
     assert dev.packet(1.0)["load_on"] is False  # heartbeat timeout
@@ -813,7 +814,7 @@ def test_capacity_test_keeps_its_curve_and_cycle_position(client):
     for s in range(1, 900):
         seq += 1
         v = round(13.2 - s * 0.004, 4)
-        ingest(client, packet(seq, now + timedelta(seconds=s), v=v, i=5.0, version="1.1", bms={"cycles": 37}))
+        ingest(client, packet(seq, now + timedelta(seconds=s), v=v, i=-5.0, version="1.1", bms={"cycles": 37}))
         if v <= 10.0:
             break
     test = client.get("/api/v1/capacity-tests").json()["tests"][0]
@@ -829,7 +830,7 @@ def test_capacity_test_keeps_its_curve_and_cycle_position(client):
 def test_load_steps_give_internal_resistance(client):
     now = datetime.now(timezone.utc)
     # rest at 13.30 V, load on (5 A, 13.02 V), steady, load off back to 13.25 V
-    rows = [(13.30, 0.1), (13.30, 0.1), (13.02, 5.1), (13.00, 5.1), (12.99, 5.1), (13.25, 0.1)]
+    rows = [(13.30, -0.1), (13.30, -0.1), (13.02, -5.1), (13.00, -5.1), (12.99, -5.1), (13.25, -0.1)]
     for k, (v, i) in enumerate(rows):
         ingest(client, packet(k + 1, now - timedelta(seconds=len(rows) - k), v=v, i=i))
     body = client.get("/api/v1/health/load-steps").json()

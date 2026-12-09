@@ -63,11 +63,12 @@ def usage(engine) -> dict:
 
 def test_partial_cycles_add_up_to_equivalent_full_cycles(test_engine):
     feed = Feed(test_engine)
-    # 100 -> 15 % (15.3 Ah), charge to 60 % (8.1 Ah), 60 -> 20 % (7.2 Ah), at 18 A / -9 A, 10 s steps.
-    feed.segment(18.0, 306)
+    # 100 -> 15 % (15.3 Ah), charge to 60 % (8.1 Ah), 60 -> 20 % (7.2 Ah), at -18 A / +9 A (canonical:
+    # + = charge), 10 s steps.
+    feed.segment(-18.0, 306)
     feed.add(-0.2, count=500)  # an idle afternoon: DALY noise inside the dead-band is not charge
-    feed.segment(-9.0, 324)
-    feed.segment(18.0, 144)
+    feed.segment(9.0, 324)
+    feed.segment(-18.0, 144)
     state = usage(test_engine)
     assert state["efc"] == pytest.approx(1.25, abs=1e-9)  # (85 % + 40 %) of 18 Ah; charging adds nothing
     assert state["discharge_ah"] == pytest.approx(22.5, abs=1e-9)
@@ -86,11 +87,11 @@ def test_partial_cycles_add_up_to_equivalent_full_cycles(test_engine):
 
 def test_usage_survives_a_restart_and_simulated_rows_add_nothing(test_engine):
     feed = Feed(test_engine)
-    feed.segment(18.0, 100)
+    feed.segment(-18.0, 100)
     first = usage(test_engine)["discharge_ah"]
-    Feed(test_engine, source="SIMULATION").segment(18.0, 1000)
+    Feed(test_engine, source="SIMULATION").segment(-18.0, 1000)
     feed.t_ms += 20_000_000  # continue after the simulated rows
-    feed.segment(18.0, 100)
+    feed.segment(-18.0, 100)
     state = usage(test_engine)  # a fresh session, as after a restart: the state is in the database
     assert first == pytest.approx(5.0) and state["discharge_ah"] == pytest.approx(10.0)
     with Session(test_engine) as db:
@@ -102,8 +103,8 @@ def test_dead_band_keeps_the_soc_estimate_still_while_idle():
     for k in range(3600):  # an idle hour of the DALY's -0.2 A
         soc.update(T0 + timedelta(seconds=k), -0.2, 13.2)
     assert soc.snapshot().soc_pct == pytest.approx(50.0)
-    for k in range(3600, 3600 + 361):  # 0.4 A is outside the dead-band and counts
-        soc.update(T0 + timedelta(seconds=k), 0.4, 13.2)
+    for k in range(3600, 3600 + 361):  # a 0.4 A discharge (-0.4 A) is outside the dead-band and counts
+        soc.update(T0 + timedelta(seconds=k), -0.4, 13.2)
     # 0.4 A for 361 s = 0.0401 Ah; the snapshot is rounded to 0.01 %
     assert soc.snapshot().soc_pct == pytest.approx(50.0 - 0.4 * 361 / 3600 / NOMINAL * 100, abs=0.005)
     assert settings.usage.current_dead_band_a == 0.3
@@ -114,12 +115,12 @@ def test_observation_internal_resistance_from_group_voltage_steps(test_engine):
     rest, loaded = [3.30] * 4, [3.25] * 4  # sum 13.20 V -> 13.00 V: 0.2 V for an 18 A step
     for _ in range(3):
         feed.add(0.0, groups=rest)
-        feed.add(18.0, groups=loaded, dt_s=1.0)  # load on: dI = 18 A within 1 s
-        feed.add(18.0, groups=loaded, count=20)
+        feed.add(-18.0, groups=loaded, dt_s=1.0)  # load on: dI = 18 A within 1 s
+        feed.add(-18.0, groups=loaded, count=20)
         feed.add(0.0, groups=rest, dt_s=1.0)  # load off
-    feed.add(0.5, groups=[3.29] * 4, dt_s=1.0)  # a 0.5 A change is below the 1 A minimum
+    feed.add(-0.5, groups=[3.29] * 4, dt_s=1.0)  # a 0.5 A change is below the 1 A minimum
     feed.add(0.0, groups=rest, temp=45.0, count=50)  # idle and hot: not counted in tavg / tmax
-    feed.add(18.0, groups=loaded, temp=30.0, count=400)  # enough discharge to pass 1 EFC
+    feed.add(-18.0, groups=loaded, temp=30.0, count=400)  # enough discharge to pass 1 EFC
     obs = usage(test_engine)["observations"]["items"][0]
     assert obs["ir_steps"] == 6
     assert obs["ir_ohm"] == pytest.approx(0.2 / 18, rel=1e-4)  # pack_voltage (13.1 V, coarse) is not used
@@ -129,7 +130,7 @@ def test_observation_internal_resistance_from_group_voltage_steps(test_engine):
 
 def test_bms_counter_ahead_of_our_efc_is_flagged_and_wins(test_engine):
     feed = Feed(test_engine)
-    feed.segment(18.0, 400, bms={"cycles": 12})  # 1.11 EFC seen; the DALY has counted 12
+    feed.segment(-18.0, 400, bms={"cycles": 12})  # 1.11 EFC seen; the DALY has counted 12
     state = usage(test_engine)
     assert state["bms_cycles"] == 12 and state["cycle_number"] == 12
     assert state["cycles_while_unmonitored"] is True
@@ -140,10 +141,10 @@ def test_bms_counter_ahead_of_our_efc_is_flagged_and_wins(test_engine):
 def test_automatic_label_from_full_charge_to_cut_off(test_engine):
     feed = Feed(test_engine)
     full = [3.62] * 4
-    feed.add(-5.0, groups=full, pack_v=14.5)
-    feed.add(-0.2, groups=full, pack_v=14.45, count=3)  # CV taper: below 0.25 A at >= 14.4 V
-    feed.add(9.0, groups=[3.2] * 4, pack_v=12.8, count=199)
-    feed.add(9.0, groups=[3.1, 2.98, 3.1, 3.1], pack_v=12.3)  # lowest group <= 3.0 V under load
+    feed.add(5.0, groups=full, pack_v=14.5)
+    feed.add(0.2, groups=full, pack_v=14.45, count=3)  # CV taper: below 0.25 A at >= 14.4 V
+    feed.add(-9.0, groups=[3.2] * 4, pack_v=12.8, count=199)
+    feed.add(-9.0, groups=[3.1, 2.98, 3.1, 3.1], pack_v=12.3)  # lowest group <= 3.0 V under load
     labels = usage(test_engine)["labels"]
     assert labels["count"] == 1
     label = labels["latest"]
@@ -156,19 +157,21 @@ def test_automatic_label_from_full_charge_to_cut_off(test_engine):
 
 def test_no_automatic_label_when_charged_between_full_and_cut_off(test_engine):
     feed = Feed(test_engine)
-    feed.add(-0.2, groups=[3.62] * 4, pack_v=14.45, count=3)
-    feed.add(9.0, groups=[3.2] * 4, count=100)
-    feed.add(-5.0, groups=[3.3] * 4, count=50)  # a top-up: "from full" no longer holds
-    feed.add(9.0, groups=[3.2] * 4, count=100)
-    feed.add(9.0, groups=[2.95] * 4)
+    feed.add(0.2, groups=[3.62] * 4, pack_v=14.45, count=3)
+    feed.add(-9.0, groups=[3.2] * 4, count=100)
+    feed.add(5.0, groups=[3.3] * 4, count=50)  # a top-up: "from full" no longer holds
+    feed.add(-9.0, groups=[3.2] * 4, count=100)
+    feed.add(-9.0, groups=[2.95] * 4)
     # The BMS SoC is never used to make a label, even when it says "empty".
-    feed.add(9.0, groups=[2.95] * 4, bms={"soc": 0.0})
+    feed.add(-9.0, groups=[2.95] * 4, bms={"soc": 0.0})
     assert usage(test_engine)["labels"]["count"] == 0
 
 
 def _hardware_packet(seq, ts, v, i, groups, **extra):
     return {
         "schema_version": "1.1", "device_id": "bv-net", "sequence": seq, "source": "NETWORK_HARDWARE",
+        # bv-net has no device contract: it declares the canonical convention (+ = charge).
+        "current_convention": "POSITIVE_CHARGE_NEGATIVE_DISCHARGE",
         "timestamp": ts.isoformat(), "pack_voltage": v, "pack_current": i, "cell_voltages": groups,
         "temperatures": {"TEMP-01": 30.0, "TEMP-02": 31.0, "TEMP-03": 29.0, "TEMP-04": 26.0},
         "accelerometer": {"x": 0.0, "y": 0.0, "z": 1.0}, "gyroscope": {"x": 0.0, "y": 0.0, "z": 0.0}, **extra,
@@ -187,15 +190,15 @@ def test_manual_capacity_test_measures_from_the_last_full_charge(client):
         assert client.post("/api/v1/telemetry/ingest", json=_hardware_packet(seq, now, v, i, groups, **extra)).status_code == 200
 
     assert not settings.hardware.load_bank_fitted  # the build as made: no load switching
-    send(1, 14.45, -0.2, [3.61] * 4)  # full: >= 14.4 V with the current tapered off
+    send(1, 14.45, 0.2, [3.61] * 4)  # full: >= 14.4 V with the current tapered off
     for _ in range(36):
-        send(1, 13.2, 10.0, [3.30] * 4)  # someone uses the pack a little first (0.1 Ah)
+        send(1, 13.2, -10.0, [3.30] * 4)  # someone uses the pack a little first (0.1 Ah)
     started = client.post("/api/v1/capacity-tests/start", json={"manual": True}).json()
     assert started["kind"] == "MANUAL" and started["load_commanded"] is False
     assert started["ah_before_start"] == pytest.approx((5 + 35 * 10) / 3600, abs=1e-4)
     for _ in range(360):
-        send(1, 12.8, 10.0, [3.2] * 4)
-    send(1, 11.5, 10.0, [2.95, 2.88, 2.95, 2.95])  # lowest group <= 2.9 V: the manual cut-off
+        send(1, 12.8, -10.0, [3.2] * 4)
+    send(1, 11.5, -10.0, [2.95, 2.88, 2.95, 2.95])  # lowest group <= 2.9 V: the manual cut-off
     done = client.get(f"/api/v1/capacity-tests/{started['test_id']}").json()
     assert done["status"] == "COMPLETED"
     assert done["measured_capacity_ah"] == pytest.approx(done["ah_before_start"] + done["ah_integrated"], abs=1e-3)
@@ -209,7 +212,7 @@ def test_manual_capacity_test_measures_from_the_last_full_charge(client):
 def test_manual_test_ends_on_a_bms_discharge_cut_and_needs_a_full_charge(client):
     now = datetime.now(timezone.utc) - timedelta(minutes=5)
     for k in range(3):
-        packet = _hardware_packet(k + 1, now + timedelta(seconds=k), 13.0, 5.0, [3.25] * 4)
+        packet = _hardware_packet(k + 1, now + timedelta(seconds=k), 13.0, -5.0, [3.25] * 4)
         assert client.post("/api/v1/telemetry/ingest", json=packet).status_code == 200
     started = client.post("/api/v1/capacity-tests/start", json={"manual": True}).json()
     assert started["ah_before_start"] is None  # no full charge detected
@@ -237,8 +240,8 @@ def test_inference_from_the_first_observation(client, test_engine, monkeypatch):
     status = client.get("/api/v1/ml/status").json()
     assert status["soh_pct"] is None and "no cycle observation" in status["note"]
     feed.add(0.0, groups=[3.30] * 4)
-    feed.add(18.0, groups=[3.25] * 4, dt_s=1.0)
-    feed.add(18.0, groups=[3.25] * 4, count=400)
+    feed.add(-18.0, groups=[3.25] * 4, dt_s=1.0)
+    feed.add(-18.0, groups=[3.25] * 4, count=400)
     status = client.get("/api/v1/ml/status").json()
     assert status["observations_used"] == 1
     assert status["soh_pct"] is not None and status["rul_cycles"] is not None
