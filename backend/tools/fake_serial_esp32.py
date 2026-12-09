@@ -71,6 +71,7 @@ class FakeEsp32:
     soc_pct: float = 95.0
     source: str = "SIMULATION"
     device_id: str = "BV-ESP32S3-FAKE"
+    daly_native: bool = False
     accel: float = 1.0
     sequence: int = 0
     load_on: bool = False
@@ -202,6 +203,10 @@ class FakeEsp32:
             reported_v, reported_i = round(pack_v, 1), round(current, 1)
         else:
             reported_v, reported_i = pack_v, round(current, 3)
+        # `current` is the discharge magnitude. On the wire it is canonical (+ = charge,
+        # - = discharge), which is also the DALY's native sign (firmware bv-can-imu-1.2).
+        wire_i = -reported_i
+        wire_bms_i = -round(current, 1)
         status_keys = hw.sensor_status_keys
         sensor_status = {status_keys[s]: ("OK" if hw.sensor_fitted(s) else "NOT_FITTED") for s in status_keys}
         pkt = {
@@ -209,10 +214,13 @@ class FakeEsp32:
             "device_id": self.device_id,
             "sequence": self.sequence,
             "source": self.source,
+            # --daly-native mimics firmware 1.2 exactly (no metadata: the device contract applies);
+            # otherwise the packet declares its convention, as firmware 1.3 does.
+            **({} if self.daly_native else {"current_convention": "POSITIVE_CHARGE_NEGATIVE_DISCHARGE"}),
             "uptime_ms": int((time.monotonic() - self.started) * 1000),
             "pack_voltage": reported_v,
-            "pack_current": reported_i,
-            "power": round(reported_v * reported_i, 2),
+            "pack_current": wire_i,
+            "power": round(reported_v * wire_i, 2),
             "state_of_charge": None,
             "temperatures": temperatures,
             "accelerometer": {"x": 0.002, "y": -0.001, "z": 1.0},
@@ -233,7 +241,7 @@ class FakeEsp32:
                 "cycles": 12 if self.with_bms else None,
                 "ntc": (list(temperatures.values()) if as_built else [27.0, 27.4]) if self.with_bms else None,
                 "pack_voltage": round(pack_v, 1) if self.with_bms else None,
-                "current": round(current, 1) if self.with_bms else None,
+                "current": wire_bms_i if self.with_bms else None,
                 "remaining_capacity_ah": round(self.soc_pct / 100.0 * settings.battery.pack_nominal_capacity_ah, 3)
                 if self.with_bms else None,
                 "state": ("DISCHARGE" if self.load_on else "IDLE") if self.with_bms else None,
@@ -288,13 +296,21 @@ def main() -> None:
     parser.add_argument("--soc", type=float, default=95.0, help="starting state of charge")
     parser.add_argument("--accel", type=float, default=1.0, help="discharge time acceleration")
     parser.add_argument("--source", default="SIMULATION", choices=["SIMULATION", "SERIAL_HARDWARE"])
+    parser.add_argument("--daly-native", action="store_true", help="act as firmware bv-can-imu-1.2: device bv-esp32s3-can-01, no current_convention field")
     parser.add_argument("--no-bms", action="store_true", help="send no DALY data (BMS link lost)")
     args = parser.parse_args()
 
     master_fd, slave_fd = os.openpty()
     path = os.ttyname(slave_fd)
     print(f"Fake ESP32 ready. Start the backend with:  BV_SERIAL_PORT={path} python -m app", flush=True)
-    device = FakeEsp32(soc_pct=args.soc, source=args.source, accel=args.accel, with_bms=not args.no_bms)
+    device = FakeEsp32(
+        soc_pct=args.soc,
+        source=args.source,
+        device_id="bv-esp32s3-can-01" if args.daly_native else "BV-ESP32S3-FAKE",
+        daly_native=args.daly_native,
+        accel=args.accel,
+        with_bms=not args.no_bms,
+    )
     try:
         run(master_fd, device, args.interval, args.count)
     except KeyboardInterrupt:

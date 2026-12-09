@@ -75,13 +75,15 @@ def build_simulated_packet(seq: int, soc_pct: float, drop_temp3: bool = False) -
     loaded_v = (pack_ocv - IDLE_CURRENT_A * pack_r) / (1.0 + pack_r / LOAD_RESISTANCE_OHM)
     current_a = round(loaded_v / LOAD_RESISTANCE_OHM + IDLE_CURRENT_A + math.sin(phase) * 0.02, 2)
 
-    # Positive current = discharge. Group voltages sum exactly to the reported pack voltage.
+    # Canonical current (+ = charge, - = discharge): a load-bank discharge is negative.
+    # Group voltages sum exactly to the reported pack voltage.
     group_base = loaded_v / SERIES_GROUPS
     cell_voltages = [
         round(group_base + GROUP_OFFSETS_V[idx % len(GROUP_OFFSETS_V)] + math.sin(phase + idx) * 0.001, 3)
         for idx in range(SERIES_GROUPS)
     ]
     pack_v = round(sum(cell_voltages), 3)
+    current_a = -current_a
     power_w = round(pack_v * current_a, 2)
 
     slow = math.sin(phase * 0.2)
@@ -97,6 +99,7 @@ def build_simulated_packet(seq: int, soc_pct: float, drop_temp3: bool = False) -
         "sequence": seq,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "source": "SIMULATION",
+        "current_convention": "POSITIVE_CHARGE_NEGATIVE_DISCHARGE",
         "pack_voltage": pack_v,
         "pack_current": current_a,
         "power": power_w,
