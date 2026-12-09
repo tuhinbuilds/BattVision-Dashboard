@@ -36,7 +36,23 @@ def _load_dotenv() -> None:
 _load_dotenv()
 HARDWARE_CONFIG_PATH = PROJECT_ROOT / "shared" / "hardware.json"
 
-CURRENT_SIGN_CONVENTION = "POSITIVE_DISCHARGE_NEGATIVE_CHARGE"
+# The one canonical current convention (see app/telemetry/polarity.py): + = charging, - = discharging.
+CURRENT_SIGN_CONVENTION = "POSITIVE_CHARGE_NEGATIVE_DISCHARGE"
+LEGACY_CURRENT_SIGN_CONVENTION = "POSITIVE_DISCHARGE_NEGATIVE_CHARGE"
+
+
+def _known_convention(value: Any, where: str) -> str:
+    """A current convention named in shared/hardware.json; anything else stops the backend."""
+    if value not in (CURRENT_SIGN_CONVENTION, LEGACY_CURRENT_SIGN_CONVENTION):
+        raise ValueError(f"{where}: unknown current convention {value!r}")
+    return str(value)
+
+
+def _canonical_convention(value: Any) -> str:
+    """bms.current_sign.convention names the system's canonical convention; only one is supported."""
+    if value != CURRENT_SIGN_CONVENTION:
+        raise ValueError(f"bms.current_sign.convention must be {CURRENT_SIGN_CONVENTION!r}, not {value!r}")
+    return str(value)
 
 
 def load_hardware_document(path: Path = HARDWARE_CONFIG_PATH) -> Dict[str, Any]:
@@ -158,6 +174,20 @@ class HardwareConfig:
     # False until the DALY current direction has been checked on this pack.
     current_sign_verified: bool
     current_sign_convention: str = CURRENT_SIGN_CONVENTION
+    # Input convention per device id / per source (bms.current_sign.device_contracts and
+    # source_contracts). A packet with neither and no explicit metadata is AMBIGUOUS.
+    device_current_contracts: Dict[str, str] = field(default_factory=dict)
+    source_current_contracts: Dict[str, str] = field(default_factory=dict)
+    current_convention_version: int = 2
+
+    @property
+    def raw_current_convention(self) -> str:
+        """Input convention of the built DALY link (the first device contract), for display."""
+        return next(iter(self.device_current_contracts.values()), CURRENT_SIGN_CONVENTION)
+
+    @property
+    def daly_native_device_ids(self) -> Tuple[str, ...]:
+        return tuple(d for d, c in self.device_current_contracts.items() if c == CURRENT_SIGN_CONVENTION)
 
     def sensor_fitted(self, sensor_id: str) -> bool:
         return sensor_id in self.fitted_sensors
@@ -186,6 +216,7 @@ class HardwareConfig:
         link = document["esp32_pi_link"]
         load_bank = document["load_bank"]
         sensors = document["sensors"]
+        sign = bms.get("current_sign", {}) or {}
 
         def pin(name: str) -> Optional[int]:
             value = gpio.get(name)
@@ -219,7 +250,16 @@ class HardwareConfig:
             load_bank_fitted_note=str(load_bank.get("fitted_note", "")),
             fitted_sensors=tuple(str(s["id"]) for s in sensors if bool(s.get("fitted", True))),
             sensor_status_keys={str(s["id"]): str(s.get("status_key", s["id"])) for s in sensors},
-            current_sign_verified=bool(bms.get("current_sign", {}).get("verified", True)),
+            current_sign_verified=bool(sign.get("verified", True)),
+            current_sign_convention=_canonical_convention(sign.get("convention", CURRENT_SIGN_CONVENTION)),
+            device_current_contracts={
+                str(c["device_id"]): _known_convention(c["input_convention"], f"device contract {c['device_id']}")
+                for c in sign.get("device_contracts", [])
+            },
+            source_current_contracts={
+                str(k): _known_convention(v, f"source contract {k}") for k, v in (sign.get("source_contracts") or {}).items()
+            },
+            current_convention_version=int(sign.get("convention_version", 2)),
         )
 
 
@@ -340,7 +380,12 @@ class UsageTrackingConfig:
     manual_test_end_cell_v: float
 
     def dead_banded(self, current_a: Optional[float]) -> Optional[float]:
-        """The current with |I| below the dead-band counted as 0 (None stays None)."""
+        """
+        Strict dead-band filter: |I| < current_dead_band_a (0.3 A) counts as 0.0 A;
+        exact boundary +/-0.3 A (and |I| > 0.3 A) is retained as active, matching
+        ``alerts.small_current_band_a = [0.3, 0.5)``, ``alert_rules.pack_state_of``,
+        and ``src/ui/flow.ts``. ``None`` stays ``None``.
+        """
         if current_a is None:
             return None
         return 0.0 if abs(current_a) < self.current_dead_band_a else float(current_a)

@@ -46,7 +46,7 @@ class BmsBlockSchema(StrictModel):
     ntc: Optional[List[Optional[float]]] = None
     # Firmware 1.2 (all optional; scaling unverified, see firmware lib/bv_core/daly_protocol.cpp)
     pack_voltage: Optional[float] = Field(default=None, ge=0, le=100)
-    current: Optional[float] = None  # A, + = discharge
+    current: Optional[float] = None  # A, in the packet's convention (canonical after ingestion: + = charge)
     remaining_capacity_ah: Optional[float] = Field(default=None, ge=0)
     state: Optional[Literal["IDLE", "CHARGE", "DISCHARGE"]] = None
     balancing: Optional[List[Optional[bool]]] = None
@@ -71,7 +71,9 @@ class TelemetryPacketV1(StrictModel):
     (the hardware as built: firmware bv-can-imu-1.2 reads the DALY over CAN and has no INA226,
     ADS1115, ACS758 or DS18B20; TEMP-01..TEMP-04 are then the DALY NTC probes, group_voltages
     the DALY cell voltages, and vibration RMS / peak arrive in adc_channels as VIB_RMS_G /
-    VIB_PEAK_G). Positive current = discharge, negative = charge. Missing measurements MUST be
+    VIB_PEAK_G). Current direction: the packet's ``current_convention`` if given, else the
+    device / source contract in shared/hardware.json (see app/telemetry/polarity.py); after
+    ingestion every stored and broadcast value is canonical: + = charge, - = discharge. Missing measurements MUST be
     null - never 0.
     """
     schema_version: str = Field(default="1.0")
@@ -79,6 +81,9 @@ class TelemetryPacketV1(StrictModel):
     sequence: int = Field(..., ge=0, le=MAX_SEQUENCE)
     timestamp: Optional[str] = None
     source: DataSourceType
+    current_convention: Optional[
+        Literal["POSITIVE_DISCHARGE_NEGATIVE_CHARGE", "POSITIVE_CHARGE_NEGATIVE_DISCHARGE"]
+    ] = None
 
     pack_voltage: Optional[float] = None
     pack_current: Optional[float] = None

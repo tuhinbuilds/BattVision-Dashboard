@@ -36,8 +36,22 @@ class TelemetryRecordORM(Base):
 
     # Nullable measurements - NEVER coerce missing values to 0
     pack_voltage: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Canonical current (+ = charge, - = discharge; app/telemetry/polarity.py) and signed power
+    # (pack_voltage x pack_current: + = energy into the pack). Null when the input convention of
+    # the packet was not known (raw_pack_current keeps the reading).
     pack_current: Mapped[float | None] = mapped_column(Float, nullable=True)
     power: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Raw pre-normalization values and source convention provenance (schema v9).
+    raw_pack_current: Mapped[float | None] = mapped_column(Float, nullable=True)
+    raw_power: Mapped[float | None] = mapped_column(Float, nullable=True)
+    raw_bms_current: Mapped[float | None] = mapped_column(Float, nullable=True)
+    input_current_convention: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    current_sign_inverted: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Schema v10: the convention pack_current is stored in, how the input convention was decided,
+    # and whether the current contradicted the DALY's own state (a flag, never a flip).
+    stored_current_convention: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    polarity_basis: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    current_state_conflict: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     soc_estimate: Mapped[float | None] = mapped_column(Float, nullable=True)
     current_acs758: Mapped[float | None] = mapped_column(Float, nullable=True)
     load_on: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
@@ -93,9 +107,13 @@ class TelemetryMinuteORM(Base):
     sample_count: Mapped[int] = mapped_column(Integer, nullable=False)
     # Rows from the simulated sender (source SIMULATION): lets the dashboard label provenance
     sim_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    # Charge moved in this minute (from consecutive raw samples); positive = discharge
+    # Ah moved in this minute, both as positive magnitudes (discharge = canonical current < 0,
+    # charge = canonical current > 0), split at sign changes; gaps and reboots are skipped.
     ah_discharge: Mapped[float | None] = mapped_column(Float, nullable=True)
     ah_charge: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Energy in the same way (schema v10): Wh out of / into the pack, both positive magnitudes.
+    wh_discharge: Mapped[float | None] = mapped_column(Float, nullable=True)
+    wh_charge: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     v_min: Mapped[float | None] = mapped_column(Float, nullable=True)
     v_mean: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -371,3 +389,21 @@ class SystemEventORM(Base):
     severity: Mapped[str] = mapped_column(String(16), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     source: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class DataMigrationORM(Base):
+    """
+    One row per data conversion applied to this database (e.g. current convention 1 -> 2):
+    which tool, when, from / to which convention version, and its JSON report. The schema
+    version in schema_migrations says which columns exist; this table says what was done to
+    the data, so a conversion can never run twice.
+    """
+    __tablename__ = "data_migrations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    applied_at: Mapped[str] = mapped_column(String(64), nullable=False, default=utc_now_iso)
+    from_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    to_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tool: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    report_json: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -10,7 +10,15 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from app.config import settings
 from app.utils.logging_config import emit_log
 
-DB_SCHEMA_VERSION = 8
+DB_SCHEMA_VERSION = 10
+# Schema 10 = current convention version 2 (stored + = charge, - = discharge). Schemas <= 9 stored
+# + = discharge (v9) or the raw DALY value without provenance (v8 and older).
+CURRENT_CONVENTION_SCHEMA = 10
+
+
+class LegacyCurrentConventionError(RuntimeError):
+    """The database holds telemetry stored before current convention 2; it must be migrated
+    with tools/migrate_current_convention.py before this backend may use it."""
 
 
 class Base(DeclarativeBase):
@@ -160,11 +168,82 @@ def _migrate_to_v8(conn) -> None:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))
 
 
-def init_database(target_engine=None) -> None:
-    """Creates all SQLite tables, applies migrations and records the schema version idempotently."""
+_V9_TELEMETRY_COLUMNS = {
+    "raw_pack_current": "FLOAT",
+    "raw_power": "FLOAT",
+    "raw_bms_current": "FLOAT",
+    "input_current_convention": "VARCHAR(40)",
+    "current_sign_inverted": "BOOLEAN",
+}
+
+
+def _migrate_to_v9(conn) -> None:
+    """Raw current/power provenance and input sign convention on telemetry_records."""
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(telemetry_records)"))}
+    for name, sql_type in _V9_TELEMETRY_COLUMNS.items():
+        if columns and name not in columns:
+            conn.execute(text(f"ALTER TABLE telemetry_records ADD COLUMN {name} {sql_type}"))
+
+
+_V10_TELEMETRY_COLUMNS = {
+    # Convention of pack_current / power / bms_json.current in this row (canonical after v10).
+    "stored_current_convention": "VARCHAR(40)",
+    # How the input convention was decided (EXPLICIT_PACKET, DEVICE_CONTRACT, SOURCE_CONTRACT,
+    # NO_CONTRACT, or MIGRATED_<...> for rows converted by tools/migrate_current_convention.py).
+    "polarity_basis": "VARCHAR(48)",
+    # The canonical current contradicts the DALY's own state outside the dead band (flag only).
+    "current_state_conflict": "BOOLEAN",
+}
+
+
+def _migrate_to_v10(conn) -> None:
+    """Current convention provenance columns (structure only; data is converted by the tool)."""
+    columns = {row[1] for row in conn.execute(text("PRAGMA table_info(telemetry_records)"))}
+    for name, sql_type in _V10_TELEMETRY_COLUMNS.items():
+        if columns and name not in columns:
+            conn.execute(text(f"ALTER TABLE telemetry_records ADD COLUMN {name} {sql_type}"))
+    minute_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(telemetry_minute)"))}
+    for name in ("wh_discharge", "wh_charge"):
+        if minute_cols and name not in minute_cols:
+            conn.execute(text(f"ALTER TABLE telemetry_minute ADD COLUMN {name} FLOAT"))
+
+
+def recorded_schema_version(conn) -> int:
+    """Highest version in schema_migrations, 0 for a new database."""
+    exists = conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")).first()
+    if not exists:
+        return 0
+    return int(conn.execute(text("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")).scalar() or 0)
+
+
+def _has_legacy_current_data(conn) -> bool:
+    for table in ("telemetry_records", "telemetry_minute", "pack_usage"):
+        exists = conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name=:t"), {"t": table}).first()
+        if exists and conn.execute(text(f"SELECT 1 FROM {table} LIMIT 1")).first():
+            return True
+    return False
+
+
+def init_database(target_engine=None, *, allow_legacy_current_convention: bool = False) -> None:
+    """Creates all SQLite tables, applies migrations and records the schema version idempotently.
+
+    A database whose telemetry was stored before current convention 2 (schema 1-9 with data) is
+    never silently treated as converted: it raises LegacyCurrentConventionError unless the caller
+    is the migration tool (allow_legacy_current_convention=True), which then adds the columns but
+    leaves schema 10 unrecorded until it has converted the data itself.
+    """
     from app.database import models  # noqa: F401
 
     eng = target_engine or engine
+    with eng.begin() as conn:
+        prior = recorded_schema_version(conn)
+        legacy = 0 < prior < CURRENT_CONVENTION_SCHEMA and _has_legacy_current_data(conn)
+    if legacy and not allow_legacy_current_convention:
+        raise LegacyCurrentConventionError(
+            f"Database schema v{prior} holds telemetry stored before current convention 2 "
+            "(+ = charge, - = discharge). Run: python -m tools.migrate_current_convention --db <path> "
+            "--dry-run, then --apply on a backed-up copy."
+        )
     Base.metadata.create_all(bind=eng)
     with eng.begin() as conn:
         conn.execute(
@@ -184,7 +263,10 @@ def init_database(target_engine=None) -> None:
         _migrate_to_v6(conn)
         _migrate_to_v7(conn)
         _migrate_to_v8(conn)
-        for version in range(1, DB_SCHEMA_VERSION + 1):
+        _migrate_to_v9(conn)
+        _migrate_to_v10(conn)
+        stamp_to = CURRENT_CONVENTION_SCHEMA - 1 if legacy else DB_SCHEMA_VERSION
+        for version in range(1, stamp_to + 1):
             conn.execute(
                 text(
                     """
@@ -194,7 +276,7 @@ def init_database(target_engine=None) -> None:
                 ),
                 {"ver": version},
             )
-    emit_log("DATABASE", f"SQLite initialized (schema v{DB_SCHEMA_VERSION})")
+    emit_log("DATABASE", f"SQLite initialized (schema v{stamp_to}{', legacy current convention: migration pending' if legacy else ''})")
 
 
 def check_database(session_factory) -> bool:
