@@ -32,12 +32,13 @@ import json
 import threading
 import uuid
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.telemetry.polarity import split_trapezoid
 from app.database.models import CapacityTestRunORM
 from app.diagnostics.alert_rules import BMS_SOC, CELL_UNDER_VOLTAGE, PACK_UNDER_VOLTAGE
 from app.utils.clock import BackendClock, iso_from_ms
@@ -66,10 +67,18 @@ class CapacityTestError(RuntimeError):
 
 
 # Start is refused with this reason when shared/hardware.json has load_bank.fitted = false.
+# Ah of charge tolerated during a discharge capacity test (current noise) before it is invalid.
+CHARGE_DURING_TEST_LIMIT_AH = 0.01
 LOAD_BANK_NOT_FITTED = "Load bank not fitted in this build - capacity tests need a controlled discharge"
 
 # Firmware failsafes that mark the normal end of a discharge (firmware/esp32 lib/bv_core/load_safety).
 FIRMWARE_CUTOFF_REASONS = frozenset({"GROUP_CUTOFF", "PACK_CUTOFF"})
+UNDER_VOLTAGE_BMS_FLAGS = frozenset({"CELL_UV_L1", "CELL_UV_L2", "PACK_UV_L1", "PACK_UV_L2"})
+
+
+def _is_under_voltage_bms_flag(flag: str) -> bool:
+    up = flag.upper()
+    return up in UNDER_VOLTAGE_BMS_FLAGS or "_UV_" in up or "UNDER_V" in up
 
 # A test measures the full capacity only if it starts full; otherwise no SoH is taken. Same
 # value as FULL_SOC_PCT in src/services/capacityTest.ts (the DEMO runner and the test bay).
@@ -81,10 +90,11 @@ KIND_MANUAL = "MANUAL"
 
 
 def measured_capacity(kind: str, status: str, ah: Optional[float], start_soc_pct: Optional[float],
-                      ah_before_start: Optional[float]) -> Optional[float]:
+                      ah_before_start: Optional[float], telemetry_valid: bool = True) -> Optional[float]:
     """Capacity from full, or None. LOAD_BANK: a completed test that started full (or whose start
-    SoC is unknown). MANUAL: a completed test after a detected full charge."""
-    if status != STATUS_COMPLETED or ah is None:
+    SoC is unknown). MANUAL: a completed test after a detected full charge. Always None when
+    unmonitored gaps or missing-current intervals invalidated the integration."""
+    if status != STATUS_COMPLETED or ah is None or not telemetry_valid:
         return None
     if kind == KIND_MANUAL:
         return None if ah_before_start is None else round(ah_before_start + ah, 4)
@@ -94,9 +104,10 @@ def measured_capacity(kind: str, status: str, ah: Optional[float], start_soc_pct
 
 
 def soh_of(status: str, ah: Optional[float], reference_ah: Optional[float], start_soc_pct: Optional[float],
-           kind: str = KIND_LOAD_BANK, ah_before_start: Optional[float] = None) -> Optional[float]:
+           kind: str = KIND_LOAD_BANK, ah_before_start: Optional[float] = None,
+           telemetry_valid: bool = True) -> Optional[float]:
     """SoH = measured capacity / reference, only when the capacity is measured from full."""
-    capacity = measured_capacity(kind, status, ah, start_soc_pct, ah_before_start)
+    capacity = measured_capacity(kind, status, ah, start_soc_pct, ah_before_start, telemetry_valid=telemetry_valid)
     if capacity is None or not reference_ah:
         return None
     return round(capacity / reference_ah * 100.0, 2)
@@ -113,8 +124,10 @@ class _Run:
     start_voltage: Optional[float] = None
     end_voltage: Optional[float] = None
     min_cell_voltage: Optional[float] = None
-    ah: float = 0.0
-    wh: float = 0.0
+    ah: float = 0.0  # discharged Ah (positive magnitude)
+    wh: float = 0.0  # discharged Wh (positive magnitude)
+    last_gap_uptime_s: Optional[float] = None
+    charge_ah: float = 0.0  # Ah charged during the test (invalidates it above CHARGE_DURING_TEST_LIMIT_AH)
     last_ts_ms: Optional[int] = None
     last_current: Optional[float] = None
     last_voltage: Optional[float] = None
@@ -129,6 +142,12 @@ class _Run:
     kind: str = KIND_LOAD_BANK
     ah_before_start: Optional[float] = None
     last_lowest: Optional[float] = None
+    last_device_id: Optional[str] = None
+    last_sequence: Optional[int] = None
+    last_uptime_ms: Optional[int] = None
+    integrated_duration_s: float = 0.0
+    unintegrated_s: float = 0.0
+    telemetry_gap_invalid: bool = False
 
 
 def downsample_curve(curve: List[Dict[str, float]], limit: int = STORED_CURVE_POINTS) -> List[List[float]]:
@@ -159,6 +178,11 @@ class Sample:
     source: str
     # DALY discharge MOSFET (False = the BMS has switched discharge off); None when not reported.
     dsg_mos: Optional[bool] = None
+    device_id: Optional[str] = None
+    sequence: Optional[int] = None
+    uptime_ms: Optional[int] = None
+    bms_protection_flags: Tuple[str, ...] = ()
+    bms_fault_code: Optional[int] = None
 
 
 class CapacityTestService:
@@ -195,8 +219,13 @@ class CapacityTestService:
                 pass
 
     def _summary(self, run: _Run, status: str, ended_ms: Optional[int], reason: Optional[str]) -> Dict[str, object]:
-        duration_s = ((run.last_ts_ms or run.started_ms) - run.started_ms) / 1000.0
-        soh = soh_of(status, run.ah, run.reference_capacity_ah, run.start_soc_pct, run.kind, run.ah_before_start)
+        wall_duration_s = ((run.last_ts_ms or run.started_ms) - run.started_ms) / 1000.0
+        duration_s = max(wall_duration_s, run.integrated_duration_s) if run.integrated_duration_s > 0 else max(0.0, wall_duration_s)
+        telemetry_valid = not run.telemetry_gap_invalid
+        soh = soh_of(
+            status, run.ah, run.reference_capacity_ah, run.start_soc_pct,
+            run.kind, run.ah_before_start, telemetry_valid=telemetry_valid,
+        )
         return {
             "test_id": run.test_id,
             "pack_id": settings.battery.pack_id,
@@ -222,7 +251,9 @@ class CapacityTestService:
             "bms_cycles_at_start": run.bms_cycles_at_start,
             "kind": run.kind,
             "ah_before_start": None if run.ah_before_start is None else round(run.ah_before_start, 4),
-            "measured_capacity_ah": measured_capacity(run.kind, status, run.ah, run.start_soc_pct, run.ah_before_start),
+            "measured_capacity_ah": measured_capacity(
+                run.kind, status, run.ah, run.start_soc_pct, run.ah_before_start, telemetry_valid=telemetry_valid
+            ),
         }
 
     def _write(self, summary: Dict[str, object], create: bool = False, curve: Optional[List[Dict[str, float]]] = None,
@@ -246,6 +277,10 @@ class CapacityTestService:
             if label is not None and summary["measured_capacity_ah"] is not None:
                 from app.services import pack_usage
 
+                # Flush updated test bounds (started_at / ended_at / status) so pack_usage._capacity_test_at
+                # sees this test even with autoflush=False, then close any crossed EFC window first.
+                db.flush()
+                pack_usage.update(db)
                 pack_usage.add_label(
                     db, pack_usage.LABEL_MANUAL if summary["kind"] == KIND_MANUAL else pack_usage.LABEL_LOAD_BANK,
                     label["at_ms"], float(summary["measured_capacity_ah"]), end_min_cell_v=summary["min_cell_voltage"],
@@ -328,7 +363,17 @@ class CapacityTestService:
                 return None
             self._run = None
             ended_ms = run.last_ts_ms or self._clock.now_ms()
-            if status == STATUS_COMPLETED and run.kind == KIND_MANUAL and run.ah_before_start is None:
+            if status == STATUS_COMPLETED and run.charge_ah > CHARGE_DURING_TEST_LIMIT_AH:
+                reason = (
+                    f"{reason} · {run.charge_ah:.3f} Ah was charged during the test, "
+                    "so no capacity or SoH is taken"
+                )
+            elif status == STATUS_COMPLETED and run.telemetry_gap_invalid:
+                reason = (
+                    f"{reason} · incomplete telemetry ({run.unintegrated_s:.0f} s gap/missing current during test), "
+                    "so no capacity or SoH is taken"
+                )
+            elif status == STATUS_COMPLETED and run.kind == KIND_MANUAL and run.ah_before_start is None:
                 reason = f"{reason} · no full charge was detected before the test, so no capacity or SoH is taken"
             elif (status == STATUS_COMPLETED and run.kind != KIND_MANUAL and run.start_soc_pct is not None
                   and run.start_soc_pct < FULL_START_SOC_PCT):
@@ -367,15 +412,79 @@ class CapacityTestService:
             if run is None:
                 return None
             v, i = sample.pack_voltage, settings.usage.dead_banded(sample.pack_current)
-            if run.last_ts_ms is not None and i is not None and run.last_current is not None:
-                dt_s = (sample.ts_ms - run.last_ts_ms) / 1000.0
-                if 0 < dt_s <= MAX_INTEGRATION_GAP_S:
-                    mean_i = (i + run.last_current) / 2.0
-                    run.ah += mean_i * dt_s / 3600.0
-                    if v is not None and run.last_voltage is not None:
-                        run.wh += ((v * i + run.last_voltage * run.last_current) / 2.0) * dt_s / 3600.0
-            if sample.ts_ms >= (run.last_ts_ms or 0):
+            prev_meta = (run.last_device_id, run.last_sequence, run.last_uptime_ms) if run.last_ts_ms is not None else None
+            cur_meta = (sample.device_id, sample.sequence, sample.uptime_ms)
+            dt_s: Optional[float] = None
+            is_reboot = False
+            if run.last_ts_ms is not None:
+                raw_dt_s = (sample.ts_ms - run.last_ts_ms) / 1000.0
+                du_ms: Optional[int] = None
+                is_seq_step = False
+                if prev_meta is not None and prev_meta[0] is not None and prev_meta[0] == cur_meta[0]:
+                    if prev_meta[2] is not None and cur_meta[2] is not None:
+                        du_ms = int(cur_meta[2]) - int(prev_meta[2])
+                        if du_ms < 0:
+                            is_reboot = True
+                    if prev_meta[1] is not None and cur_meta[1] is not None:
+                        if int(cur_meta[1]) <= int(prev_meta[1]):
+                            is_reboot = True
+                        elif int(cur_meta[1]) == int(prev_meta[1]) + 1:
+                            is_seq_step = True
+                if (
+                    not is_reboot
+                    and is_seq_step
+                    and du_ms is not None
+                    and 0 < du_ms <= MAX_INTEGRATION_GAP_S * 1000
+                    and (raw_dt_s <= 0 or raw_dt_s > MAX_INTEGRATION_GAP_S)
+                ):
+                    dt_s = du_ms / 1000.0
+                elif (not is_reboot and 0 < raw_dt_s <= MAX_INTEGRATION_GAP_S
+                      and not (du_ms is not None and du_ms > MAX_INTEGRATION_GAP_S * 1000)):
+                    # (an uptime gap over the limit is a gap even when the wall clock says otherwise)
+                    dt_s = raw_dt_s
+                run.last_gap_uptime_s = du_ms / 1000.0 if du_ms is not None and du_ms > 0 else None
+
+            if dt_s is not None and 0 < dt_s <= MAX_INTEGRATION_GAP_S and i is not None and run.last_current is not None:
+                # Canonical current (+ = charge): only the discharge part counts, as a positive
+                # magnitude. Charge during a test breaks "discharged capacity" and invalidates it.
+                chg_ah, dsg_ah = split_trapezoid(run.last_current, i, dt_s)
+                run.ah += dsg_ah
+                run.charge_ah += chg_ah
+                if run.charge_ah > CHARGE_DURING_TEST_LIMIT_AH:
+                    run.telemetry_gap_invalid = True
+                run.integrated_duration_s += dt_s
+                if v is not None and run.last_voltage is not None:
+                    _, dsg_wh = split_trapezoid(run.last_voltage * run.last_current, v * i, dt_s)
+                    run.wh += dsg_wh
+            else:
+                if dt_s is not None and 0 < dt_s <= MAX_INTEGRATION_GAP_S:
+                    run.integrated_duration_s += dt_s
+                if run.last_ts_ms is not None and run.samples >= 1:
+                    if is_reboot:
+                        run.telemetry_gap_invalid = True
+                        run.unintegrated_s += MAX_INTEGRATION_GAP_S
+                    elif dt_s is None:
+                        gap_s = max(0.0, (sample.ts_ms - run.last_ts_ms) / 1000.0, run.last_gap_uptime_s or 0.0)
+                        run.unintegrated_s += gap_s if gap_s > 0 else MAX_INTEGRATION_GAP_S
+                        if run.unintegrated_s > MAX_INTEGRATION_GAP_S:
+                            run.telemetry_gap_invalid = True
+                    elif i is None or run.last_current is None:
+                        run.unintegrated_s += dt_s
+                        if run.unintegrated_s > MAX_INTEGRATION_GAP_S:
+                            run.telemetry_gap_invalid = True
+
+            if run.samples == 0 and sample.ts_ms < run.started_ms:
+                run.started_ms = sample.ts_ms
+            if (
+                run.last_ts_ms is None
+                or sample.ts_ms >= run.last_ts_ms
+                or (dt_s is not None)
+                or is_reboot
+            ):
                 run.last_ts_ms = sample.ts_ms
+            run.last_device_id = sample.device_id
+            run.last_sequence = sample.sequence
+            run.last_uptime_ms = sample.uptime_ms
             if i is not None:
                 run.last_current = i
             if v is not None:
@@ -395,6 +504,11 @@ class CapacityTestService:
                 run.curve.append({"ah": round(run.ah, 4), "v": v})
 
             critical = [r for r in sample.critical_rule_ids if r not in NON_ABORTING_CRITICAL_RULES]
+            abnormal_flags = [f for f in sample.bms_protection_flags if f and not _is_under_voltage_bms_flag(f)]
+            overtemp = (
+                bool(sample.cell_temps)
+                and max(sample.cell_temps) >= settings.thresholds.cell_over_temperature_c.critical
+            )
             pack_cut = settings.battery.pack_cutoff_voltage_v
             cell_cut = settings.battery.cell_cutoff_voltage_v
             if run.kind == KIND_MANUAL:
@@ -402,13 +516,25 @@ class CapacityTestService:
             reached_pack = v is not None and v <= pack_cut
             reached_cell = lowest is not None and lowest <= cell_cut
             bms_cut = run.kind == KIND_MANUAL and sample.dsg_mos is False
+            bms_abnormal_cut = bms_cut and (bool(abnormal_flags) or bool(sample.bms_fault_code))
             checkpoint = sample.ts_ms - run.last_checkpoint_ms >= CHECKPOINT_EVERY_S * 1000
             if checkpoint:
                 run.last_checkpoint_ms = sample.ts_ms
-            progress = None if (critical or reached_pack or reached_cell or bms_cut) else self._summary(run, STATUS_RUNNING, None, None)
+            progress = None if (critical or bms_abnormal_cut or reached_pack or reached_cell or bms_cut) else self._summary(run, STATUS_RUNNING, None, None)
 
         if critical:
             return self._finish(STATUS_ABORTED, f"Critical alert: {', '.join(sorted(set(critical)))}")
+        if bms_abnormal_cut:
+            detail = ", ".join(abnormal_flags) if abnormal_flags else f"fault code {sample.bms_fault_code}"
+            return self._finish(
+                STATUS_ABORTED,
+                f"Abnormal BMS protection shutdown ({detail}): test invalidated",
+            )
+        if overtemp and (reached_pack or reached_cell or bms_cut):
+            return self._finish(
+                STATUS_ABORTED,
+                f"Overtemperature protection threshold reached ({max(sample.cell_temps):.1f} °C)",
+            )
         if bms_cut and not (reached_pack or reached_cell):
             return self._finish(STATUS_COMPLETED, "Cut-off reached (the BMS switched discharge off)")
         if reached_pack or reached_cell:
@@ -476,7 +602,18 @@ class CapacityTestService:
     @staticmethod
     def _row_summary(r: CapacityTestRunORM) -> Dict[str, object]:
         kind = r.kind or KIND_LOAD_BANK
-        soh = soh_of(r.status, r.ah_integrated, r.reference_capacity_ah, r.start_soc_pct, kind, r.ah_before_start)
+        telemetry_valid = (
+            "incomplete telemetry" not in (r.stop_reason or "")
+            if r.status != STATUS_COMPLETED
+            else (r.measured_capacity_ah is not None or (
+                (kind == KIND_MANUAL and r.ah_before_start is None)
+                or (kind != KIND_MANUAL and r.start_soc_pct is not None and r.start_soc_pct < FULL_START_SOC_PCT)
+            ))
+        )
+        soh = soh_of(
+            r.status, r.ah_integrated, r.reference_capacity_ah, r.start_soc_pct, kind, r.ah_before_start,
+            telemetry_valid=telemetry_valid,
+        )
         return {
             "test_id": r.test_id,
             "pack_id": r.pack_id,
@@ -502,7 +639,9 @@ class CapacityTestService:
             "start_soc_pct": r.start_soc_pct,
             "kind": kind,
             "ah_before_start": r.ah_before_start,
-            "measured_capacity_ah": measured_capacity(kind, r.status, r.ah_integrated, r.start_soc_pct, r.ah_before_start),
+            "measured_capacity_ah": measured_capacity(
+                kind, r.status, r.ah_integrated, r.start_soc_pct, r.ah_before_start, telemetry_valid=telemetry_valid
+            ),
         }
 
     def list_runs(self, db: Session, limit: int = 100) -> List[Dict[str, object]]:

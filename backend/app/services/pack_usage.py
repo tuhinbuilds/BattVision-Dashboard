@@ -6,12 +6,15 @@ The pack is shared and mostly used in partial cycles (e.g. 100 -> 15 %, charge t
 60 -> 20 %), so cycles are counted by throughput, not by full charge / discharge pairs:
 
   EFC  = discharge Ah / pack nominal capacity (shared/hardware.json, 18 Ah). Charging never
-         adds. |I| below usage_tracking.current_dead_band_a counts as 0 A.
+         adds. Canonical current (+ = charge, - = discharge): charge Ah += max(I, 0) dt,
+         discharge Ah += max(-I, 0) dt (trapezoid, split at a sign change). |I| below
+         usage_tracking.current_dead_band_a counts as 0 A (exactly 0.3 A integrates).
   cycle number = max(EFC, DALY cycle counter). A counter above our EFC means the pack was
          used while the Pi was not recording ("cycles while unmonitored").
 
 Each time the EFC passes the next whole number the open window closes into one observation:
-  ir    median of the load-step resistances in the window, R = -dV/dI with V = the sum of the
+  ir    median of the load-step resistances in the window, R = dV/dI (canonical current, so a
+        discharge step makes dI < 0 and the voltage sag dV < 0: R > 0) with V = the sum of the
         4 group voltages (mV resolution) and |dI| >= observation_min_load_step_a; null when
         the window had no valid step (the row is stored, but the model skips it);
   tavg / tmax  mean and max of the BMS probes over samples where current flows;
@@ -40,9 +43,11 @@ from sqlalchemy import desc, func, or_, text
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.telemetry.full_charge import full_charge_reached
 from app.database.models import (CapacityLabelORM, CapacityTestRunORM, PackCycleObservationORM, PackUsageORM,
                                  utc_now_iso)
 from app.schemas.telemetry import DataSourceType
+from app.telemetry.polarity import split_trapezoid
 from app.services.history import LOAD_STEP_MAX_GAP_S, LOAD_STEP_R_RANGE_OHM, MAX_SAMPLE_GAP_S, _probe_columns
 from app.utils.clock import iso_from_ms
 
@@ -85,6 +90,31 @@ def _bms_cycles(raw: Optional[str]) -> Optional[int]:
     except (ValueError, AttributeError):
         return None
     return int(cycles) if isinstance(cycles, int) and not isinstance(cycles, bool) and cycles >= 0 else None
+
+
+def _is_abnormal_protection_or_overtemp(bms_json: Optional[str], temps: Sequence[float]) -> bool:
+    """True when abnormal (non-under-voltage) BMS protection or critical overtemperature is present."""
+    if temps and max(temps) >= settings.thresholds.cell_over_temperature_c.critical:
+        return True
+    if not bms_json:
+        return False
+    try:
+        bms = json.loads(bms_json)
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(bms, dict):
+        return False
+    flags = [str(f) for f in (bms.get("protection_flags") or []) if f]
+    abnormal = [
+        f for f in flags
+        if "_UV_" not in f.upper() and "UNDER_V" not in f.upper()
+        and f.upper() not in ("CELL_UV_L1", "CELL_UV_L2", "PACK_UV_L1", "PACK_UV_L2")
+    ]
+    if abnormal:
+        return True
+    if bms.get("dsg_mos") is False and bool(bms.get("fault_code")):
+        return True
+    return False
 
 
 def _state(db: Session) -> PackUsageORM:
@@ -154,6 +184,10 @@ def add_label(db: Session, kind: str, at_ms: int, capacity_ah: float, *, full_at
         end_min_cell_v=end_min_cell_v, end_current_a=end_current_a, test_id=test_id, note=note,
     )
     db.add(label)
+    if kind in (LABEL_MANUAL, LABEL_LOAD_BANK):
+        # Consume the full-charge marker so subsequent pack_usage updates never emit a duplicate AUTO label.
+        st.full_at_ms = None
+        st.ah_since_full = None
     return label
 
 
@@ -169,16 +203,85 @@ def _capacity_test_at(db: Session, ts_ms: int) -> bool:
     return run is not None
 
 
-def _process(db: Session, st: PackUsageORM, rows: Sequence[Any], cell_cols: List[str]) -> Dict[str, int]:
+def _sample_dt_seconds(
+    ts: int,
+    last_ts: Optional[int],
+    prev_meta: Optional[Tuple[Optional[str], Optional[int], Optional[int]]],
+    cur_meta: Tuple[Optional[str], Optional[int], Optional[int]],
+) -> Tuple[Optional[float], bool, int]:
+    """
+    Returns ``(effective_dt_s, is_reboot, next_last_ts_ms)``.
+
+    Normally ``effective_dt_s`` is ``(ts - last_ts) / 1000.0``. When a headless SBC lacks an RTC
+    and NTP steps the wall clock (backward or forward) between two consecutive ESP32 frames on
+    the same boot (``seq == prev_seq + 1`` and ``0 < delta_uptime_ms <= MAX_SAMPLE_GAP_S * 1000``),
+    the hardware ``uptime_ms`` delta gives the true ~1 s sample interval and ``next_last_ts_ms``
+    resets to the newly synchronized ``ts`` so subsequent rows are never starved by ``max(last_ts, ts)``.
+    Genuine reboots (``uptime_ms`` decreases or ``sequence`` resets) and uptime gaps over
+    MAX_SAMPLE_GAP_S never integrate (whatever the wall clock says); a reboot resets
+    ``next_last_ts_ms`` when the wall clock stepped backward across the restart.
+    """
+    if last_ts is None:
+        return None, False, ts
+
+    raw_dt_s = (ts - last_ts) / 1000.0
+    is_seq_step = False
+    is_reboot = False
+    du_ms: Optional[int] = None
+    if prev_meta is not None:
+        p_dev, p_seq, p_up = prev_meta
+        c_dev, c_seq, c_up = cur_meta
+        if p_dev is not None and p_dev == c_dev:
+            if p_up is not None and c_up is not None:
+                du_ms = int(c_up) - int(p_up)
+                if du_ms < 0:
+                    is_reboot = True
+            if p_seq is not None and c_seq is not None:
+                if int(c_seq) <= int(p_seq):
+                    is_reboot = True
+                elif int(c_seq) == int(p_seq) + 1:
+                    is_seq_step = True
+
+    # Mid-stream NTP wall-clock jump while the ESP32 kept running monotonically.
+    if (
+        not is_reboot
+        and is_seq_step
+        and du_ms is not None
+        and 0 < du_ms <= MAX_SAMPLE_GAP_S * 1000
+        and (raw_dt_s <= 0 or raw_dt_s > MAX_SAMPLE_GAP_S)
+    ):
+        return du_ms / 1000.0, False, ts
+
+    # Genuine device reboot with unsynced backward wall clock: skip integration across the
+    # reboot, and accept the new wall-clock anchor so subsequent frames still integrate.
+    if is_reboot and raw_dt_s <= 0:
+        return None, True, ts
+
+    next_ts = max(last_ts, ts)
+    # Never across a reboot, and never across an uptime gap the wall clock hides (the ESP32's
+    # uptime is the reference: > MAX_SAMPLE_GAP_S of uptime is a gap whatever the wall clock says).
+    if is_reboot or (du_ms is not None and du_ms > MAX_SAMPLE_GAP_S * 1000):
+        return None, is_reboot, next_ts
+    if 0 < raw_dt_s <= MAX_SAMPLE_GAP_S:
+        return raw_dt_s, is_reboot, next_ts
+    return None, is_reboot, next_ts
+
+
+def _process(
+    db: Session,
+    st: PackUsageORM,
+    rows: Sequence[Any],
+    cell_cols: List[str],
+    prev_meta: Optional[Tuple[Optional[str], Optional[int], Optional[int]]] = None,
+) -> Tuple[Dict[str, int], Optional[Tuple[Optional[str], Optional[int], Optional[int]]]]:
     usage = settings.usage
     nominal = settings.battery.pack_nominal_capacity_ah
-    taper = settings.charger.taper_stop_current_a
     rest_a = settings.thresholds.alerts.rest_current_a
     ir_list: List[float] = json.loads(st.window_ir_json or "[]")
     closed = labels = 0
     for row in rows:
-        rid, ts, v, i_raw, groups_json, bms_json = row[:6]
-        temps = [t for t in row[6:6 + len(cell_cols)] if t is not None]
+        rid, ts, dev_id, seq, up_ms, v, i_raw, groups_json, bms_json = row[:9]
+        temps = [t for t in row[9:9 + len(cell_cols)] if t is not None]
         ts = int(ts)
         st.last_record_id = int(rid)
         if st.first_ts_ms is None:
@@ -195,17 +298,26 @@ def _process(db: Session, st: PackUsageORM, rows: Sequence[Any], cell_cols: List
             if st.bms_cycles_first is None:
                 st.bms_cycles_first = cycles
 
-        dt_s = (ts - st.last_ts_ms) / 1000.0 if st.last_ts_ms is not None else None
-        # Charge moved since the previous sample (trapezoid; gaps and reordering skipped).
+        cur_meta = (dev_id, seq, up_ms)
+        dt_s, is_reboot, next_last_ts = _sample_dt_seconds(ts, st.last_ts_ms, prev_meta, cur_meta)
+        # Invalidate any armed full-charge reference across genuine gaps (> 10 s), reboots, or missing current
+        # once discharge has started so missing telemetry can never produce an underestimated label.
+        if st.full_at_ms is not None and (
+            is_reboot
+            or (st.last_ts_ms is not None and dt_s is None)
+            or (st.ah_since_full and (i is None or st.last_current_a is None))
+        ):
+            st.full_at_ms, st.ah_since_full = None, None
+        # Charge moved since the previous sample (trapezoid; gaps and reboots skipped).
         if dt_s is not None and 0 < dt_s <= MAX_SAMPLE_GAP_S and i is not None and st.last_current_a is not None:
-            ah = (i + st.last_current_a) / 2.0 * dt_s / 3600.0
-            if ah > 0:
-                st.discharge_ah += ah
-                st.excursion_ah += ah
+            chg_ah, dsg_ah = split_trapezoid(st.last_current_a, i, dt_s)
+            if dsg_ah > 0:
+                st.discharge_ah += dsg_ah
+                st.excursion_ah += dsg_ah
                 if st.ah_since_full is not None:
-                    st.ah_since_full += ah
-            elif ah < 0:
-                st.charge_ah += -ah
+                    st.ah_since_full += dsg_ah
+            if chg_ah > 0:
+                st.charge_ah += chg_ah
                 if st.excursion_ah > 0:  # a charge ends the discharge excursion
                     st.window_dod_sum += st.excursion_ah / nominal * 100.0
                     st.window_dod_n += 1
@@ -214,11 +326,11 @@ def _process(db: Session, st: PackUsageORM, rows: Sequence[Any], cell_cols: List
                     st.full_at_ms, st.ah_since_full = None, None
 
         # Load step for the internal resistance (raw current: the step itself is the signal).
-        if (dt_s is not None and 0 < dt_s <= LOAD_STEP_MAX_GAP_S and group_sum is not None
+        if (not is_reboot and dt_s is not None and 0 < dt_s <= LOAD_STEP_MAX_GAP_S and group_sum is not None
                 and st.last_group_sum_v is not None and i_raw is not None and st.last_raw_current_a is not None):
             d_i = i_raw - st.last_raw_current_a
             if abs(d_i) >= usage.observation_min_load_step_a:
-                r = -(group_sum - st.last_group_sum_v) / d_i
+                r = (group_sum - st.last_group_sum_v) / d_i  # V = OCV + I*R with + = charge
                 if LOAD_STEP_R_RANGE_OHM[0] <= r <= LOAD_STEP_R_RANGE_OHM[1]:
                     ir_list.append(round(r, 6))
 
@@ -236,51 +348,65 @@ def _process(db: Session, st: PackUsageORM, rows: Sequence[Any], cell_cols: List
 
         # Full charge: pack at the label voltage with the charger's current tapered off.
         pack_v = v if v is not None else group_sum
-        if pack_v is not None and i_raw is not None and pack_v >= usage.label_full_pack_v and abs(i_raw) < taper:
+        if full_charge_reached(pack_v, i_raw):
             st.full_at_ms, st.ah_since_full = ts, 0.0
         # Automatic label: from full to the end voltage under load, with no charge in between.
+        # Abnormal BMS protection shutdowns or critical overtemperature invalidate the label.
         # A capacity test running at that moment makes its own label for this discharge.
-        if (st.full_at_ms is not None and st.ah_since_full and i is not None and i > 0
+        if (st.full_at_ms is not None and st.ah_since_full and i is not None and i < 0
                 and lowest is not None and lowest <= usage.label_end_cell_v):
-            if not _capacity_test_at(db, ts):
-                add_label(db, LABEL_AUTO, ts, st.ah_since_full, full_at_ms=st.full_at_ms, end_min_cell_v=lowest,
-                          end_current_a=i_raw,
-                          note=f"Full charge at {iso_from_ms(st.full_at_ms)}, then discharged to the lowest group "
-                               f"{lowest:.3f} V <= {usage.label_end_cell_v:g} V at {i_raw:.1f} A.")
-                labels += 1
-            st.full_at_ms, st.ah_since_full = None, None
+            if _is_abnormal_protection_or_overtemp(bms_json, temps):
+                st.full_at_ms, st.ah_since_full = None, None
+            else:
+                if not _capacity_test_at(db, ts):
+                    add_label(db, LABEL_AUTO, ts, st.ah_since_full, full_at_ms=st.full_at_ms, end_min_cell_v=lowest,
+                              end_current_a=i_raw,
+                              note=f"Full charge at {iso_from_ms(st.full_at_ms)}, then discharged to the lowest group "
+                                   f"{lowest:.3f} V <= {usage.label_end_cell_v:g} V at {i_raw:.1f} A.")
+                    labels += 1
+                st.full_at_ms, st.ah_since_full = None, None
 
-        st.last_ts_ms = ts if st.last_ts_ms is None else max(st.last_ts_ms, ts)
+        st.last_ts_ms = next_last_ts
         st.last_current_a = i
         st.last_raw_current_a = i_raw
         st.last_group_sum_v = group_sum
+        prev_meta = cur_meta
 
         while efc_of(st) >= st.windows_closed + 1:
             _close_window(db, st, ts, ir_list)
             ir_list = []
             closed += 1
     st.window_ir_json = json.dumps(ir_list)
-    return {"observations": closed, "labels": labels}
+    return {"observations": closed, "labels": labels}, prev_meta
 
 
 def update(db: Session, max_rows: Optional[int] = None) -> Dict[str, int]:
     """Processes stored hardware rows not seen yet. Safe to call from any thread."""
     cell_cols, _ = _probe_columns()
-    cols = ["id", "ts_ms", "pack_voltage", "pack_current", "cell_voltages_json", "bms_json", *cell_cols]
+    cols = ["id", "ts_ms", "device_id", "sequence", "uptime_ms", "pack_voltage", "pack_current", "cell_voltages_json", "bms_json", *cell_cols]
     placeholders = ", ".join(f":s{k}" for k in range(len(HARDWARE_SOURCES)))
     sql = text(
         f"SELECT {', '.join(cols)} FROM telemetry_records WHERE id > :after AND ts_ms IS NOT NULL "
         f"AND source IN ({placeholders}) ORDER BY id LIMIT :n"
     )
+    prev_sql = text(
+        f"SELECT device_id, sequence, uptime_ms FROM telemetry_records WHERE id = :rid AND source IN ({placeholders})"
+    )
     params = {f"s{k}": s for k, s in enumerate(HARDWARE_SOURCES)}
     totals = {"rows": 0, "observations": 0, "labels": 0}
     with _lock:
+        st = _state(db)
+        prev_meta: Optional[Tuple[Optional[str], Optional[int], Optional[int]]] = None
+        if st.last_record_id:
+            prow = db.execute(prev_sql, {**params, "rid": st.last_record_id}).first()
+            if prow is not None:
+                prev_meta = (prow[0], prow[1], prow[2])
         while True:
             st = _state(db)
             rows = db.execute(sql, {**params, "after": st.last_record_id, "n": BATCH_ROWS}).all()
             if not rows:
                 break
-            done = _process(db, st, rows, cell_cols)
+            done, prev_meta = _process(db, st, rows, cell_cols, prev_meta=prev_meta)
             st.updated_at = utc_now_iso()
             db.commit()
             totals["rows"] += len(rows)

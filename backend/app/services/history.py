@@ -15,8 +15,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.config import CURRENT_SIGN_CONVENTION, settings
 from app.database.models import AGGREGATED_CHANNELS, TelemetryMinuteORM, TelemetryRecordORM
+from app.telemetry.polarity import split_trapezoid
 from app.utils.clock import iso_from_ms
 
 MINUTE_MS = 60_000
@@ -49,26 +50,59 @@ def _aggregated_until(db: Session) -> Optional[int]:
     return None if last is None else int(last) + MINUTE_MS
 
 
-def _charge_per_minute(rows: Iterable[Tuple[int, Optional[float]]]) -> Dict[int, Tuple[float, float]]:
-    """Ah discharged / charged per minute from consecutive samples (trapezoid, gaps skipped)."""
+def same_boot_step(prev_dev: Any, prev_up: Any, dev: Any, up: Any, max_gap_s: float) -> bool:
+    """True when two wall-ordered samples are consecutive samples of ONE boot of one device.
+
+    The Pi wall clock steps back and forth, so rows of different boots can interleave in wall
+    order; their uptimes then jump arbitrarily. With both uptimes known, the uptime must advance
+    by more than 0 and at most max_gap_s. Without uptime (HTTP / simulation) only the device is
+    compared.
+    """
+    if dev != prev_dev:
+        return False
+    if up is None or prev_up is None:
+        return True
+    du = int(up) - int(prev_up)
+    return 0 < du <= max_gap_s * 1000
+
+
+def _throughput_per_minute(rows: Iterable[Tuple[Any, ...]]) -> Dict[int, List[float]]:
+    """[Ah discharged, Ah charged, Wh discharged, Wh charged] per minute from consecutive
+    canonical samples (+ = charge), all positive magnitudes.
+
+    Trapezoid between samples, split at a sign change; gaps over MAX_SAMPLE_GAP_S, clock steps
+    backwards, ESP32 reboots (uptime going back) and device changes are never integrated across.
+    Rows are (ts_ms, current[, device_id, uptime_ms[, pack_voltage]]).
+    """
     out: Dict[int, List[float]] = {}
-    prev: Optional[Tuple[int, float]] = None
-    for ts_ms, current in rows:
+    prev: Optional[Tuple[int, float, Any, Any, Optional[float]]] = None
+    for row in rows:
+        ts_ms, current = row[0], row[1]
+        dev, up = (row[2], row[3]) if len(row) >= 4 else (None, None)
+        volt = row[4] if len(row) >= 5 else None
         if current is None:
             prev = None
             continue
         current = settings.usage.dead_banded(current)
         if prev is not None:
             dt_s = (ts_ms - prev[0]) / 1000.0
-            if 0 < dt_s <= MAX_SAMPLE_GAP_S:
-                ah = (current + prev[1]) / 2.0 * dt_s / 3600.0
-                bucket = out.setdefault((ts_ms // MINUTE_MS) * MINUTE_MS, [0.0, 0.0])
-                if ah >= 0:
-                    bucket[0] += ah
-                else:
-                    bucket[1] += -ah
-        prev = (ts_ms, current)
-    return {k: (v[0], v[1]) for k, v in out.items()}
+            same_boot = same_boot_step(prev[2], prev[3], dev, up, MAX_SAMPLE_GAP_S)
+            if same_boot and 0 < dt_s <= MAX_SAMPLE_GAP_S:
+                chg, dsg = split_trapezoid(prev[1], current, dt_s)
+                bucket = out.setdefault((ts_ms // MINUTE_MS) * MINUTE_MS, [0.0, 0.0, 0.0, 0.0])
+                bucket[0] += dsg
+                bucket[1] += chg
+                if volt is not None and prev[4] is not None:
+                    wh_chg, wh_dsg = split_trapezoid(prev[4] * prev[1], volt * current, dt_s)
+                    bucket[2] += wh_dsg
+                    bucket[3] += wh_chg
+        prev = (ts_ms, current, dev, up, volt)
+    return out
+
+
+def _charge_per_minute(rows: Iterable[Tuple[Any, ...]]) -> Dict[int, Tuple[float, float]]:
+    """(Ah discharged, Ah charged) per minute; see _throughput_per_minute."""
+    return {k: (v[0], v[1]) for k, v in _throughput_per_minute(rows).items()}
 
 
 def aggregate_minutes(db: Session, start_ms: int, end_ms: int) -> int:
@@ -94,21 +128,23 @@ def aggregate_minutes(db: Session, start_ms: int, end_ms: int) -> int:
         return 0
     current_rows = db.execute(
         text(
-            "SELECT ts_ms, pack_current FROM telemetry_records "
-            "WHERE ts_ms >= :a AND ts_ms < :b ORDER BY ts_ms"
+            "SELECT ts_ms, pack_current, device_id, uptime_ms, pack_voltage FROM telemetry_records "
+            "WHERE ts_ms >= :a AND ts_ms < :b ORDER BY ts_ms, id"
         ),
         {"a": start_ms - int(MAX_SAMPLE_GAP_S * 1000), "b": end_ms},
     ).all()
-    charge = _charge_per_minute((int(r[0]), r[1]) for r in current_rows)
+    charge = _throughput_per_minute((int(r[0]), r[1], r[2], r[3], r[4]) for r in current_rows)
     for row in rows:
         minute = int(row["minute_ms"])
         values: Dict[str, Any] = {"minute_ms": minute, "sample_count": int(row["n"]), "sim_count": int(row["sim_n"] or 0)}
         for _, prefix in AGGREGATED_CHANNELS:
             for suffix in ("min", "mean", "max", "n"):
                 values[f"{prefix}_{suffix}"] = row[f"{prefix}_{suffix}"]
-        dis, chg = charge.get(minute, (0.0, 0.0))
+        dis, chg, wh_dis, wh_chg = charge.get(minute, (0.0, 0.0, 0.0, 0.0))
         values["ah_discharge"] = round(dis, 6)
         values["ah_charge"] = round(chg, 6)
+        values["wh_discharge"] = round(wh_dis, 5)
+        values["wh_charge"] = round(wh_chg, 5)
         db.merge(TelemetryMinuteORM(**values))
     return len(rows)
 
@@ -313,20 +349,32 @@ def _probe_columns() -> Tuple[List[str], List[str]]:
     return cell, heatsink
 
 
-def lifetime_throughput(db: Session) -> Tuple[float, float]:
-    """(Ah discharged, Ah charged) over the pack's whole recorded life: the minute table
-    (kept forever) plus raw rows not yet rolled up."""
+def lifetime_throughput_full(db: Session) -> Tuple[float, float, float, float]:
+    """(Ah discharged, Ah charged, Wh discharged, Wh charged) over the pack's whole recorded
+    life, all positive magnitudes: the minute table (kept forever) plus raw rows not yet rolled up."""
     until = _aggregated_until(db)
-    dis = db.query(func.coalesce(func.sum(TelemetryMinuteORM.ah_discharge), 0.0)).scalar() or 0.0
-    chg = db.query(func.coalesce(func.sum(TelemetryMinuteORM.ah_charge), 0.0)).scalar() or 0.0
+    sums = db.query(
+        func.coalesce(func.sum(TelemetryMinuteORM.ah_discharge), 0.0),
+        func.coalesce(func.sum(TelemetryMinuteORM.ah_charge), 0.0),
+        func.coalesce(func.sum(TelemetryMinuteORM.wh_discharge), 0.0),
+        func.coalesce(func.sum(TelemetryMinuteORM.wh_charge), 0.0),
+    ).one()
+    totals = [float(v or 0.0) for v in sums]
     tail_rows = db.execute(
-        text("SELECT ts_ms, pack_current FROM telemetry_records WHERE ts_ms >= :u ORDER BY ts_ms"),
+        text("SELECT ts_ms, pack_current, device_id, uptime_ms, pack_voltage FROM telemetry_records "
+             "WHERE ts_ms >= :u ORDER BY ts_ms, id"),
         {"u": until or 0},
     ).all()
-    for d, c in _charge_per_minute((int(r[0]), r[1]) for r in tail_rows).values():
-        dis += d
-        chg += c
-    return float(dis), float(chg)
+    for v in _throughput_per_minute((int(r[0]), r[1], r[2], r[3], r[4]) for r in tail_rows).values():
+        for k in range(4):
+            totals[k] += v[k]
+    return totals[0], totals[1], totals[2], totals[3]
+
+
+def lifetime_throughput(db: Session) -> Tuple[float, float]:
+    """(Ah discharged, Ah charged) over the pack's whole recorded life."""
+    dis, chg, _, _ = lifetime_throughput_full(db)
+    return dis, chg
 
 
 def equivalent_full_cycles(db: Session) -> Optional[float]:
@@ -344,24 +392,26 @@ LOAD_STEP_R_RANGE_OHM = (0.005, 1.0)
 
 
 def detect_load_steps(db: Session, from_ms: int, to_ms: int, limit: int = 200, *, source_filter: Optional[str] = None) -> Dict[str, Any]:
-    """Consecutive samples whose current changes by >= 2 A within 2.5 s. R = -dV/dI."""
+    """Consecutive samples whose current changes by >= 2 A within 2.5 s. R = dV/dI with the
+    canonical current (+ = charge): V = OCV + I*R, so a discharge step (dI < 0) sags dV < 0."""
     rows = db.execute(
         text(
-            "SELECT ts_ms, pack_voltage, pack_current, source FROM telemetry_records "
-            "WHERE ts_ms >= :f AND ts_ms <= :t AND (:source IS NULL OR source = :source) ORDER BY ts_ms"
+            "SELECT ts_ms, pack_voltage, pack_current, source, device_id, uptime_ms FROM telemetry_records "
+            "WHERE ts_ms >= :f AND ts_ms <= :t AND (:source IS NULL OR source = :source) ORDER BY ts_ms, id"
         ),
         {"f": from_ms, "t": to_ms, "source": source_filter},
     )
     steps: List[Dict[str, Any]] = []
     prev = None
-    for ts, v, i, source in rows:
+    for ts, v, i, source, dev_id, up_ms in rows:
         ts = int(ts)
         if prev is not None and v is not None and i is not None and prev[1] is not None and prev[2] is not None:
             dt_s = (ts - prev[0]) / 1000.0
+            cross_boot = not same_boot_step(prev[4], prev[5], dev_id, up_ms, LOAD_STEP_MAX_GAP_S)
             d_i = i - prev[2]
             d_v = v - prev[1]
-            if 0 < dt_s <= LOAD_STEP_MAX_GAP_S and abs(d_i) >= LOAD_STEP_MIN_DELTA_A:
-                r = -d_v / d_i
+            if not cross_boot and 0 < dt_s <= LOAD_STEP_MAX_GAP_S and abs(d_i) >= LOAD_STEP_MIN_DELTA_A:
+                r = d_v / d_i
                 if LOAD_STEP_R_RANGE_OHM[0] <= r <= LOAD_STEP_R_RANGE_OHM[1]:
                     steps.append(
                         {
@@ -378,7 +428,7 @@ def detect_load_steps(db: Session, from_ms: int, to_ms: int, limit: int = 200, *
                             "simulated": source == "SIMULATION" or prev[3] == "SIMULATION",
                         }
                     )
-        prev = (ts, v, i, source)
+        prev = (ts, v, i, source, dev_id, up_ms)
     return {
         "from": iso_from_ms(from_ms),
         "to": iso_from_ms(to_ms),
@@ -394,7 +444,7 @@ def detect_load_steps(db: Session, from_ms: int, to_ms: int, limit: int = 200, *
 
 def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float = 60.0) -> Dict[str, Any]:
     cell_cols, hs_cols = _probe_columns()
-    cols = ["ts_ms", "pack_voltage", "pack_current", *cell_cols, *hs_cols]
+    cols = ["ts_ms", "pack_voltage", "pack_current", "device_id", "uptime_ms", *cell_cols, *hs_cols]
     result = db.execute(
         text(
             f"SELECT {', '.join(cols)} FROM telemetry_records "
@@ -405,7 +455,7 @@ def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float =
 
     sessions: List[_Session] = []
     current: Optional[_Session] = None
-    prev: Optional[Tuple[int, Optional[float], Optional[float]]] = None
+    prev: Optional[Tuple[int, Optional[float], Optional[float], Any, Any]] = None
 
     def close() -> None:
         nonlocal current
@@ -414,17 +464,17 @@ def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float =
         current = None
 
     for row in result:
-        ts, v, i = int(row[0]), row[1], row[2]
-        temps_cell = [t for t in row[3:3 + len(cell_cols)] if t is not None]
-        temps_hs = [t for t in row[3 + len(cell_cols):] if t is not None]
+        ts, v, i, dev, up = int(row[0]), row[1], row[2], row[3], row[4]
+        temps_cell = [t for t in row[5:5 + len(cell_cols)] if t is not None]
+        temps_hs = [t for t in row[5 + len(cell_cols):] if t is not None]
         if prev is not None and (ts - prev[0]) / 1000.0 > SESSION_BREAK_GAP_S:
             close()
         i = settings.usage.dead_banded(i)
-        kind = None
+        kind = None  # canonical current: + = charge, - = discharge (after the dead band)
         if i is not None and i > 0:
-            kind = "DISCHARGE"
-        elif i is not None and i < 0:
             kind = "CHARGE"
+        elif i is not None and i < 0:
+            kind = "DISCHARGE"
 
         if current is not None and kind is not None and kind != current.kind:
             close()
@@ -434,7 +484,7 @@ def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float =
         if current is not None:
             if prev is not None and i is not None and prev[2] is not None:
                 dt_s = (ts - prev[0]) / 1000.0
-                if 0 < dt_s <= MAX_SAMPLE_GAP_S:
+                if 0 < dt_s <= MAX_SAMPLE_GAP_S and same_boot_step(prev[3], prev[4], dev, up, MAX_SAMPLE_GAP_S):
                     current.ah += abs((i + prev[2]) / 2.0) * dt_s / 3600.0
                     if v is not None and prev[1] is not None:
                         current.wh += abs((v * i + prev[1] * prev[2]) / 2.0) * dt_s / 3600.0
@@ -452,7 +502,7 @@ def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float =
                     current.max_heatsink_t = max([*temps_hs, *([current.max_heatsink_t] if current.max_heatsink_t is not None else [])])
             elif (ts - current.last_active_ms) / 1000.0 > SESSION_REST_END_S:
                 close()
-        prev = (ts, v, i)
+        prev = (ts, v, i, dev, up)
     close()
 
     out = []
@@ -476,7 +526,7 @@ def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float =
             }
         )
 
-    dis, chg = lifetime_throughput(db)
+    dis, chg, wh_dis, wh_chg = lifetime_throughput_full(db)
     capacity = settings.battery.pack_nominal_capacity_ah
 
     return {
@@ -487,7 +537,7 @@ def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float =
             "rest_ends_session_after_s": SESSION_REST_END_S,
             "gap_ends_session_after_s": SESSION_BREAK_GAP_S,
             "min_duration_s": min_duration_s,
-            "sign_convention": "POSITIVE_DISCHARGE_NEGATIVE_CHARGE",
+            "sign_convention": CURRENT_SIGN_CONVENTION,
         },
         "count": len(out),
         "discharge_sessions": sum(1 for s in out if s["type"] == "DISCHARGE"),
@@ -496,6 +546,8 @@ def detect_cycles(db: Session, from_ms: int, to_ms: int, min_duration_s: float =
         "lifetime": {
             "discharge_ah": round(float(dis), 3),
             "charge_ah": round(float(chg), 3),
+            "discharge_wh": round(float(wh_dis), 2),
+            "charge_wh": round(float(wh_chg), 2),
             "equivalent_full_cycles": round(float(dis) / capacity, 3) if capacity else None,
             "reference_capacity_ah": capacity,
         },
