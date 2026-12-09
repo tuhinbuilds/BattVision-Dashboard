@@ -27,6 +27,7 @@ from app.config import settings
 from app.database.models import DiagnosticEventORM, TelemetryRecordORM
 from app.diagnostics.alert_rules import CRITICAL, WARNING, AlertRuleResult, AlertRuleTracker, HealthInputs, RuleInputs
 from app.schemas.telemetry import DataSourceType, TelemetryPacketV1
+from app.telemetry.polarity import CANONICAL_CURRENT_CONVENTION, normalize_packet_currents
 from app.telemetry.soc_service import CoulombCountingSoCService
 from app.utils.clock import MIN_PLAUSIBLE_TIME, BackendClock, epoch_ms, parse_iso_utc
 from app.utils.logging_config import emit_log
@@ -149,6 +150,7 @@ class TelemetryIngestionService:
         self.last_received_monotonic: Optional[float] = None
         self.last_received_iso: Optional[str] = None
         self.last_sequence_by_device: Dict[str, int] = {}
+        self.last_uptime_by_device: Dict[str, int] = {}
         # (device_id, rule_id) -> WARNING / CRITICAL for rules currently firing
         self.active_rules: Dict[Tuple[str, str], str] = {}
         self.last_bms_frame_monotonic: Optional[float] = None
@@ -302,77 +304,125 @@ class TelemetryIngestionService:
             )
 
         warnings = self._check_bounds(packet)
+        # The one normalization boundary: everything below sees canonical current (+ = charge).
+        norm = normalize_packet_currents(packet)
+        if norm.ambiguous:
+            warnings.append(
+                "Current direction unknown (no current_convention metadata and no device or source "
+                "contract): raw current kept, pack current and power not used."
+            )
+        if norm.state_conflict:
+            warnings.append("Current sign contradicts the DALY's own state (flagged, not flipped).")
+        self.last_polarity = {
+            "device_id": packet.device_id,
+            "source": packet.source.value,
+            "declared_convention": packet.current_convention,
+            "input_convention": norm.input_convention,
+            "basis": norm.basis,
+            "inverted": norm.inverted,
+            "state_conflict": norm.state_conflict,
+        }
+        bms_norm = (
+            packet.bms.model_copy(update={"current": norm.bms_current})
+            if packet.bms is not None
+            else None
+        )
+        packet_norm = packet.model_copy(
+            update={
+                "pack_current": norm.pack_current,
+                "power": norm.power,
+                "bms": bms_norm,
+                "current_convention": CANONICAL_CURRENT_CONVENTION,
+            }
+        )
+
         received = self.clock.now()
         received_iso = received.isoformat()
-        effective, device_ts = self._effective_time(packet, received)
+        effective, device_ts = self._effective_time(packet_norm, received)
         effective_iso = effective.isoformat()
         effective_ms = epoch_ms(effective)
 
-        derived_power: Optional[float] = packet.power
-        if packet.pack_voltage is not None and packet.pack_current is not None:
-            derived_power = round(packet.pack_voltage * packet.pack_current, 2)
+        derived_power: Optional[float] = norm.power
 
         # Starting point for an uninitialised coulomb counter: the packet's own SoC, else the
         # DALY's SoC (its own estimate). Used once; after that the backend integrates current and
         # recalibrates at full charge. The result stays ESTIMATED and uncalibrated.
-        soc_hint = packet.state_of_charge
-        if soc_hint is None and packet.bms is not None and packet.bms.has_frame():
-            soc_hint = packet.bms.soc
-        soc_step = self.soc_service.prepare(effective, packet.pack_current, packet.pack_voltage, soc_hint)
-        groups = group_voltages_of(packet)
+        soc_hint = packet_norm.state_of_charge
+        if soc_hint is None and packet_norm.bms is not None and packet_norm.bms.has_frame():
+            soc_hint = packet_norm.bms.soc
+
+        # Continuity (uptime within one boot, <= 10 s), gaps, re-seeding and the full-charge anchor
+        # are decided by the SoC service from the last sample that carried current.
+        soc_step = self.soc_service.prepare(
+            effective,
+            packet_norm.pack_current,
+            packet_norm.pack_voltage,
+            soc_hint,
+            device_id=packet_norm.device_id,
+            uptime_ms=packet_norm.uptime_ms,
+        )
+        groups = group_voltages_of(packet_norm)
         imbalance = imbalance_mv_of(groups)
-        bms_dump = packet.bms.model_dump() if packet.bms is not None else None
-        vib_rms, vib_peak = vibration_of(packet)
+        bms_dump = packet_norm.bms.model_dump() if packet_norm.bms is not None else None
+        vib_rms, vib_peak = vibration_of(packet_norm)
 
         record = TelemetryRecordORM(
-            schema_version=packet.schema_version,
-            device_id=packet.device_id,
-            sequence=packet.sequence,
+            schema_version=packet_norm.schema_version,
+            device_id=packet_norm.device_id,
+            sequence=packet_norm.sequence,
             timestamp=effective_iso,
             ts_ms=effective_ms,
             received_at=received_iso,
             device_timestamp=device_ts,
-            uptime_ms=packet.uptime_ms,
-            source=packet.source.value,
+            uptime_ms=packet_norm.uptime_ms,
+            source=packet_norm.source.value,
             ingest_channel=channel,
-            pack_voltage=packet.pack_voltage,
-            pack_current=packet.pack_current,
+            pack_voltage=packet_norm.pack_voltage,
+            pack_current=packet_norm.pack_current,
             power=derived_power,
+            raw_pack_current=norm.raw_pack_current,
+            raw_power=norm.raw_power,
+            raw_bms_current=norm.raw_bms_current,
+            input_current_convention=norm.input_convention,
+            current_sign_inverted=norm.inverted,
+            stored_current_convention=CANONICAL_CURRENT_CONVENTION,
+            polarity_basis=norm.basis,
+            current_state_conflict=norm.state_conflict,
             soc_estimate=soc_step.result.soc_pct,
-            current_acs758=packet.current_acs758,
-            load_on=packet.load_on,
+            current_acs758=packet_norm.current_acs758,
+            load_on=packet_norm.load_on,
             imbalance_mv=imbalance,
-            temp_01=packet.temperatures.get("TEMP-01"),
-            temp_02=packet.temperatures.get("TEMP-02"),
-            temp_03=packet.temperatures.get("TEMP-03"),
-            temp_04=packet.temperatures.get("TEMP-04"),
-            accel_x=packet.accelerometer.x,
-            accel_y=packet.accelerometer.y,
-            accel_z=packet.accelerometer.z,
-            gyro_x=packet.gyroscope.x,
-            gyro_y=packet.gyroscope.y,
-            gyro_z=packet.gyroscope.z,
+            temp_01=packet_norm.temperatures.get("TEMP-01"),
+            temp_02=packet_norm.temperatures.get("TEMP-02"),
+            temp_03=packet_norm.temperatures.get("TEMP-03"),
+            temp_04=packet_norm.temperatures.get("TEMP-04"),
+            accel_x=packet_norm.accelerometer.x,
+            accel_y=packet_norm.accelerometer.y,
+            accel_z=packet_norm.accelerometer.z,
+            gyro_x=packet_norm.gyroscope.x,
+            gyro_y=packet_norm.gyroscope.y,
+            gyro_z=packet_norm.gyroscope.z,
             vib_rms_g=vib_rms,
             vib_peak_g=vib_peak,
             cell_voltages_json=json.dumps(groups) if groups is not None else None,
             bms_json=json.dumps(bms_dump) if bms_dump is not None else None,
-            sensor_status_json=json.dumps(packet.sensor_status),
-            validity_json=json.dumps(packet.validity),
+            sensor_status_json=json.dumps(packet_norm.sensor_status),
+            validity_json=json.dumps(packet_norm.validity),
         )
         db.add(record)
 
         # Rules (the shared rule set, with hysteresis): store an event only when a rule starts
         # firing or changes level.
-        has_bms_frame = packet.bms is not None and packet.bms.has_frame()
+        has_bms_frame = packet_norm.bms is not None and packet_norm.bms.has_frame()
         bms_age = 0.0 if has_bms_frame else self.bms_age_seconds()
         rule_results, new_alerts, rule_state = self.rules.preview(
-            packet.device_id, rule_inputs_for(packet, 0.0, bms_age, self.health_inputs), self.rule_clock())
+            packet_norm.device_id, rule_inputs_for(packet_norm, 0.0, bms_age, self.health_inputs), self.rule_clock())
         triggered = [r for r in rule_results if r.state in (WARNING, CRITICAL)]
-        now_active: Dict[Tuple[str, str], str] = {(packet.device_id, r.id): r.state for r in triggered}
+        now_active: Dict[Tuple[str, str], str] = {(packet_norm.device_id, r.id): r.state for r in triggered}
         for tr in new_alerts:
             db.add(
                 DiagnosticEventORM(
-                    event_id=f"EVT-{packet.device_id}-{tr.id}-{uuid.uuid4().hex}",
+                    event_id=f"EVT-{packet_norm.device_id}-{tr.id}-{uuid.uuid4().hex}",
                     rule_id=tr.id,
                     severity=tr.state,
                     source_component=tr.target_id,
@@ -380,7 +430,7 @@ class TelemetryIngestionService:
                     observed_value=tr.observed_label,
                     configured_threshold=tr.threshold_label,
                     explanation=tr.explanation,
-                    data_source=packet.source.value,
+                    data_source=packet_norm.source.value,
                     event_state="ACTIVE",
                 )
             )
@@ -391,42 +441,55 @@ class TelemetryIngestionService:
         except Exception as exc:  # noqa: BLE001 - any storage failure rejects the packet
             db.rollback()
             self.rejected_count += 1
-            emit_log("DATABASE", f"Packet {packet.device_id}#{packet.sequence} not stored: {exc}", level="ERROR")
+            emit_log("DATABASE", f"Packet {packet_norm.device_id}#{packet_norm.sequence} not stored: {exc}", level="ERROR")
             raise IngestionError("Telemetry packet could not be stored") from exc
 
         # Committed: only now advance SoC and the runtime state.
         self.soc_service.apply(soc_step)
         self.sequence_gap_count += gap
-        self.last_sequence_by_device[packet.device_id] = packet.sequence
-        self.rules.commit(packet.device_id, rule_results, rule_state)
+        self.last_sequence_by_device[packet_norm.device_id] = packet_norm.sequence
+        if packet_norm.uptime_ms is not None:
+            self.last_uptime_by_device[packet_norm.device_id] = packet_norm.uptime_ms
+        self.rules.commit(packet_norm.device_id, rule_results, rule_state)
         if has_bms_frame:
             self.last_bms_frame_monotonic = time.monotonic()
-        for key in [k for k in self.active_rules if k[0] == packet.device_id]:
+        for key in [k for k in self.active_rules if k[0] == packet_norm.device_id]:
             del self.active_rules[key]
         self.active_rules.update(now_active)
-        self.active_source = packet.source
-        self.last_packet = packet
+        self.active_source = packet_norm.source
+        self.last_packet = packet_norm
         self.last_received_monotonic = time.monotonic()
         self.last_received_iso = received_iso
         self.accepted_count += 1
 
         snapshot: Dict[str, Any] = {
             "id": record.id,
-            "schema_version": packet.schema_version,
-            "device_id": packet.device_id,
-            "sequence": packet.sequence,
+            "schema_version": packet_norm.schema_version,
+            "device_id": packet_norm.device_id,
+            "sequence": packet_norm.sequence,
             "timestamp": effective_iso,
             "received_at": received_iso,
             "device_timestamp": device_ts,
-            "uptime_ms": packet.uptime_ms,
-            "source": packet.source.value,
+            "uptime_ms": packet_norm.uptime_ms,
+            "source": packet_norm.source.value,
             "ingest_channel": channel,
             "freshness": "LIVE",
-            "pack_voltage": packet.pack_voltage,
-            "pack_current": packet.pack_current,
+            "pack_voltage": packet_norm.pack_voltage,
+            "pack_current": packet_norm.pack_current,
             "power": derived_power,
+            "raw_pack_current": norm.raw_pack_current,
+            "raw_power": norm.raw_power,
+            "raw_bms_current": norm.raw_bms_current,
+            "input_current_convention": norm.input_convention,
+            "current_sign_inverted": norm.inverted,
+            "current_convention": CANONICAL_CURRENT_CONVENTION,
+            "polarity_basis": norm.basis,
+            "current_state_conflict": norm.state_conflict,
             "state_of_charge": soc_step.result.soc_pct,
             "soc_status": soc_step.result.status,
+            "soc_anchor": soc_step.result.anchor,
+            "soc_calibrated": soc_step.result.calibrated,
+            "soc_unmonitored_s": soc_step.result.unmonitored_s,
             "temperatures": {
                 "TEMP-01": record.temp_01,
                 "TEMP-02": record.temp_02,
@@ -436,16 +499,16 @@ class TelemetryIngestionService:
             "accelerometer": {"x": record.accel_x, "y": record.accel_y, "z": record.accel_z},
             "gyroscope": {"x": record.gyro_x, "y": record.gyro_y, "z": record.gyro_z},
             "vibration": {"rms_g": record.vib_rms_g, "peak_g": record.vib_peak_g},
-            "adc_channels": dict(packet.adc_channels),
+            "adc_channels": dict(packet_norm.adc_channels),
             "cell_voltages": groups,
             "group_voltages": groups,
             "imbalance_mv": imbalance,
-            "current_acs758": packet.current_acs758,
-            "load_on": packet.load_on,
+            "current_acs758": packet_norm.current_acs758,
+            "load_on": packet_norm.load_on,
             "bms": bms_dump,
-            "sensor_status": packet.sensor_status,
-            "validity": packet.validity,
-            "error_flags": packet.error_flags,
+            "sensor_status": packet_norm.sensor_status,
+            "validity": packet_norm.validity,
+            "error_flags": packet_norm.error_flags,
             "validation_warnings": warnings,
             "rules": [r.to_dict() for r in rule_results],
         }

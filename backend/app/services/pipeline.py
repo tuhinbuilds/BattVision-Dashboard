@@ -57,13 +57,20 @@ class TelemetryPipeline:
         store.capacity.on_sample(
             Sample(
                 ts_ms=int(result.effective_ts_ms or 0),
-                pack_voltage=packet.pack_voltage,
-                pack_current=packet.pack_current,
-                group_voltages=group_voltages_of(packet),
+                pack_voltage=snap.get("pack_voltage"),
+                pack_current=snap.get("pack_current"),
+                group_voltages=snap.get("group_voltages"),
                 cell_temps=cell_temps,
                 critical_rule_ids=[r.id for r in result.triggered_rules if r.state == "CRITICAL"],
                 source=packet.source.value,
                 dsg_mos=packet.bms.dsg_mos if packet.bms is not None else None,
+                device_id=packet.device_id,
+                sequence=packet.sequence,
+                uptime_ms=packet.uptime_ms,
+                bms_protection_flags=tuple(
+                    str(f) for f in (packet.bms.protection_flags if packet.bms is not None else []) if f
+                ),
+                bms_fault_code=packet.bms.fault_code if packet.bms is not None else None,
             )
         )
         return outcome
