@@ -91,7 +91,8 @@ describe('reference ageing curve', () => {
 
 describe('wear indicators', () => {
   it('finds load steps (|dI| >= 2 A within 2.5 s) and computes R = -dV/dI and the sag', () => {
-    const pts = [point(0, 13.3, 0.1), point(1000, 13.3, 0.1), point(2000, 13.02, 5.1), point(3000, 13.0, 5.1), point(4000, 13.25, 0.1), point(9000, 12.0, 5.0)];
+    // canonical current: - = discharge
+    const pts = [point(0, 13.3, -0.1), point(1000, 13.3, -0.1), point(2000, 13.02, -5.1), point(3000, 13.0, -5.1), point(4000, 13.25, -0.1), point(9000, 12.0, -5.0)];
     const steps = detectLoadSteps(pts);
     expect(steps.map((s) => s.kind)).toEqual(['LOAD_ON', 'LOAD_OFF']); // the last jump is 5 s after its predecessor
     expect(steps[0].rOhm).toBeCloseTo(0.28 / 5, 6);
@@ -102,9 +103,9 @@ describe('wear indicators', () => {
   });
 
   it('in DEMO measures the gap in simulated time (a x20 sample is not a 1 s step)', () => {
-    const pts = [point(0, 13.3, 0.1, 0), point(1000, 12.9, 5.1, 20)];
+    const pts = [point(0, 13.3, -0.1, 0), point(1000, 12.9, -5.1, 20)];
     expect(detectLoadSteps(pts)).toEqual([]);
-    expect(detectLoadSteps([point(0, 13.3, 0.1, 0), point(1000, 13.02, 5.1, 1)])).toHaveLength(1);
+    expect(detectLoadSteps([point(0, 13.3, -0.1, 0), point(1000, 13.02, -5.1, 1)])).toHaveLength(1);
   });
 
   it('parses the backend load steps and cycle summary', () => {

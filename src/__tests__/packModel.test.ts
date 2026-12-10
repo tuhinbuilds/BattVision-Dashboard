@@ -54,7 +54,7 @@ describe('pack view model', () => {
   it('charge flips the flow and keeps the magnitude', () => {
     const { view } = settled('NORMAL', 'CC_CV_CHARGE');
     expect(view.flow).toBe('charge');
-    expect(view.current).toBeLessThan(0);
+    expect(view.current).toBeGreaterThan(0); // canonical: + = charge
   });
 
   it('design config: cell overheating pulses T1 and the groups next to it, not the others', () => {

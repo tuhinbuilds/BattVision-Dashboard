@@ -78,6 +78,8 @@
 .o-sensbox__facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-4) var(--s-6); margin-bottom: var(--s-5); }
 .o-sensbox__facts dt { font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); margin-bottom: 4px; }
 .o-sensbox__facts dd { display: grid; gap: 4px; font-size: var(--text-14); color: var(--fg-0); min-width: 0; overflow-wrap: anywhere; }
+.o-sensbox__dep--warn { color: var(--ember); }
+.o-sensbox__dep--off { color: var(--fg-2); }
 .o-sensbox__facts dd small { font-family: var(--font-mono); font-size: var(--text-12); color: var(--fg-2); }
 .o-sensbox__table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .o-sensbox__table th, .o-sensbox__table td { text-align: left; vertical-align: top; padding: 9px var(--s-3) 9px 0; border-top: 1px solid var(--line); font-size: var(--text-13); color: var(--fg-1); overflow-wrap: anywhere; }

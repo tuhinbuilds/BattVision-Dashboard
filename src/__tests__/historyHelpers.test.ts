@@ -66,26 +66,26 @@ describe('session detection (same rules as the backend)', () => {
 
   it('finds a discharge then a charge, integrating Ah', () => {
     const s: SessionSample[] = [];
-    for (let k = 0; k < 600; k++) s.push(sample(k, 5.2));
+    for (let k = 0; k < 600; k++) s.push(sample(k, -5.2)); // canonical: - = discharge
     for (let k = 600; k < 720; k++) s.push(sample(k, 0));
-    for (let k = 720; k < 1020; k++) s.push(sample(k, -5, { cellT: 34 }));
+    for (let k = 720; k < 1020; k++) s.push(sample(k, 5, { cellT: 34 }));
     const out = detectSessions(s);
     expect(out.map((x) => x.type)).toEqual(['DISCHARGE', 'CHARGE']);
     // includes the half-step into the first rest sample, exactly as the backend does
     expect(out[0].ah).toBeCloseTo((5.2 * 599 + 2.6) / 3600, 4);
     expect(out[0].durationS).toBe(599);
     expect(out[1].maxCellTempC).toBe(34);
-    expect(out[1].meanCurrentA).toBeCloseTo(-5);
+    expect(out[1].meanCurrentA).toBeCloseTo(5);
   });
 
   it('electronics draw (0.3 A) is rest, short bursts are dropped, gaps break sessions', () => {
     const s: SessionSample[] = [];
-    for (let k = 0; k < 300; k++) s.push(sample(k, 0.3));
-    for (let k = 300; k < 330; k++) s.push(sample(k, 5)); // 30 s: too short
+    for (let k = 0; k < 300; k++) s.push(sample(k, -0.3));
+    for (let k = 300; k < 330; k++) s.push(sample(k, -5)); // 30 s: too short
     expect(detectSessions(s)).toEqual([]);
     const g: SessionSample[] = [];
-    for (let k = 0; k < 100; k++) g.push(sample(k, 5));
-    for (let k = 200; k < 300; k++) g.push(sample(k, 5)); // 100 s gap
+    for (let k = 0; k < 100; k++) g.push(sample(k, -5));
+    for (let k = 200; k < 300; k++) g.push(sample(k, -5)); // 100 s gap
     expect(detectSessions(g)).toHaveLength(2);
   });
 
@@ -102,9 +102,9 @@ describe('session detection (same rules as the backend)', () => {
   });
 
   it('parses the backend cycles response', () => {
-    const out = parseCycles({ sessions: [{ type: 'CHARGE', start_ms: T0, end_ms: T0 + 1000, duration_s: 1, ah: 0.5, wh: 7, mean_current_a: -5 }, { type: 'X' }] });
+    const out = parseCycles({ sessions: [{ type: 'CHARGE', start_ms: T0, end_ms: T0 + 1000, duration_s: 1, ah: 0.5, wh: 7, mean_current_a: 5 }, { type: 'X' }] });
     expect(out).toHaveLength(1);
-    expect(out[0]).toMatchObject({ type: 'CHARGE', ah: 0.5, meanCurrentA: -5 });
+    expect(out[0]).toMatchObject({ type: 'CHARGE', ah: 0.5, meanCurrentA: 5 });
   });
 });
 
