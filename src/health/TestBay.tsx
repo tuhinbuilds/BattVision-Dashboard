@@ -225,7 +225,8 @@ function Live({ record }: { record: CapacityTestRecord }) {
   const i = snap.packCurrent.value;
   const soc = snap.soc.value;
   const remainingAh = isValidNumber(soc) ? (soc / 100) * record.referenceCapacityAh : null;
-  const etaTestS = isValidNumber(remainingAh) && isValidNumber(i) && i > 0.5 ? (remainingAh / i) * 3600 : null;
+  // canonical current: discharge is negative; the ETA uses its magnitude
+  const etaTestS = isValidNumber(remainingAh) && isValidNumber(i) && i < -0.5 ? (remainingAh / -i) * 3600 : null;
   const etaRealS = etaTestS !== null ? etaTestS / accel : null;
   const lowest = safeMin(snap.groupVoltages.map((g) => g.value));
   const hsIdx = hw.probes.findIndex((p) => p.role === 'LOAD_HEATSINK');

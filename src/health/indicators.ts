@@ -38,7 +38,8 @@ export function detectLoadSteps(points: HistoryPoint[]): LoadStep[] {
     const dI = b.packCurrent - a.packCurrent;
     if (!(dt > 0 && dt <= LOAD_STEP_MAX_GAP_MS) || Math.abs(dI) < LOAD_STEP_MIN_DELTA_A) continue;
     const dV = b.packVoltage - a.packVoltage;
-    const r = -dV / dI;
+    // canonical current (+ = charge): V = OCV + I * R, so R = dV / dI (a discharge step has dI < 0 and dV < 0)
+    const r = dV / dI;
     if (r < LOAD_STEP_R_RANGE_OHM[0] || r > LOAD_STEP_R_RANGE_OHM[1]) continue;
     out.push({
       t: b.epochMs,

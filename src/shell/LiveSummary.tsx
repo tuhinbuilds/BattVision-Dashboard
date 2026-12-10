@@ -20,7 +20,7 @@ export function summaryText(): string {
   const soc = s.soc.value;
   const parts = [
     isValidNumber(v) ? `pack ${v.toFixed(1)} volts` : 'pack voltage not available',
-    isValidNumber(i) ? (Math.abs(i) < 0.5 ? 'at rest' : `${Math.abs(i).toFixed(1)} amps ${i > 0 ? 'discharging' : 'charging'}`) : 'current not available',
+    isValidNumber(i) ? (Math.abs(i) < 0.5 ? 'at rest' : `${Math.abs(i).toFixed(1)} amps ${i > 0 ? 'charging' : 'discharging'}`) : 'current not available',
     isValidNumber(soc) ? `state of charge ${Math.round(soc)} percent` : 'state of charge not available',
   ];
   const alerts = summariseAlerts(useAlertStore.getState().alerts);

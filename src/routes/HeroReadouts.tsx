@@ -30,7 +30,7 @@ export function HeroReadouts({ size = 'hero', withTrace = true, snapshot }: { si
   const tp = useTrace('power');
   const ts = useTrace('bmsSoc');
   const words = currentWords(i, { bmsState, packVoltage: v.value, chargerVoltage: hw.charger.voltageV, simPhase: phase });
-  // Signed (+ = discharge, - = charge); inside the dead-band the pack is idle and reads ~0 A.
+  // Signed (+ = charge, - = discharge); inside the dead-band the pack is idle and reads ~0 A.
   const idle = flowOf(i) === 'rest';
   return (
     <div className={`o-heroes o-heroes--${size}`}>
