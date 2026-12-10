@@ -13,6 +13,7 @@
  * Under-voltage is excluded because its critical level (2.60 V) lies above the 2.5 V cut-off.
  */
 import { isPackProbe, type HardwareConfig } from '../config/hardware';
+import { splitTrapezoidAh } from '../lib/currentDirection';
 import { isValidNumber, safeMean, safeMin } from '../lib/format';
 import type { RuleResult } from '../rules/ruleEngine';
 import type { Provenance, TelemetrySnapshot } from '../types/measurement';
@@ -154,9 +155,10 @@ export class DemoCapacityRun {
     ) {
       const dt = simS - this.lastSimS;
       if (dt > 0) {
-        r.ahIntegrated += (((i + this.lastI) / 2) * dt) / 3600;
+        // canonical current (+ = charge): only the discharge part counts, as a positive magnitude
+        r.ahIntegrated += splitTrapezoidAh(this.lastI, i, dt)[1];
         if (isValidNumber(v) && isValidNumber(this.lastV)) {
-          r.whIntegrated += (((v * i + this.lastV * this.lastI) / 2) * dt) / 3600;
+          r.whIntegrated += splitTrapezoidAh(this.lastV * this.lastI, v * i, dt)[1];
         }
       }
     }

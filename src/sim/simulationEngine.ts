@@ -130,7 +130,7 @@ export interface SimBmsFrame {
   chargeMosOn: boolean;
   dischargeMosOn: boolean;
   cycleCount: number;
-  /** Pack voltage and current as the DALY reports them (0.1 V / 0.1 A steps; + = discharge). */
+  /** Pack voltage and current as the DALY reports them (0.1 V / 0.1 A steps; + = charge, - = discharge). */
   packVoltage: number;
   current: number;
   /** The DALY's own charge state. */
@@ -149,7 +149,7 @@ export interface SimFrame {
   tick: number;
   phase: SimPhase;
   packVoltage: number;
-  /** Positive = discharge, negative = charge. */
+  /** Canonical: positive = charge, negative = discharge. power = V * I. */
   packCurrent: number;
   power: number;
   socPct: number;
@@ -248,13 +248,13 @@ export function stepSimulation(
   const cvVoltage = hw.charger.voltageV;
   const topFactor = clamp01((socPct - 94) / 6) ** 2;
 
-  let currentA = 0; // true current, positive = discharge
+  let dischargeA = 0; // internal physics: discharge current, positive = discharge (emitted canonical: + = charge)
   let phase: SimPhase = 'REST';
   let loadOn = false;
   let etaCell = 0; // per-cell end-of-charge rise
 
   if (profile === 'BENCH_IDLE') {
-    currentA = idleA;
+    dischargeA = idleA;
     phase = 'IDLE';
   } else if (profile === 'LOAD_DISCHARGE') {
     if (dischargeCutoff) {
@@ -263,7 +263,7 @@ export function stepSimulation(
       // A resistive load of the config's load-bank value. Without load switching in the build
       // it is an external load on the pack, so the load-on flag stays false.
       const v = (emf - idleA * rPack) / (1 + rPack / rLoad);
-      currentA = v / rLoad + idleA;
+      dischargeA = v / rLoad + idleA;
       loadOn = hw.loadBank.fitted;
       phase = 'DISCHARGE';
     }
@@ -273,7 +273,7 @@ export function stepSimulation(
     } else {
       const vAtFullCurrent = emf + chargeA * rPack + S * TOP_OF_CHARGE_ETA_V * topFactor;
       if (vAtFullCurrent < cvVoltage) {
-        currentA = -chargeA;
+        dischargeA = -chargeA;
         etaCell = TOP_OF_CHARGE_ETA_V * topFactor;
         phase = 'CHARGE_CC';
       } else {
@@ -285,7 +285,7 @@ export function stepSimulation(
           relaxV = Math.max(0, (cvVoltage - sumOffsets) / S - cellOcv(100));
           phase = 'CHARGE_COMPLETE';
         } else {
-          currentA = -iCv;
+          dischargeA = -iCv;
           etaCell = TOP_OF_CHARGE_ETA_V * topFactor * (iCv / chargeA);
           phase = 'CHARGE_CV';
         }
@@ -295,7 +295,7 @@ export function stepSimulation(
 
   const ocvNow = phase === 'CHARGE_COMPLETE' ? cellOcv(socPct) : ocv;
   const inCv = phase === 'CHARGE_CV';
-  const groupTrue = offsets.map((o) => ocvNow + relaxV + o - currentA * GROUP_RESISTANCE_OHM + etaCell);
+  const groupTrue = offsets.map((o) => ocvNow + relaxV + o - dischargeA * GROUP_RESISTANCE_OHM + etaCell);
 
   // Under-voltage cut-off: the DALY opens its discharge MOSFET.
   if (phase === 'DISCHARGE') {
@@ -311,20 +311,21 @@ export function stepSimulation(
     groupTrue.reduce((a, b) => a + b, 0) + (inCv ? 0 : noise() * 0.0006),
     3
   );
-  const measuredCurrent = currentA === 0 ? 0 : round(currentA + noise() * 0.008, 3);
+  // Emitted current is canonical (+ = charge, - = discharge), as the DALY reports it.
+  const measuredCurrent = dischargeA === 0 ? 0 : round(-(dischargeA + noise() * 0.008), 3);
   const power = round(packVoltage * measuredCurrent, 2);
-  const acsCurrent = round(currentA + 0.06 + noise() * 0.04, 2);
+  const acsCurrent = round(-dischargeA + 0.06 + noise() * 0.04, 2);
 
   // --- state of charge (coulomb counting on the true current) ---
   if (phase !== 'CHARGE_COMPLETE') {
-    socPct = Math.max(0, Math.min(100, socPct - ((currentA * dtSim) / 3600 / hw.pack.capacityAh) * 100));
+    socPct = Math.max(0, Math.min(100, socPct - ((dischargeA * dtSim) / 3600 / hw.pack.capacityAh) * 100));
   }
 
   // --- surface-charge relaxation ---
-  if (currentA < 0) {
+  if (dischargeA < 0) {
     relaxV = 0;
   } else if (phase !== 'CHARGE_COMPLETE' || prev.chargeComplete) {
-    const tau = currentA > 0.5 ? RELAX_TAU_LOAD_S : RELAX_TAU_REST_S;
+    const tau = dischargeA > 0.5 ? RELAX_TAU_LOAD_S : RELAX_TAU_REST_S;
     relaxV = relaxV * Math.exp(-dtSim / tau);
     if (relaxV < 1e-5) relaxV = 0;
   }
@@ -335,7 +336,7 @@ export function stepSimulation(
   const approach = (value: number, target: number, tau: number): number =>
     value + (target - value) * (1 - Math.exp(-dtSim / tau));
 
-  const cellHeatW = currentA * currentA * rPack;
+  const cellHeatW = dischargeA * dischargeA * rPack;
   const cellRiseC = prev.cellRiseC.map((rise, k) =>
     approach(rise, cellHeatW * CELL_THETA_C_PER_W * (1 + 0.15 * k), CELL_TAU_S)
   );
@@ -364,7 +365,7 @@ export function stepSimulation(
   });
 
   // --- MPU6050: a bench pack barely moves; a running load adds a little hum ---
-  const vib = 0.0035 + (currentA > 1 ? 0.0025 : 0);
+  const vib = 0.0035 + (dischargeA > 1 ? 0.0025 : 0);
   const accel = {
     x: round(noise() * vib, 4),
     y: round(noise() * vib, 4),
@@ -393,8 +394,8 @@ export function stepSimulation(
           dischargeMosOn: !dischargeCutoff,
           cycleCount: BMS_CYCLE_COUNT,
           packVoltage: daly01(packVoltage),
-          current: currentA === 0 ? 0 : daly01(measuredCurrent),
-          state: currentA > 0.5 ? 'DISCHARGE' : currentA < -0.5 ? 'CHARGE' : 'IDLE',
+          current: dischargeA === 0 ? 0 : daly01(measuredCurrent),
+          state: dischargeA > 0.5 ? 'DISCHARGE' : dischargeA < -0.5 ? 'CHARGE' : 'IDLE',
           protectionFlags: [],
           remainingAh: round((socPct / 100) * hw.pack.capacityAh, 3),
           ntc: temps.map((t) => (t === null ? null : Math.round(t))),

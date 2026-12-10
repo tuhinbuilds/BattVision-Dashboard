@@ -27,6 +27,63 @@ export interface BackendHealthSnapshot {
   websocketClients: number | null;
   mlStatus: string | null;
   bmsStatus: string | null;
+  hardwarePresentationMode?: boolean | null;
+  /** Which release, database and conventions the Pi runs (absent on releases before convention 2). */
+  deployment?: DeploymentIdentity | null;
+}
+
+/** `deployment` block of GET /api/v1/health (backend app/deployment.py). */
+export interface DeploymentIdentity {
+  releaseId: string | null;
+  apiVersion: string | null;
+  hardwareConfigVersion: string | null;
+  codeSchemaVersion: number | null;
+  dbSchemaVersion: number | null;
+  dbCurrentConventionVersion: number | null;
+  dataMigrations: { name: string; appliedAt: string | null }[];
+  canonicalConvention: string | null;
+  canonicalConventionVersion: number | null;
+  currentSignVerified: boolean | null;
+  firmwareVersion: string | null;
+  deviceId: string | null;
+  declaredFirmwareConvention: string | null;
+  deviceContractConvention: string | null;
+  lastPacketBasis: string | null;
+  lastPacketInverted: boolean | null;
+  activeSource: string | null;
+  hardwarePresentationMode: boolean | null;
+  demoReplayEnabled: boolean | null;
+}
+
+export function parseDeploymentIdentity(raw: unknown): DeploymentIdentity | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const db = (d.database && typeof d.database === 'object' ? d.database : {}) as Record<string, unknown>;
+  const last = (d.last_packet_polarity && typeof d.last_packet_polarity === 'object' ? d.last_packet_polarity : {}) as Record<string, unknown>;
+  const migrations = Array.isArray(db.data_migrations) ? db.data_migrations : [];
+  return {
+    releaseId: str(d.release_id),
+    apiVersion: str(d.api_version),
+    hardwareConfigVersion: str(d.hardware_config_version),
+    codeSchemaVersion: num(d.code_schema_version),
+    dbSchemaVersion: num(db.recorded_schema_version),
+    dbCurrentConventionVersion: num(db.current_convention_version),
+    dataMigrations: migrations
+      .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object')
+      .map((m) => ({ name: str(m.name) ?? '?', appliedAt: str(m.applied_at) })),
+    canonicalConvention: str(d.canonical_current_convention),
+    canonicalConventionVersion: num(d.canonical_current_convention_version),
+    currentSignVerified: bool(d.current_sign_verified),
+    firmwareVersion: str(d.firmware_version),
+    deviceId: str(d.device_id),
+    declaredFirmwareConvention: str(d.declared_firmware_convention),
+    deviceContractConvention: str(d.device_contract_convention),
+    lastPacketBasis: str(last.basis),
+    lastPacketInverted: bool(last.inverted),
+    activeSource: str(d.active_source),
+    hardwarePresentationMode: bool(d.hardware_presentation_mode),
+    demoReplayEnabled: bool(d.demo_replay_enabled),
+  };
 }
 
 /** `backend_status` WebSocket message (sent once on connect). */
@@ -71,8 +128,17 @@ export interface BackendTelemetryPayload {
   pack_voltage?: number | null;
   pack_current?: number | null;
   power?: number | null;
+  raw_pack_current?: number | null;
+  raw_power?: number | null;
+  raw_bms_current?: number | null;
+  input_current_convention?: string | null;
+  current_sign_inverted?: boolean | null;
+  current_convention?: string | null;
   state_of_charge?: number | null;
   soc_status?: string;
+  soc_anchor?: string | null;
+  soc_calibrated?: boolean;
+  soc_unmonitored_s?: number;
   temperatures?: Record<string, number | null> | null;
   accelerometer?: Vec3Payload | null;
   gyroscope?: Vec3Payload | null;
@@ -92,6 +158,7 @@ export interface BackendTelemetryPayload {
     chg_mos?: boolean | null;
     dsg_mos?: boolean | null;
     cycles?: number | null;
+    current?: number | null;
     state?: string | null;
     protection_flags?: string[] | null;
     fault_code?: number | null;
@@ -145,6 +212,8 @@ export async function fetchBackendHealth(): Promise<BackendHealthSnapshot | null
       websocketClients: num(body.websocket_clients),
       mlStatus: str(body.ml_status),
       bmsStatus: str(body.bms_status),
+      hardwarePresentationMode: bool(body.hardware_presentation_mode),
+      deployment: parseDeploymentIdentity(body.deployment),
     };
   } catch {
     return null;
@@ -233,6 +302,20 @@ function bmsState(v: unknown): BmsState | null {
   return v === 'IDLE' || v === 'CHARGE' || v === 'DISCHARGE' ? v : null;
 }
 
+/** Why the backend has no SoC estimate (backend/app/telemetry/soc_service.py anchoring policy). */
+export function socUnavailableReason(status: string | undefined): string {
+  if (status === 'INVALIDATED_AFTER_GAP') return 'SoC not carried across a long gap without current; waiting for a DALY SoC or a full charge';
+  return 'SoC not initialised by the backend';
+}
+
+/** The anchor of the estimate, as the backend reports it. */
+export function socAnchorText(p: { soc_anchor?: string | null; soc_calibrated?: boolean; soc_unmonitored_s?: number }): string {
+  const gap = typeof p.soc_unmonitored_s === 'number' && p.soc_unmonitored_s > 0 ? `, ${Math.round(p.soc_unmonitored_s)} s without current since` : '';
+  if (p.soc_anchor === 'FULL_CHARGE') return p.soc_calibrated ? ` · anchored at full charge${gap}` : ` · full-charge anchor, uncalibrated${gap}`;
+  if (p.soc_anchor === 'BMS_SEED') return ` · seeded from the DALY SoC, uncalibrated${gap}`;
+  return '';
+}
+
 export function snapshotFromBackendPacket(
   p: BackendTelemetryPayload,
   hw: HardwareConfig,
@@ -267,11 +350,11 @@ export function snapshotFromBackendPacket(
   const socValue = num(p.state_of_charge);
   const soc: Measurement =
     socValue === null
-      ? unavailable('SoC not initialised by the backend')
+      ? unavailable(socUnavailableReason(p.soc_status))
       : measurement(
           socValue,
           isBackendSim ? 'SIMULATED' : 'ESTIMATED',
-          `${via}Backend coulomb counting on ${sources.pack} current`,
+          `${via}Backend coulomb counting on ${sources.pack} current${socAnchorText(p)}`,
           at
         );
 
@@ -538,7 +621,7 @@ export function fetchDatasetReplay(): Promise<unknown | null> {
   return getJson('/api/v1/ml/replay/timeline', 5000);
 }
 
-/** GET /api/v1/health/load-steps: load on/off steps with R = -dV/dI. */
+/** GET /api/v1/health/load-steps: load on/off steps with R = dV/dI (canonical current). */
 export function fetchLoadSteps(fromMs: number, toMs: number): Promise<unknown | null> {
   const q = new URLSearchParams({ from: String(Math.round(fromMs)), to: String(Math.round(toMs)) });
   return getJson(`/api/v1/health/load-steps?${q}`, 15000);

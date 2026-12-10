@@ -37,6 +37,7 @@ import {
   sensorFitted,
 } from '../config/hardware';
 import { fmt, isValidNumber } from '../lib/format';
+import { chargeComponentA, dischargeComponentA, isCharging, isDischarging } from '../lib/currentDirection';
 import type { Provenance, TelemetrySnapshot } from '../types/measurement';
 
 export type RuleState = 'PASS' | 'INFO' | 'WARNING' | 'CRITICAL' | 'NOT_EVALUATED';
@@ -209,11 +210,11 @@ function worst(...states: RuleState[]): RuleState {
   return states.reduce((a, b) => (rank(b) > rank(a) ? b : a));
 }
 
-/** Charging / discharging from the sign of the current outside the dead-band, else the DALY's state, else rest. */
+/** Charging / discharging from the sign of the canonical current (+ = charge) outside the dead-band, else the DALY's state, else rest. */
 export function packStateOf(current: number | null, bmsState: string | null, deadBand: number): PackState {
   if (ok(current)) {
-    if (current <= -deadBand) return 'CHARGE';
-    if (current >= deadBand) return 'DISCHARGE';
+    if (isCharging(current, deadBand)) return 'CHARGE';
+    if (isDischarging(current, deadBand)) return 'DISCHARGE';
   }
   if (bmsState === 'CHARGE' || bmsState === 'DISCHARGE') return bmsState;
   return 'REST';
@@ -532,7 +533,7 @@ function evaluate(
     }, 'temperature');
   }
 
-  // --- 6. current: discharge positive, charge negative; small steady current
+  // --- 6. current: canonical + = charge, - = discharge; small steady current
   {
     const dl = t.dischargeOverCurrentA;
     const cl = t.chargeOverCurrentA;
@@ -544,8 +545,8 @@ function evaluate(
       notEvaluated('CHARGE_OVER_CURRENT', 'Charge current', 'PACK', packId, limitLabel(cl), 'Pack current unavailable.', cl, 'current');
       notEvaluated('SMALL_CURRENT', 'Small steady current', 'PACK', packId, smallLabel, 'Pack current unavailable.', null, 'small_current');
     } else {
-      const dsg = Math.max(0, i);
-      const chg = Math.max(0, -i);
+      const dsg = dischargeComponentA(i);
+      const chg = chargeComponentA(i);
       const ds = levelFor(dl, dsg, levels.DISCHARGE_OVER_CURRENT);
       const cs = levelFor(cl, chg, levels.CHARGE_OVER_CURRENT);
       add({
