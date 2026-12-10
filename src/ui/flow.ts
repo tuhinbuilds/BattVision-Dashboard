@@ -2,6 +2,7 @@
 import { BUNDLED_HARDWARE } from '../config/hardware';
 import { fmt, isValidNumber } from '../lib/format';
 import type { BmsState, Measurement } from '../types/measurement';
+import { directionOf } from '../lib/currentDirection';
 
 export type Flow = 'discharge' | 'charge' | 'rest' | 'none';
 
@@ -14,14 +15,12 @@ export const FLOW_DEAD_BAND_A = BUNDLED_HARDWARE.usage.currentDeadBandA;
 export function flowOf(current: Measurement | null | undefined): Flow {
   const v = current?.value;
   if (!isValidNumber(v) || current?.stale) return 'none';
-  if (v >= FLOW_DEAD_BAND_A) return 'discharge';
-  if (v <= -FLOW_DEAD_BAND_A) return 'charge';
-  return 'rest';
+  return directionOf(v, FLOW_DEAD_BAND_A); // canonical: + = charge, - = discharge
 }
 
 /**
  * Words for the current: "Discharging · 5.12 A", "Charging · 1.20 A", "Idle". The direction
- * comes from the sign of the current (+ = discharge); with no current reading, from the BMS's
+ * comes from the sign of the current (+ = charge, - = discharge); with no current reading, from the BMS's
  * own state (IDLE / CHARGE / DISCHARGE). Nothing here names a load: a build without load
  * switching only knows that the pack is discharging.
  */

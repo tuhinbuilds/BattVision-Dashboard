@@ -102,7 +102,7 @@ export interface TelemetrySnapshot {
   unavailableReason: string | null;
 
   packVoltage: Measurement;
-  /** Positive = discharge, negative = charge. */
+  /** Canonical: positive = charge, negative = discharge (src/lib/currentDirection.ts). */
   packCurrent: Measurement;
   power: Measurement;
   /**

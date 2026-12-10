@@ -79,7 +79,8 @@ export function detectSessions(samples: SessionSample[], minDurationS = 60): Ses
   for (const s of samples) {
     // a wall-clock gap always breaks a session (link loss, pause)
     if (prev && (s.t - prev.t) / 1000 > SESSION_BREAK_GAP_S) close();
-    const kind = isValidNumber(s.i) && s.i > SESSION_CURRENT_THRESHOLD_A ? 'DISCHARGE' : isValidNumber(s.i) && s.i < -SESSION_CURRENT_THRESHOLD_A ? 'CHARGE' : null;
+    // canonical current: + = charge, - = discharge
+    const kind = isValidNumber(s.i) && s.i > SESSION_CURRENT_THRESHOLD_A ? 'CHARGE' : isValidNumber(s.i) && s.i < -SESSION_CURRENT_THRESHOLD_A ? 'DISCHARGE' : null;
     if (cur && kind && kind !== cur.type) close();
     if (!cur && kind) {
       const c = clock(s);
