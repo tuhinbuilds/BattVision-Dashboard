@@ -151,8 +151,8 @@ function run(inputs: CaseInput[], startMs = TA): RuleResult[][] {
 const held = (input: CaseInput, seconds = 12): RuleResult[][] => run(Array.from({ length: seconds + 1 }, () => input));
 
 describe('required alert behaviour', () => {
-  const rest = (v: number) => ({ pack_current: 0.1, groups: [v, 3.4, 3.4, 3.4], bms_cells: null });
-  const charging = (v: number) => ({ pack_current: -3, groups: [v, 3.55, 3.55, 3.55], bms_cells: null, pack_voltage: 14.3 });
+  const rest = (v: number) => ({ pack_current: -0.1, groups: [v, 3.4, 3.4, 3.4], bms_cells: null });
+  const charging = (v: number) => ({ pack_current: 3, groups: [v, 3.55, 3.55, 3.55], bms_cells: null, pack_voltage: 14.3 });
 
   it('while charging, 3.60-3.67 V is the top of charge (info), never an alert', () => {
     const rules = held(charging(3.62)).at(-1)!;
@@ -277,9 +277,9 @@ describe('alert lifecycle details', () => {
 describe('alert peak', () => {
   it('keeps the worst value seen (lowest for under-voltage)', () => {
     const cur = (v: number) => evaluateRules(snapshotOf({ pack_current: v }), hw, { nowMs: TA });
-    let alerts = advanceAlerts([], cur(16), TA, 'DEMO');
-    alerts = advanceAlerts(alerts, cur(17.5), TA + 1, 'DEMO');
-    alerts = advanceAlerts(alerts, cur(16.5), TA + 2, 'DEMO');
+    let alerts = advanceAlerts([], cur(-16), TA, 'DEMO');
+    alerts = advanceAlerts(alerts, cur(-17.5), TA + 1, 'DEMO');
+    alerts = advanceAlerts(alerts, cur(-16.5), TA + 2, 'DEMO');
     expect(alerts.find((a) => a.ruleId === 'DISCHARGE_OVER_CURRENT')).toMatchObject({ peakValue: 17.5, lastValue: 16.5 });
     const uv = (v: number) => evaluateRules(snapshotOf({ groups: [v, 3.2, 3.2, 3.2], bms_cells: null }), hw, { nowMs: TA });
     let low = advanceAlerts([], uv(2.95), TA, 'DEMO');

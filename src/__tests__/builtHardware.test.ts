@@ -24,7 +24,7 @@ describe('a real packet from firmware bv-can-imu-1.2', () => {
     expect(s.deviceId).toBe('bv-esp32s3-can-01');
     expect(s.at).toBe(T0); // no timestamp in the packet: the receive time is used
     expect(s.packVoltage).toMatchObject({ value: 13.3, provenance: 'MEASURED' });
-    expect(s.packCurrent).toMatchObject({ value: -0.2, provenance: 'MEASURED' }); // negative = charge
+    expect(s.packCurrent).toMatchObject({ value: -0.2, provenance: 'MEASURED' }); // canonical: negative = discharge
     expect(s.power.value).toBe(-2.66);
     for (const m of [s.packVoltage, s.packCurrent, s.power, ...s.groupVoltages, ...s.temperatures]) {
       expect(m.source).toContain('DALY');
@@ -63,7 +63,9 @@ describe('a real packet from firmware bv-can-imu-1.2', () => {
     ]);
     expect(rules.find((r) => r.id === 'TEMP_PACK')).toMatchObject({ name: 'Pack temperature (BMS probes)', observed: 26, target: { kind: 'PROBE', id: 'T4' }, packState: 'REST' });
     expect(rules.find((r) => r.id === 'CELL_OVER_VOLTAGE')!.bmsTripLabel).toBe('3.65\u00a0V');
-    expect(rules.find((r) => r.id === 'CHARGE_OVER_CURRENT')!.observed).toBeCloseTo(0.2, 6);
+    // -0.2 A is a small discharge (canonical): the discharge rule sees 0.2 A, the charge rule 0 A
+    expect(rules.find((r) => r.id === 'DISCHARGE_OVER_CURRENT')!.observed).toBeCloseTo(0.2, 6);
+    expect(rules.find((r) => r.id === 'CHARGE_OVER_CURRENT')!.observed).toBe(0);
   });
 
   it('Live lists only the sensors of the build: MPU6050, the four probes and the DALY, all reporting', () => {

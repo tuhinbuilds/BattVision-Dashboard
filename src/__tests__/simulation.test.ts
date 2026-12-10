@@ -32,8 +32,8 @@ describe('simulator profiles (4S3P)', () => {
 
   it('Bench idle draws about 0.3 A (electronics only)', () => {
     const { last } = runSim({ profile: 'BENCH_IDLE', steps: 30 });
-    expect(last.packCurrent).toBeGreaterThan(0.27);
-    expect(last.packCurrent).toBeLessThan(0.33);
+    expect(last.packCurrent).toBeLessThan(-0.27); // canonical: - = discharge
+    expect(last.packCurrent).toBeGreaterThan(-0.33);
     expect(last.loadOn).toBe(false);
   });
 
@@ -42,9 +42,9 @@ describe('simulator profiles (4S3P)', () => {
     const expected = last.packVoltage / hw.loadBank.resistanceOhm + hw.loadBank.idleCurrentA;
     expect(last.loadOn).toBe(false); // nothing in this build switches a load
     expect(runSim({ profile: 'LOAD_DISCHARGE', steps: 3, hw: designHw }).last.loadOn).toBe(true); // the design does
-    expect(Math.abs(last.packCurrent - expected)).toBeLessThan(0.05);
-    expect(last.packCurrent).toBeGreaterThan(4.8);
-    expect(last.packCurrent).toBeLessThan(5.8);
+    expect(Math.abs(-last.packCurrent - expected)).toBeLessThan(0.05); // canonical: discharge is negative
+    expect(last.packCurrent).toBeLessThan(-4.8);
+    expect(last.packCurrent).toBeGreaterThan(-5.8);
     expect(last.packVoltage).toBeGreaterThan(12);
     expect(last.packVoltage).toBeLessThan(13.4);
   });
@@ -54,17 +54,17 @@ describe('simulator profiles (4S3P)', () => {
     expect(Math.max(...frames.map((f) => Math.abs(f.packCurrent)))).toBeLessThan(hw.thresholds.dischargeOverCurrentA.warning);
   });
 
-  it('CC-CV charge: -5 A up to 14.6 V, taper to 0.25 A, then stop at 100 %', () => {
+  it('CC-CV charge: +5 A up to 14.6 V, taper to 0.25 A, then stop at 100 %', () => {
     const { frames, last } = runSim({ profile: 'CC_CV_CHARGE', steps: 1500, timeAccel: 60 });
     const phases = [...new Set(frames.map((f) => f.phase))];
     expect(phases).toEqual(['CHARGE_CC', 'CHARGE_CV', 'CHARGE_COMPLETE']);
 
     const cc = frames.filter((f) => f.phase === 'CHARGE_CC');
-    expect(cc.every((f) => Math.abs(f.packCurrent + hw.charger.currentA) < 0.03)).toBe(true);
+    expect(cc.every((f) => Math.abs(f.packCurrent - hw.charger.currentA) < 0.03)).toBe(true); // + = charge
 
     const cv = frames.filter((f) => f.phase === 'CHARGE_CV');
     expect(cv.every((f) => Math.abs(f.packVoltage - hw.charger.voltageV) < 0.002)).toBe(true);
-    expect(cv.every((f) => f.packCurrent < 0 && Math.abs(f.packCurrent) <= hw.charger.currentA + 0.03)).toBe(true);
+    expect(cv.every((f) => f.packCurrent > 0 && Math.abs(f.packCurrent) <= hw.charger.currentA + 0.03)).toBe(true);
     // the taper only ever goes down
     const mags = cv.map((f) => Math.abs(f.packCurrent));
     expect(mags[mags.length - 1]).toBeLessThan(mags[0]);

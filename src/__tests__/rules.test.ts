@@ -24,7 +24,7 @@ const packet = (over: Partial<BackendTelemetryPayload> = {}): BackendTelemetryPa
   timestamp: new Date(T0).toISOString(),
   source: 'SERIAL_HARDWARE',
   pack_voltage: 13.2,
-  pack_current: 5.1,
+  pack_current: -5.1,
   state_of_charge: 80,
   temperatures: { 'TEMP-01': 30, 'TEMP-02': 31, 'TEMP-03': 29, 'TEMP-04': 27 },
   accelerometer: { x: 0.001, y: 0.002, z: 1.001 },
@@ -48,20 +48,21 @@ const snap = (over: Partial<BackendTelemetryPayload> = {}, cfg = hw) =>
 const evaluate = (over: Partial<BackendTelemetryPayload> = {}, cfg = hw): RuleResult[] => evaluateRules(snap(over, cfg), cfg, { nowMs: T0 });
 const rule = (rules: RuleResult[], id: string): RuleResult => rules.find((r) => r.id === id)!;
 const state = (rules: RuleResult[], id: string): string => rules.find((r) => r.id === id)?.state ?? 'MISSING';
-const REST = { pack_current: 0.1 };
-const CHARGING = { pack_current: -3 };
+const REST = { pack_current: -0.1 };
+const CHARGING = { pack_current: 3 };
 
 describe('pack state from the sign of the current', () => {
-  it('charging below -0.3 A, discharging above +0.3 A, else the DALY state, else rest', () => {
-    expect(packStateOf(-0.3, null, 0.3)).toBe('CHARGE');
-    expect(packStateOf(0.3, null, 0.3)).toBe('DISCHARGE');
+  it('canonical current (+ = charge): charging from +0.3 A, discharging from -0.3 A, else the DALY state, else rest', () => {
+    expect(packStateOf(0.3, null, 0.3)).toBe('CHARGE');
+    expect(packStateOf(-0.3, null, 0.3)).toBe('DISCHARGE');
     expect(packStateOf(0.29, null, 0.3)).toBe('REST');
+    expect(packStateOf(-0.29, null, 0.3)).toBe('REST');
     expect(packStateOf(0.1, 'CHARGE', 0.3)).toBe('CHARGE');
     expect(packStateOf(null, 'IDLE', 0.3)).toBe('REST');
   });
 
   it('the DALY state decides inside the dead-band', () => {
-    const r = rule(evaluate(cells([3.62, 3.55, 3.55, 3.55], { pack_current: 0.1, bms: { ...BMS, cell_voltages: [3.62, 3.55, 3.55, 3.55], state: 'CHARGE' } })), 'CELL_OVER_VOLTAGE');
+    const r = rule(evaluate(cells([3.62, 3.55, 3.55, 3.55], { pack_current: -0.1, bms: { ...BMS, cell_voltages: [3.62, 3.55, 3.55, 3.55], state: 'CHARGE' } })), 'CELL_OVER_VOLTAGE');
     expect(r).toMatchObject({ state: 'INFO', packState: 'CHARGE' });
   });
 });
@@ -207,15 +208,15 @@ describe('5. temperatures (BMS probes T1-T4)', () => {
 
 describe('6. current', () => {
   it('discharge: warning above 15 A, critical from 18 A; charge: warning above 5 A, critical from 8 A', () => {
-    expect(state(evaluate({ pack_current: 15 }), 'DISCHARGE_OVER_CURRENT')).toBe('PASS');
-    expect(state(evaluate({ pack_current: 15.1 }), 'DISCHARGE_OVER_CURRENT')).toBe('WARNING');
-    expect(state(evaluate({ pack_current: 18 }), 'DISCHARGE_OVER_CURRENT')).toBe('CRITICAL');
-    expect(rule(evaluate({ pack_current: 18 }), 'DISCHARGE_OVER_CURRENT').bmsTripLabel).toBe('20.0 A');
-    expect(state(evaluate({ pack_current: -5 }), 'CHARGE_OVER_CURRENT')).toBe('PASS');
-    expect(state(evaluate({ pack_current: -5.1 }), 'CHARGE_OVER_CURRENT')).toBe('WARNING');
-    expect(state(evaluate({ pack_current: -8 }), 'CHARGE_OVER_CURRENT')).toBe('CRITICAL');
-    expect(rule(evaluate({ pack_current: -8 }), 'CHARGE_OVER_CURRENT').bmsTripLabel).toBe('10.0 A');
-    expect(state(evaluate({ pack_current: -8 }), 'DISCHARGE_OVER_CURRENT')).toBe('PASS');
+    expect(state(evaluate({ pack_current: -15 }), 'DISCHARGE_OVER_CURRENT')).toBe('PASS');
+    expect(state(evaluate({ pack_current: -15.1 }), 'DISCHARGE_OVER_CURRENT')).toBe('WARNING');
+    expect(state(evaluate({ pack_current: -18 }), 'DISCHARGE_OVER_CURRENT')).toBe('CRITICAL');
+    expect(rule(evaluate({ pack_current: -18 }), 'DISCHARGE_OVER_CURRENT').bmsTripLabel).toBe('20.0 A');
+    expect(state(evaluate({ pack_current: 5 }), 'CHARGE_OVER_CURRENT')).toBe('PASS');
+    expect(state(evaluate({ pack_current: 5.1 }), 'CHARGE_OVER_CURRENT')).toBe('WARNING');
+    expect(state(evaluate({ pack_current: 8 }), 'CHARGE_OVER_CURRENT')).toBe('CRITICAL');
+    expect(rule(evaluate({ pack_current: 8 }), 'CHARGE_OVER_CURRENT').bmsTripLabel).toBe('10.0 A');
+    expect(state(evaluate({ pack_current: 8 }), 'DISCHARGE_OVER_CURRENT')).toBe('PASS');
   });
 
   it('0.3-0.5 A flowing steadily for 10 min is an info note (small load or sensor offset?)', () => {
@@ -295,16 +296,16 @@ describe('debounce and hysteresis', () => {
   };
 
   it('current needs 10 s; a 9 s burst never raises', () => {
-    const burst = series([...Array.from({ length: 9 }, () => ({ pack_current: 16 })), { pack_current: 5 }]);
+    const burst = series([...Array.from({ length: 9 }, () => ({ pack_current: -16 })), { pack_current: -5 }]);
     expect(burst.every((rs) => state(rs, 'DISCHARGE_OVER_CURRENT') === 'PASS')).toBe(true);
-    const hold = series(Array.from({ length: 11 }, () => ({ pack_current: 16 })));
+    const hold = series(Array.from({ length: 11 }, () => ({ pack_current: -16 })));
     expect(state(hold[9], 'DISCHARGE_OVER_CURRENT')).toBe('PASS');
     expect(rule(hold[9], 'DISCHARGE_OVER_CURRENT').pendingLabel).toBe('warning in 1 s');
     expect(state(hold[10], 'DISCHARGE_OVER_CURRENT')).toBe('WARNING');
   });
 
   it('a raised level drops at once when the value is well clear', () => {
-    const out = series([...Array.from({ length: 11 }, () => ({ pack_current: 16 })), { pack_current: 5 }]);
+    const out = series([...Array.from({ length: 11 }, () => ({ pack_current: -16 })), { pack_current: -5 }]);
     expect(state(out[11], 'DISCHARGE_OVER_CURRENT')).toBe('PASS');
   });
 

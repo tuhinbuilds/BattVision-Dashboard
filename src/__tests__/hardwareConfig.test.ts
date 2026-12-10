@@ -121,7 +121,10 @@ describe('hardware config (single source of truth)', () => {
     expect(hw.bms.interface).toMatch(/CAN/);
     expect(hw.bms.interface).toMatch(/250 kbit\/s/);
     expect(hw.bms.currentSign.verified).toBe(false);
-    expect(hw.bms.currentSign.note).toMatch(/unverified/i);
+    expect(hw.bms.currentSign.convention).toBe('POSITIVE_CHARGE_NEGATIVE_DISCHARGE');
+    expect(hw.bms.currentSign.conventionVersion).toBe(2);
+    expect(hw.bms.currentSign.deviceContracts.find((c) => c.deviceId === 'bv-esp32s3-can-01')?.inputConvention).toBe('POSITIVE_CHARGE_NEGATIVE_DISCHARGE');
+    expect(hw.bms.currentSign.deviceContracts.find((c) => c.deviceId === 'BV-ESP32-01')?.inputConvention).toBe('POSITIVE_DISCHARGE_NEGATIVE_CHARGE');
     expect(hw.controller.gpio).toEqual({ can_tx: 17, can_rx: 18, i2c_sda: 8, i2c_scl: 9 });
     expect(Object.keys(hw.controller.gpioUnused)).toEqual(
       expect.arrayContaining(['onewire', 'load_mosfet_gate', 'buzzer', 'ws2812b', 'daly_uart_tx', 'daly_uart_rx'])
