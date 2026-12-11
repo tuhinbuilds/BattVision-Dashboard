@@ -14,6 +14,7 @@ import { LifeLine } from '../health/LifeLine';
 import { LifeRing } from '../health/LifeRing';
 import { parseReference } from '../health/model';
 import { ModelCardPanel, TestList, WearPanel } from '../health/Panels';
+import { ReferencePresentationPanel } from '../health/ReferencePresentationPanel';
 import { sohTests, useHealthSummary } from '../health/summary';
 import { TestBay } from '../health/TestBay';
 import { useWear } from '../health/useWear';
@@ -77,14 +78,18 @@ function LiveHealthRoute({ onShowLab }: { onShowLab: (() => void) | null }) {
   // this build, so it has neither. Past tests stay listed below.
   const noLoadBank = !hw.loadBank.fitted;
   const manual = noLoadBank && mode === 'HARDWARE';
-  const canStart = manual ? reachable : !noLoadBank && (mode === 'DEMO' || reachable);
   const model = summary.model;
+  const presMode = mode === 'HARDWARE' && model.hardwarePresentationMode;
+  const refDemo = mode === 'HARDWARE' && model.isReferenceFallback ? model.referenceDemo : null;
+  const canStart = !presMode && (manual ? reachable : !noLoadBank && (mode === 'DEMO' || reachable));
 
   const line =
     mode === 'DEMO'
       ? noLoadBank
         ? 'Simulated pack. SoH needs a capacity test, which DEMO cannot run without load switching; RUL needs a model. Both stay empty.'
         : 'Simulated pack. SoH appears only after a simulated capacity test; RUL needs a model, so it stays empty.'
+      : refDemo
+      ? `HARDWARE presentation mode: genuine pack telemetry & EFC below, with deployed SoH/RUL models evaluated on held-out Severson cell ${refDemo.cellId}.`
       : reachable
       ? 'This pack: the model estimates SoH and RUL from the first cycle observation, with its stage and confidence. Measured capacity (manual test or full charge → cut-off) is shown beside it.'
       : 'Backend not connected: the pack’s cycles, observations, labels and the model live on the Raspberry Pi.';
@@ -111,7 +116,15 @@ function LiveHealthRoute({ onShowLab }: { onShowLab: (() => void) | null }) {
               onClick={() => openBay('checklist')}
               disabled={!canStart || !handlers}
               aria-describedby={noLoadBank ? 'o-noload' : undefined}
-              title={noLoadBank && !manual ? LOAD_BANK_NOT_FITTED : canStart ? undefined : 'Needs the backend: the Pi runs the test'}
+              title={
+                presMode
+                  ? 'Capacity tests are disabled while BV_HARDWARE_PRESENTATION=1 is active'
+                  : noLoadBank && !manual
+                  ? LOAD_BANK_NOT_FITTED
+                  : canStart
+                  ? undefined
+                  : 'Needs the backend: the Pi runs the test'
+              }
             >
               {manual ? 'Start manual capacity test' : 'Start capacity test'}
             </button>
@@ -119,7 +132,9 @@ function LiveHealthRoute({ onShowLab }: { onShowLab: (() => void) | null }) {
         </div>
         {noLoadBank && !running && (
           <p className="o-health2__noload" id="o-noload" role="note">
-            {manual
+            {presMode
+              ? 'Hardware presentation mode active (BV_HARDWARE_PRESENTATION=1): capacity-test actions are paused to protect live telemetry; real pack usage & EFC remain unaffected.'
+              : manual
               ? `No load switching in this build: a manual test sends no LOAD ON. Connect the resistor load yourself; the Pi integrates Ah until the lowest group reaches ${hw.usage.manualTestEndCellV} V or the BMS switches discharge off.`
               : LOAD_BANK_NOT_FITTED}
           </p>
@@ -147,20 +162,34 @@ function LiveHealthRoute({ onShowLab }: { onShowLab: (() => void) | null }) {
         <div className="o-life__line">
           <div className="o-life__linehead">
             <h2 className="o-face__title">Capacity over life</h2>
-            <span className="o-face__meta">SoH against cycles · {lineTests.length ? `${lineTests.length} test${lineTests.length === 1 ? '' : 's'}` : 'no tests yet'}</span>
+            <span className="o-face__meta">
+              {refDemo
+                ? `SoH against cycles · Reference demo (${refDemo.cellId} · calibrated on ${refDemo.calibrationLabels.length} checkpoints)`
+                : `SoH against cycles · ${lineTests.length ? `${lineTests.length} test${lineTests.length === 1 ? '' : 's'}` : 'no tests yet'}`}
+            </span>
           </div>
-          <LifeLine tests={lineTests} reference={REFERENCE} projection={model.projection} nowCycle={nowCycle} />
+          <LifeLine tests={lineTests} reference={REFERENCE} projection={model.projection} referenceDemo={refDemo} nowCycle={nowCycle} />
           <ul className="o-life__legend">
             <li><i className="o-key o-key--pt" />{mode === 'DEMO' ? 'Capacity test (simulated)' : 'Capacity test (measured)'}</li>
             {REFERENCE && <li data-status={REFERENCE.status}><i className="o-key o-key--ref" />{REFERENCE.label}</li>}
-            <li data-off={!model.projection || undefined}>
-              <i className="o-key o-key--band" />
-              {model.projection ? `Projection by ${model.card ? `${model.card.name} ${model.card.version}` : 'the model'} with its uncertainty band` : 'Projection and band: appear once a model provides them'}
-            </li>
+            {refDemo && (
+              <>
+                <li><i className="o-key o-key--refactual" />Reference measured SoH ({refDemo.cellId})</li>
+                <li><i className="o-key o-key--band" />Calibrated model prediction ({refDemo.cellId})</li>
+              </>
+            )}
+            {!refDemo && (
+              <li data-off={!model.projection || undefined}>
+                <i className="o-key o-key--band" />
+                {model.projection ? `Projection by ${model.card ? `${model.card.name} ${model.card.version}` : 'the model'} with its uncertainty band` : 'Projection and band: appear once a model provides them'}
+              </li>
+            )}
             <li><i className="o-key o-key--eol" />End of life at 80 %</li>
           </ul>
         </div>
       </section>
+
+      {refDemo && <ReferencePresentationPanel model={model} refDemo={refDemo} />}
 
       <PackUsagePanel usage={usage} />
 

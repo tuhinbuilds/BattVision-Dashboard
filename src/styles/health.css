@@ -453,3 +453,48 @@ button.o-tests__row:focus-visible { outline: none; box-shadow: var(--focus-ring)
 .o-usage__trend circle { fill: var(--fg-0); }
 .o-usage__trend-watch { stroke: var(--ion); stroke-dasharray: 3 3; stroke-width: 1; }
 .o-usage__trend-warn { stroke: var(--ember); stroke-dasharray: 3 3; stroke-width: 1; }
+
+/* Hardware presentation reference fallback indicators and lifecycle charts */
+.o-refbadge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid rgba(230, 154, 66, 0.55);
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-style: normal;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #e69a42;
+  background: rgba(230, 154, 66, 0.08);
+  vertical-align: middle;
+}
+.o-key--refactual { width: 18px; height: 2px; background: #78c9eb; }
+.o-lifeline__refdemo-act { fill: none; stroke: #78c9eb; stroke-width: 1.8; stroke-opacity: 0.85; }
+.o-lifeline__refdemo-pt circle { fill: var(--ink-0); stroke: #e69a42; stroke-width: 2; }
+.o-lifeline__refdemo-now line { stroke: #e69a42; stroke-width: 1; stroke-dasharray: 3 3; }
+.o-lifeline__refdemo-now text { fill: #e69a42; font-family: var(--font-mono); font-size: 11px; }
+
+.o-refdemo { display: grid; gap: var(--s-6); margin-bottom: var(--s-6); }
+.o-refdemo__banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2) var(--s-3);
+  padding: 10px 14px;
+  border: 1px solid rgba(230, 154, 66, 0.45);
+  border-radius: var(--r-2);
+  background: rgba(230, 154, 66, 0.06);
+  font-size: var(--text-12);
+  color: var(--fg-1);
+}
+.o-refdemo__banner p { margin: 0; flex: 1 1 320px; }
+.o-refdemo__dual { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-6); }
+.o-refdemo__meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-6); align-items: start; }
+.o-refchart__marker { stroke: #e69a42; stroke-width: 1.2; stroke-dasharray: 3 3; }
+
+@media (max-width: 960px) {
+  .o-refdemo__dual,
+  .o-refdemo__meta { grid-template-columns: minmax(0, 1fr); }
+}

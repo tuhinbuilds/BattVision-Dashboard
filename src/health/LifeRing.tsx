@@ -47,7 +47,7 @@ interface Props {
 
 export const LifeRing = memo(function LifeRing({ summary, tests }: Props) {
   const uid = useId().replace(/:/g, '');
-  const { soh, rul, basis, eol, errors, model, measured } = summary;
+  const { soh, rul, basis, eol, errors, model, measured, isReferenceFallback } = summary;
   // Model 2.0.0 states the stage, its tier and its measured band; an older card only its error.
   const staged = basis === 'MODEL' && model.stage !== null;
   const sohError = staged ? sohEstimateText(model) : basis === 'MODEL' || basis === 'REPLAY' ? sohErrorText(errors.soh) : null;
@@ -62,31 +62,35 @@ export const LifeRing = memo(function LifeRing({ summary, tests }: Props) {
   for (let p = MIN; p <= MAX; p += 2) ticks.push({ pct: p, major: p % 10 === 0 });
   const latestId = summary.test?.testId ?? null;
 
+  const refCell = model.referenceDemo?.cellId ?? 'Severson';
   const basisText =
     basis === 'TEST'
       ? soh.provenance === 'SIMULATED'
         ? 'Simulated capacity test'
         : 'Measured by capacity test'
       : basis === 'MODEL'
-      ? `Estimated for this pack${sohError ? ` · ${sohError}` : ''}`
+      ? isReferenceFallback
+        ? `Reference demo · ${refCell}${sohError ? ` · ${sohError}` : ''}`
+        : `Estimated for this pack${sohError ? ` · ${sohError}` : ''}`
       : basis === 'REPLAY'
       ? `Predicted SoH · ${soh.source}${sohError ? ` · ${sohError}` : ''}`
       : soh.source;
   // Inside the dial only short words fit (its inner circle is ~70 % of the ring's width); the
   // error figures and reasons go in the notes right under it, so nothing runs over the arc.
   const centreBasis =
-    basis === 'TEST' ? basisText : basis === 'MODEL' ? 'Estimated for this pack' : basis === 'REPLAY' ? 'Predicted SoH · simulated replay' : null;
+    basis === 'TEST' ? basisText : basis === 'MODEL' ? (isReferenceFallback ? `Reference demo · ${refCell}` : 'Estimated for this pack') : basis === 'REPLAY' ? 'Predicted SoH · simulated replay' : null;
   const rulValid = isValidNumber(rul.value);
   const notes: string[] = [];
   if (sohError) notes.push(`SoH ${sohError}`);
   if (!centreBasis) notes.push(`SoH: ${soh.source}`);
+  if (isReferenceFallback) notes.push(`Reference source: held-out cell ${refCell} · physical pack not yet calibrated`);
   if (basis === 'MODEL' && measured) notes.push(`Measured ${fmt(measured.soh.value, '%', 1)} · ${measured.text}`);
   notes.push(rulValid ? `RUL ${staged ? `indicative · ${rulEstimateText(model)}` : rulErrorText(errors.rul)}` : `RUL: ${rul.source}`);
   const when = summary.test ? new Date(summary.test.endedAt ?? summary.test.startedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : null;
 
   return (
     <>
-    <figure className="o-ring" data-basis={basis} data-p={soh.provenance} data-eol={below || undefined}>
+    <figure className="o-ring" data-basis={basis} data-p={soh.provenance} data-eol={below || undefined} data-ref={isReferenceFallback || undefined}>
       <svg viewBox={`0 0 ${SIZE} ${SIZE}`} role="img" aria-label={has ? `State of health ${v.toFixed(1)} percent, ${basisText}` : `State of health unavailable: ${basisText}`}>
         <defs>
           <pattern id={`${uid}-hatch`} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">

@@ -10,12 +10,14 @@ import { memo, useMemo, useRef } from 'react';
 import { isValidNumber } from '../lib/format';
 import { testCycle, type CapacityTestRecord } from '../services/capacityTest';
 import { useWidth } from '../ui/hooks';
-import { EOL_SOH_PCT, projectionEol, type Projection, type ReferenceCurve } from './model';
+import { EOL_SOH_PCT, projectionEol, type Projection, type ReferenceCurve, type ReferenceDemo } from './model';
 
 interface Props {
   tests: CapacityTestRecord[];
   reference: ReferenceCurve | null;
   projection: Projection | null;
+  /** Optional held-out Severson trace + model curve in hardware presentation mode. */
+  referenceDemo?: ReferenceDemo | null;
   /** Current cycle position (for the "now" marker), if known. */
   nowCycle: number | null;
   height?: number;
@@ -31,7 +33,7 @@ function niceStep(span: number): number {
   return [1, 2, 2.5, 5, 10].map((m) => m * p).find((s) => s >= raw) ?? raw;
 }
 
-export const LifeLine = memo(function LifeLine({ tests, reference, projection, nowCycle, height = 300 }: Props) {
+export const LifeLine = memo(function LifeLine({ tests, reference, projection, referenceDemo = null, nowCycle, height = 300 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const width = useWidth(ref, 640);
   const points = useMemo(
@@ -42,11 +44,13 @@ export const LifeLine = memo(function LifeLine({ tests, reference, projection, n
     [tests]
   );
   const eol = projection ? projectionEol(projection) : null;
+  const demoPts = referenceDemo?.timeline ?? [];
 
   const xMax = Math.max(
     100,
     reference ? reference.points[reference.points.length - 1][0] : 0,
     projection ? projection.cycles[projection.cycles.length - 1] : 0,
+    demoPts.length ? demoPts[demoPts.length - 1].cycle : 0,
     ...points.map((p) => p.x * 1.25),
     nowCycle !== null ? nowCycle * 1.25 : 0
   );
@@ -61,6 +65,8 @@ export const LifeLine = memo(function LifeLine({ tests, reference, projection, n
   for (let c = 0; c <= xMax + 1e-9; c += step) xTicks.push(c);
 
   const refPath = reference ? line(reference.points.map((p) => p[0]), reference.points.map((p) => p[1])) : null;
+  const demoActualPath = demoPts.length >= 2 ? line(demoPts.map((p) => p.cycle), demoPts.map((p) => p.actualSohPct)) : null;
+  const demoPredPath = demoPts.length >= 2 ? line(demoPts.map((p) => p.cycle), demoPts.map((p) => p.calibratedSohPct)) : null;
   const band = projection
     ? `${line(projection.cycles, projection.hi)}L${[...projection.cycles].reverse().map((c, k) => `${sx(c).toFixed(1)} ${sy(projection.lo[projection.lo.length - 1 - k]).toFixed(1)}`).join('L')}Z`
     : null;
@@ -102,6 +108,22 @@ export const LifeLine = memo(function LifeLine({ tests, reference, projection, n
         {/* reference (dashed, never this pack) */}
         {refPath && <path d={refPath} className="o-lifeline__ref" data-status={reference?.status} />}
 
+        {/* hardware presentation reference demo trajectory (when pack history unavailable) */}
+        {demoActualPath && <path d={demoActualPath} className="o-lifeline__refdemo-act" />}
+        {demoPredPath && <path d={demoPredPath} className="o-lifeline__proj" />}
+        {referenceDemo?.calibrationLabels.map((lbl) => (
+          <g key={`ref-lbl-${lbl.cycle}`} className="o-lifeline__refdemo-pt">
+            <circle cx={sx(lbl.cycle)} cy={sy(lbl.measuredSohPct)} r={4} />
+            <title>{`Reference calibration label cycle ${lbl.cycle}: measured ${lbl.measuredSohPct.toFixed(1)} %, calibrated model ${lbl.calibratedSohPct.toFixed(1)} %`}</title>
+          </g>
+        ))}
+        {referenceDemo && (
+          <g className="o-lifeline__refdemo-now">
+            <line x1={sx(referenceDemo.currentCycle)} x2={sx(referenceDemo.currentCycle)} y1={PAD.t} y2={height - PAD.b} />
+            <text x={sx(referenceDemo.currentCycle) + 4} y={PAD.t + 10}>ref c.{referenceDemo.currentCycle}</text>
+          </g>
+        )}
+
         {/* the model: band, line and EoL crossing, all from one projection */}
         {band && <path d={band} className="o-lifeline__band" filter="url(#o-band-soft)" />}
         {projPath && <path d={projPath} className="o-lifeline__proj" />}
@@ -133,7 +155,7 @@ export const LifeLine = memo(function LifeLine({ tests, reference, projection, n
             <title>{`${t.testId}: ${y.toFixed(1)} % at cycle ${x.toFixed(1)}`}</title>
           </g>
         ))}
-        {!points.length && (
+        {!points.length && !referenceDemo && (
           <text x={PAD.l + iw / 2} y={sy(72)} textAnchor="middle" className="o-lifeline__empty">No capacity test on this chart yet</text>
         )}
       </svg>

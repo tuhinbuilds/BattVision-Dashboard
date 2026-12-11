@@ -81,6 +81,8 @@ export interface HealthSummary {
   model: ModelInfo;
   /** The model's stated errors, shown wherever a model SoH or RUL is shown. */
   errors: ModelErrors;
+  /** True when BV_HARDWARE_PRESENTATION=1 provides held-out reference model inference. */
+  isReferenceFallback?: boolean;
 }
 
 /** Tests that may set the SoH in this mode: completed, with a SoH, and of the right kind. */
@@ -116,27 +118,30 @@ export function summarise(history: CapacityTestRecord[], mode: 'DEMO' | 'HARDWAR
   const modelName = model.card ? `${model.card.name} ${model.card.version}` : 'the model';
   const rulValue = eol ? eol.rul : model.rulCycles;
   const errors = model.card?.errors ?? NO_ERRORS;
+  const isRef = mode === 'HARDWARE' && model.isReferenceFallback;
+  const refTag = model.referenceDemo ? `Reference demo · cell ${model.referenceDemo.cellId}` : 'Reference demo · Severson held-out cell';
   const rul: Measurement =
     isValidNumber(rulValue)
-      ? measurement(rulValue, 'ESTIMATED', `Projected by ${modelName} to SoH 80 %`, Date.now())
+      ? measurement(rulValue, 'ESTIMATED', isRef ? `${refTag} · projected by ${modelName} to SoH 80 %` : `Projected by ${modelName} to SoH 80 %`, Date.now())
       : unavailable(model.status === 'DEPLOYED' ? `${modelName} gives no RUL yet` : model.status === 'UNKNOWN' ? 'Model status unknown' : 'Model not deployed');
   const measured = measuredFrom(mode === 'HARDWARE' ? usage : null, latest);
   // Our pack's estimate comes first (HARDWARE); DEMO has no model, so its estimate is never set.
   if (mode === 'HARDWARE' && isValidNumber(model.sohPct)) {
-    return { soh: measurement(model.sohPct, 'ESTIMATED', `Estimated by ${modelName} from this pack's cycle observations`, Date.now()), measured, rul, basis: 'MODEL', test: null, eol, model, errors };
+    const src = isRef ? `${refTag} · estimated by ${modelName}` : `Estimated by ${modelName} from this pack's cycle observations`;
+    return { soh: measurement(model.sohPct, 'ESTIMATED', src, Date.now()), measured, rul, basis: 'MODEL', test: null, eol, model, errors, isReferenceFallback: isRef };
   }
   if (measured) {
     const test = latest && measured.soh.at === (latest.endedAt ?? latest.startedAt) ? latest : null;
-    return { soh: measured.soh, measured, rul, basis: 'TEST', test, eol, model, errors };
+    return { soh: measured.soh, measured, rul, basis: 'TEST', test, eol, model, errors, isReferenceFallback: false };
   }
   if (isValidNumber(model.sohPct)) {
-    return { soh: measurement(model.sohPct, 'ESTIMATED', `Estimated by ${modelName}`, Date.now()), measured, rul, basis: 'MODEL', test: null, eol, model, errors };
+    return { soh: measurement(model.sohPct, 'ESTIMATED', `Estimated by ${modelName}`, Date.now()), measured, rul, basis: 'MODEL', test: null, eol, model, errors, isReferenceFallback: false };
   }
   const why =
     model.status === 'UNKNOWN' ? 'No backend: tests and model unknown'
       : model.status === 'DEPLOYED' ? `${modelName} gives no SoH yet · no measured capacity yet`
         : 'Model not deployed · no measured capacity yet';
-  return { soh: unavailable(why), measured, rul, basis: 'NONE', test: null, eol, model, errors };
+  return { soh: unavailable(why), measured, rul, basis: 'NONE', test: null, eol, model, errors, isReferenceFallback: false };
 }
 
 export function useHealthSummary(): HealthSummary {

@@ -122,7 +122,7 @@ export function buildSignalPath(x: SignalInput): SignalPath {
     usb: { id: 'usb', title: 'USB serial', state: usbState, status: link?.transport === 'HTTP' ? 'frames via HTTP, not USB' : link?.transport === 'SERIAL' ? 'serial bridge' : 'unknown', metric: `${fmt(link?.badFrames ?? null, '', 0)} bad frames`, ageS: link?.lastFrameAgeS ?? null },
     pi: { id: 'pi', title: 'Raspberry Pi 4', state: piState, status: reachable ? 'backend reachable' : 'not reachable', metric: `CPU ${fmt(x.system?.cpuPct ?? null, '%', 1)}`, ageS: piAge },
     db: { id: 'db', title: 'Database', state: dbState, status: dbState === 'ok' ? 'SQLite connected' : dbState === 'down' ? 'not connected' : 'unknown', metric: isValidNumber(x.system?.dbSizeMb ?? null) ? `${(x.system?.dbSizeMb as number).toFixed(1)} MB` : '— MB', ageS: piAge },
-    model: { id: 'model', title: 'Model', state: modelState, status: x.model.status === 'DEPLOYED' ? 'deployed' : x.model.status === 'NOT_DEPLOYED' ? 'not deployed' : x.model.status === 'ARTIFACT_MISSING' ? 'file missing' : 'unknown', metric: x.model.card ? `v${x.model.card.version}` : 'no version', ageS: null },
+    model: { id: 'model', title: 'Model', state: modelState, status: x.model.status === 'DEPLOYED' ? (x.model.isReferenceFallback ? 'reference demo (deployed)' : 'deployed') : x.model.status === 'NOT_DEPLOYED' ? 'not deployed' : x.model.status === 'ARTIFACT_MISSING' ? 'file missing' : 'unknown', metric: x.model.card ? `v${x.model.card.version}` : 'no version', ageS: null },
     dashboard: { id: 'dashboard', title: 'Dashboard', state: sockState === 'ok' ? dashState : sockState, status: x.socketStatus === 'OPEN' ? 'WebSocket open' : x.socketStatus.toLowerCase(), metric: rate(x.framesPerS), ageS: frameAge },
   };
   return {

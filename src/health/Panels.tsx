@@ -171,7 +171,9 @@ export const ModelCardPanel = memo(function ModelCardPanel({ model }: { model: M
   const metric = (v: number | null | undefined, d: number, unit = '') => (isValidNumber(v) ? `${v.toFixed(d)}${unit}` : '—');
   const status =
     model.status === 'DEPLOYED'
-      ? 'Deployed'
+      ? model.isReferenceFallback
+        ? `Deployed · Reference demo (${model.referenceDemo?.cellId ?? 'Severson'})`
+        : 'Deployed'
       : model.status === 'ARTIFACT_MISSING'
       ? 'Card found, model file missing'
       : model.status === 'NOT_DEPLOYED'
@@ -188,7 +190,13 @@ export const ModelCardPanel = memo(function ModelCardPanel({ model }: { model: M
     ['R²', metric(h?.r2, 3)],
     ['SoH error', card?.errors.soh ? `held-out MAE ${card.errors.soh.heldOutMae.toFixed(2)} pp${card.errors.soh.cvMae !== null ? ` · cross-validated ${card.errors.soh.cvMae.toFixed(2)} pp` : ''}` : '—'],
     ['RUL error', card?.errors.rul ? `indicative · held-out MAE ${Math.round(card.errors.rul.heldOutMae)} cycles${card.errors.rul.cvMae !== null ? ` · cross-validated ${Math.round(card.errors.rul.cvMae)}\u00a0cycles` : ''}` : '—'],
-    ['Pack calibration', model.calibration ? calibrationText(model.calibration) : '—'],
+    // In presentation mode the calibration shown is the in-memory reference fit, never the pack's
+    model.isReferenceFallback
+      ? ['Pack calibration', 'not used by the reference demo (the physical pack calibration is unchanged)']
+      : ['Pack calibration', model.calibration ? calibrationText(model.calibration) : '—'],
+    ...(model.isReferenceFallback && model.calibration
+      ? ([['Reference calibration', `${calibrationText(model.calibration)} · in-memory demo on ${model.referenceDemo?.cellId ?? 'the reference cell'}`]] as [string, string][])
+      : []),
     ['Deployed', card?.deployedAt ? new Date(card.deployedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '—'],
   ];
   return (

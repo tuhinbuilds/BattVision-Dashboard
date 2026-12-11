@@ -18,10 +18,14 @@ import { rulErrorText, rulEstimateText, sohErrorText, sohEstimateText } from '..
 import { useHealthSummary } from '../health/summary';
 import type { Measurement } from '../types/measurement';
 
-function HealthCell({ label, valueText, note, m }: { label: string; valueText: string; note: string; m: Measurement }) {
+function HealthCell({ label, valueText, note, m, refTag }: { label: string; valueText: string; note: string; m: Measurement; refTag?: string | null }) {
   return (
     <div className="o-support__cell">
-      <span className="o-support__k"><ProvenanceGlyph provenance={m.provenance} source={m.source} />{label}</span>
+      <span className="o-support__k">
+        <ProvenanceGlyph provenance={m.provenance} source={m.source} />
+        {label}
+        {refTag && <em className="o-refbadge" title={`Reference model fallback on held-out cell ${refTag}; not validated on this pack`}>Ref demo</em>}
+      </span>
       <b className="o-support__v" data-missing={!isValidNumber(m.value) || undefined}>{valueText}</b>
       <span className="o-support__n">{note}</span>
     </div>
@@ -91,18 +95,21 @@ function LinksCell() {
 export default function OverviewRoute() {
   const hw = useHardwareConfig();
   // Same decision as the Health page: this pack's estimate, else a measured capacity, else empty.
-  const { soh, rul, basis, errors, model, measured } = useHealthSummary();
+  const { soh, rul, basis, errors, model, measured, isReferenceFallback } = useHealthSummary();
+  const refBadge = isReferenceFallback ? (model.referenceDemo?.cellId ?? 'Severson') : null;
   const staged = basis === 'MODEL' && model.stage !== null;
   const measuredText = measured && basis === 'MODEL' ? ` · measured ${fmt(measured.soh.value, '%', 1)}` : '';
   const sohNote = !isValidNumber(soh.value)
     ? soh.source
     : basis === 'TEST'
       ? soh.provenance === 'SIMULATED' ? 'Simulated capacity test' : `Measured · ${measured?.text ?? soh.source}`
-      : staged
-        ? `This pack · ${sohEstimateText(model)}${measuredText}`
-        : `Model estimate${sohErrorText(errors.soh) ? ` · ${sohErrorText(errors.soh)}` : ''}${measuredText}`;
+      : isReferenceFallback
+        ? `Ref cell ${refBadge} · ${sohEstimateText(model)}`
+        : staged
+          ? `This pack · ${sohEstimateText(model)}${measuredText}`
+          : `Model estimate${sohErrorText(errors.soh) ? ` · ${sohErrorText(errors.soh)}` : ''}${measuredText}`;
   const rulNote = isValidNumber(rul.value)
-    ? `to 80\u00a0% SoH · indicative · ${staged ? rulEstimateText(model) : `${rulErrorText(errors.rul)} · ${rul.source}`}`
+    ? `${isReferenceFallback ? `Ref cell ${refBadge} · ` : ''}to 80\u00a0% SoH · indicative · ${staged ? rulEstimateText(model) : `${rulErrorText(errors.rul)} · ${rul.source}`}`
     : `${rul.source} · cycles to 80\u00a0% SoH`;
   const p = hw.pack;
   return (
@@ -118,8 +125,8 @@ export default function OverviewRoute() {
         <HeroReadouts />
       </div>
       <section className="o-support" aria-label="Health, alerts, temperature, vibration and links">
-        <HealthCell label="State of health" valueText={fmt(soh.value, '%', 1)} note={sohNote} m={soh} />
-        <HealthCell label="Remaining life" valueText={fmt(rul.value, 'cycles', 0)} note={rulNote} m={rul} />
+        <HealthCell label="State of health" valueText={fmt(soh.value, '%', 1)} note={sohNote} m={soh} refTag={refBadge} />
+        <HealthCell label="Remaining life" valueText={fmt(rul.value, 'cycles', 0)} note={rulNote} m={rul} refTag={refBadge} />
         <AlertsCell />
         <HottestCell />
         <VibrationCell />
