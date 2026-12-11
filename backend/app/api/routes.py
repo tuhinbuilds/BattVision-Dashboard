@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 
 from app.config import get_hardware_document, settings
 from app.database.connection import DB_SCHEMA_VERSION, check_database, get_db
+from app.deployment import deployment_identity
+from app.telemetry.polarity import CANONICAL_CURRENT_CONVENTION
 from app.database.models import (
     CapacityTestRunORM,
     DiagnosticEventORM,
@@ -26,6 +28,11 @@ from app.database.models import (
 from app.ml import calibration
 from app.ml.dataset_replay import dataset_replay_status
 from app.ml.pack_history import cycle_history
+from app.ml.presentation import (
+    apply_presentation_ml_fallback,
+    hardware_presentation_enabled,
+    presentation_calibration_summary,
+)
 from app.schemas.telemetry import (
     CalibrationRollbackSchema,
     CapacityTestStartSchema,
@@ -89,6 +96,7 @@ def backend_status_payload() -> Dict[str, Any]:
         "link": state_store.link_monitor.status(),
         "time_sync": _time_sync_status(),
         "capacity_test_running": state_store.capacity.running_id,
+        "deployment": deployment_identity(state_store, state_store.session_factory),
     }
 
 
@@ -140,6 +148,9 @@ def get_health(db: Session = Depends(get_db)) -> Dict[str, Any]:
         "ml_status": state_store.ml_engine.get_status()["status"],
         "bms_status": state_store.bms_adapter.get_status()["status"],
         "esp32_link": state_store.link_monitor.state(),
+        "hardware_presentation_mode": hardware_presentation_enabled(),
+        "canonical_current_convention": CANONICAL_CURRENT_CONVENTION,
+        "deployment": deployment_identity(state_store, state_store.session_factory),
         "timestamp": state_store.clock.now().isoformat(),
     }
 
@@ -163,9 +174,13 @@ def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
     if ml["rul_cycles"] is not None:
         rul.update(available=True, status="ESTIMATED", remaining_cycles=ml["rul_cycles"], note=ml["note"],
                    stage=ml.get("stage"), confidence=ml.get("confidence"),
-                   mae_band_cycles=ml.get("rul_mae_band_cycles"))
+                   mae_band_cycles=ml.get("rul_mae_band_cycles"),
+                   prediction_source=ml.get("prediction_source"),
+                   is_reference_fallback=bool(ml.get("is_reference_fallback", False)))
     else:
         rul["note"] = ml["note"]
+        rul["prediction_source"] = ml.get("prediction_source")
+        rul["is_reference_fallback"] = bool(ml.get("is_reference_fallback", False))
     completed_count = (
         db.query(func.count(CapacityTestRunORM.test_id))
         .filter(CapacityTestRunORM.status == STATUS_COMPLETED)
@@ -214,7 +229,11 @@ def get_system_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
         },
         "rul": rul,
         "ml": ml,
+        "hardware_presentation_mode": bool(ml.get("hardware_presentation_mode", False)),
+        "prediction_source": ml.get("prediction_source"),
+        "is_reference_fallback": bool(ml.get("is_reference_fallback", False)),
         "capacity_test_running": state_store.capacity.running_id,
+        "deployment": deployment_identity(state_store, state_store.session_factory),
     }
 
 
@@ -306,6 +325,12 @@ def _record_dict(r: TelemetryRecordORM) -> Dict[str, Any]:
         "pack_voltage": r.pack_voltage,
         "pack_current": r.pack_current,
         "power": r.power,
+        "raw_pack_current": r.raw_pack_current,
+        "raw_power": r.raw_power,
+        "raw_bms_current": r.raw_bms_current,
+        "input_current_convention": r.input_current_convention,
+        "current_sign_inverted": r.current_sign_inverted,
+        "current_convention": CANONICAL_CURRENT_CONVENTION,
         "state_of_charge": r.soc_estimate,
         "temperatures": {
             "TEMP-01": r.temp_01,
@@ -461,10 +486,13 @@ def get_sensor_statuses() -> Dict[str, Any]:
         "data_source": src if bms["status"] == "CONNECTED" else "UNAVAILABLE",
     }
     if hw.pack_source == "DALY":
-        # No INA226 in this build: the packet's pack voltage and current are the DALY's.
+        # No INA226 in this build: the packet's pack voltage and current are the DALY's,
+        # in the canonical convention (+ = charge, - = discharge; the DALY's native one).
         daly["pack_voltage_v"] = pack_v
         daly["pack_current_a"] = pack_i
         daly["current_sign_verified"] = hw.current_sign_verified
+        daly["current_convention"] = hw.current_sign_convention
+        daly["raw_current_convention"] = hw.raw_current_convention
     sensors = [
         entry("INA226", pack_v is not None, pack_v, "V", pack_current_a=pack_i),
         entry("ACS758-50B", bool(pkt and pkt.current_acs758 is not None), pkt.current_acs758 if pkt else None, "A"),
@@ -619,6 +647,11 @@ def get_capacity_test(test_id: str, db: Session = Depends(get_db)) -> Dict[str, 
 async def start_capacity_test(
     body: Optional[CapacityTestStartSchema] = None, db: Session = Depends(get_db)
 ) -> Dict[str, Any]:
+    if hardware_presentation_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail="Capacity tests are disabled while BV_HARDWARE_PRESENTATION=1 is active.",
+        )
     body = body or CapacityTestStartSchema()
     active_critical = [
         rule_id for (_dev, rule_id), severity in state_store.ingestion.active_rules.items() if severity == "CRITICAL"
@@ -692,18 +725,36 @@ def _pack_ml_status(db: Session, rows=None) -> Dict[str, Any]:
     status = engine.get_status(rows if engine.has_pack_models else None, calibration=active)
     status["observations_used"] = len(rows)
     status["calibration"] = calibration.summary(engine, labels_available=calibration.label_count(db))
+    pres_on = hardware_presentation_enabled()
+    status["hardware_presentation_mode"] = pres_on
+    if status.get("soh_pct") is not None:
+        status["prediction_source"] = "PACK_MODEL"
+        status["is_reference_fallback"] = False
+        return status
+    if pres_on:
+        return apply_presentation_ml_fallback(status, engine)
+    status["prediction_source"] = None
+    status["is_reference_fallback"] = False
     return status
 
 
 @router.get("/api/v1/ml/calibration")
 def get_ml_calibration(db: Session = Depends(get_db)) -> Dict[str, Any]:
     """This pack's calibration: the active version, every stored version and the change log."""
-    return calibration.summary(state_store.ml_engine, labels_available=calibration.label_count(db), full=True)
+    cal = calibration.summary(state_store.ml_engine, labels_available=calibration.label_count(db), full=True)
+    if hardware_presentation_enabled():
+        return presentation_calibration_summary(cal, state_store.ml_engine)
+    return cal
 
 
 @router.post("/api/v1/ml/calibration/refit")
 def refit_ml_calibration(db: Session = Depends(get_db)) -> Dict[str, Any]:
     """Refit now from the stored labels (adds a version only if the fit changes)."""
+    if hardware_presentation_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail="Calibration modifications are disabled while BV_HARDWARE_PRESENTATION=1 is active.",
+        )
     engine = state_store.ml_engine
     pack_usage.update(db)
     result = calibration.refit(db, engine, reason="manual")
@@ -712,6 +763,11 @@ def refit_ml_calibration(db: Session = Depends(get_db)) -> Dict[str, Any]:
 
 @router.post("/api/v1/ml/calibration/rollback")
 def rollback_ml_calibration(body: CalibrationRollbackSchema, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    if hardware_presentation_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail="Calibration modifications are disabled while BV_HARDWARE_PRESENTATION=1 is active.",
+        )
     try:
         calibration.rollback(state_store.ml_engine, body.version)
     except calibration.CalibrationError as exc:
