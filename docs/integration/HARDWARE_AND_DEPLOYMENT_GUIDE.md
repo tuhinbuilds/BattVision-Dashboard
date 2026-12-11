@@ -40,7 +40,7 @@ Terminal 2:
 ```bash
 backend/.venv/bin/python backend/tools/simulated_esp32_sender.py --interval 1.0
 ```
-The sender posts packet v1.0 (source `SIMULATION`) to `POST /api/v1/telemetry/ingest`. It simulates a load-bank discharge of the 4S3P pack: pack voltage about 12.0-14.6 V, about +5.1 A (`I = V / 2.5 Ω + 0.3 A`, positive = discharge), 4 series-group voltages in `cell_voltages` that sum to the pack voltage, cell probes `TEMP-01` / `TEMP-02` near 27-32 °C, heatsink probe `TEMP-03` at 50-60 °C, ambient `TEMP-04` near 26 °C.
+The sender posts packet v1.0 (source `SIMULATION`) to `POST /api/v1/telemetry/ingest`. It simulates a load-bank discharge of the 4S3P pack: pack voltage about 12.0-14.6 V, about −5.1 A (`I = V / 2.5 Ω + 0.3 A` discharging; canonical convention 2: + = charge, − = discharge; the packet declares `current_convention`), 4 series-group voltages in `cell_voltages` that sum to the pack voltage, cell probes `TEMP-01` / `TEMP-02` near 27-32 °C, heatsink probe `TEMP-03` at 50-60 °C, ambient `TEMP-04` near 26 °C.
 To test missing probe handling (`TEMP-03 = null`), add `--drop-temp3`. Ingest is accepted only from `127.0.0.1` / `::1`; to run the sender on another machine, start the backend with `BV_ALLOW_LAN_INGEST=1` and pass `--url http://<pi-ip>:8000/api/v1/telemetry/ingest`.
 
 ### Terminal 3 - Dashboard (or open `http://127.0.0.1:8000` after `npm run build`)
@@ -58,7 +58,7 @@ With the backend stopped, HARDWARE shows "--" everywhere with the reason; it nev
 cd backend
 .venv/bin/python -m pytest -q
 ```
-233 tests (including the 113 shared alert-rule cases in `shared/alert_rule_cases.json`, which the frontend's `npm test` checks too). Each test uses its own temporary SQLite file; the real `data/telemetry/battvision.db` is never opened. The serial bridge tests use a pty, so no hardware is needed.
+286 tests (including the 113 shared alert-rule cases in `shared/alert_rule_cases.json`, which the frontend's `npm test` checks too). Each test uses its own temporary SQLite file; the real `data/telemetry/battvision.db` is never opened. The serial bridge tests use a pty, so no hardware is needed.
 
 ## 3. Connecting the ESP32 to the Raspberry Pi
 

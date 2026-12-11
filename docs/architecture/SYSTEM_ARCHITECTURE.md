@@ -43,7 +43,7 @@ Development path without hardware:
 
 HTTP ingest is for the simulated sender only: it accepts loopback clients unless `BV_ALLOW_LAN_INGEST=1`, and refuses source `SERIAL_HARDWARE`, which arrives only through the serial bridge.
 
-Load path: 2.5 Ω resistive load bank (about 5.1 A discharge), switched by the ESP32 on the backend's `LOAD ON` command. Charge path: 14.6 V 5 A CC-CV charger. Current sign convention: positive = discharge, negative = charge.
+Load path: 2.5 Ω resistive load bank (about 5.1 A discharge), switched by the ESP32 on the backend's `LOAD ON` command. Charge path: 14.6 V 5 A CC-CV charger. Current sign convention (convention 2, database schema 10): positive = charge, negative = discharge, the DALY's native sign; normalized once at ingestion (`backend/app/telemetry/polarity.py`), `power = V × I`, Ah / Wh counters are positive magnitudes. See `docs/deployment/POLARITY_V2_RUNBOOK.md`.
 
 Time base: neither the ESP32 nor the Pi has a real-time clock. The backend stamps `received_at` on every packet and uses it as the sample time when the device sends no plausible timestamp; the dashboard sends the browser's time to `POST /api/v1/time/sync` on connect, and an offset is applied when the Pi is more than 120 s off. A DS3231 RTC module is the hardware fix.
 
@@ -78,8 +78,8 @@ The Pi bundle is built with `VITE_DEFAULT_MODE=HARDWARE`, so a phone opening the
 
 | Component | Status | Notes |
 |---|---|---|
-| React + TS dashboard, six pages | **Implemented** | Checked at 360–2560 px, 125 % and 150 % zoom and print (`npm run qa:layout` checks 360, 768 and 1440 px); keyboard and screen-reader pass; 347 Vitest tests |
-| Python FastAPI backend + WebSocket hub | **Implemented** | API 1.1.0; 233 pytest tests, each on a temporary SQLite file |
+| React + TS dashboard, six pages | **Implemented** | Checked at 360–2560 px, 125 % and 150 % zoom and print (`npm run qa:layout` checks 360, 768 and 1440 px); keyboard and screen-reader pass; 360 Vitest tests |
+| Python FastAPI backend + WebSocket hub | **Implemented** | API 1.1.0; 286 pytest tests, each on a temporary SQLite file |
 | Shared hardware configuration and alert rules | **Implemented** | `shared/hardware.json`, `shared/alert_rule_cases.json` (checked by both test suites) |
 | SQLite persistence (schema v8) | **Implemented** | WAL; older databases migrated in place; raw rows 90 days, minute aggregates, cycle observations and capacity labels forever |
 | ESP32 → Pi serial bridge | **Implemented** | `app/hardware/serial_bridge.py`, enabled by `BV_SERIAL_PORT`; heartbeat, load commands, link monitoring |

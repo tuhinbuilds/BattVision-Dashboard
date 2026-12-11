@@ -217,7 +217,7 @@ Each item lives in `shared/hardware.json`, mirrored in `board_config.h`. `check_
 | PlatformIO board / flash size | `platformio.ini` `board` | esp32-s3-devkitc-1, 8 MB | Glyph documentation |
 | DALY UART baud and logic level | `firmware.daly_uart.baud` | 9600, level unknown | Step 8 |
 | DALY field layouts and scaling | `lib/bv_core/daly_protocol.cpp` `kFieldSpecs` | all unverified | DALY protocol document + DALY app (step 8) |
-| DALY current sign (0x90) | same table, `kCurrent` | (raw − 30000) × 0.1 A, + = discharge | DALY app shows the same sign during discharge |
+| DALY current sign (0x90) | same table, `kCurrent` | (raw − 30000) × 0.1 A, + = charge, − = discharge (the DALY native sign = BattVision convention 2) | DALY app and the DALY state byte agree: negative while discharging |
 | DALY 0x97 balancing bit order | `balanceBit()` | cell N = bit N−1 of the 64-bit big-endian word | Watch balancing in the DALY app near full charge |
 | DALY 0x98 bit names, byte 7 code | `kFailureNames` | published names, byte 7 forwarded raw | DALY document |
 | DALY NTC count, raw 0 = absent | `kBmsNtcCount`, 0x96 | 2, raw 0 ignored | 0x94 `ntc_count`, DALY app |
